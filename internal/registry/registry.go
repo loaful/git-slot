@@ -202,6 +202,7 @@ var GlobalFlags = []Flag{
 
 // Input is a parsed, validated invocation of one verb.
 type Input struct {
+	given     map[string]bool
 	args      map[string]string
 	strs      map[string]string
 	bools     map[string]bool
@@ -545,6 +546,15 @@ func globalFor(w string) (*Flag, string, bool) {
 }
 
 func splitGlobals(words []string, g *Globals) ([]string, error) {
+	// --json and --pretty decide how every error prints, so read them
+	// before anything else can fail.
+	for _, w := range words {
+		if w == "--" {
+			break
+		}
+		g.JSON = g.JSON || w == "--json"
+		g.Pretty = g.Pretty || w == "--pretty"
+	}
 	var rest []string
 	for i := 0; i < len(words); i++ {
 		w := words[i]
@@ -593,7 +603,7 @@ func splitGlobals(words []string, g *Globals) ([]string, error) {
 }
 
 func (v *Verb) parse(words []string) (Input, error) {
-	in := Input{args: map[string]string{}, strs: map[string]string{}, bools: map[string]bool{}, durations: map[string]time.Duration{}, ints: map[string]int{}}
+	in := Input{given: map[string]bool{}, args: map[string]string{}, strs: map[string]string{}, bools: map[string]bool{}, durations: map[string]time.Duration{}, ints: map[string]int{}}
 	seen := map[string]bool{}
 	var pos []string
 	for i := 0; i < len(words); i++ {
@@ -622,6 +632,7 @@ func (v *Verb) parse(words []string) (Input, error) {
 			return in, Usage(v.Path, "%s given twice", f.primary())
 		}
 		seen[f.Name] = true
+		in.given[f.Name] = true
 		if f.Kind == FlagBool {
 			if hasVal {
 				return in, Usage(v.Path, "%s takes no value", f.primary())
@@ -705,7 +716,7 @@ func (v *Verb) Gate(in Input, g Globals, tty bool) error {
 		target = in.Arg(c.Target)
 	}
 	got := in.Str(c.Flag)
-	next := v.rebuild(in, c.Flag, target)
+	next := v.rebuild(in, g, c.Flag, target)
 	switch {
 	case got == "":
 		return envelope.New(envelope.CodeConfirmationRequired, "%s needs --%s %s; -y/--yes does not confirm it", v.Command(), c.Flag, target).
@@ -728,24 +739,41 @@ func sameTarget(k sanitize.Kind, got, target string) bool {
 	return got == target
 }
 
-// rebuild renders the invocation with --flag set to value, for next_action.
-func (v *Verb) rebuild(in Input, flag, value string) string {
+// rebuild renders the invocation with --flag set to value, for
+// next_action: -C and every flag the caller gave are kept, shell-quoted.
+func (v *Verb) rebuild(in Input, g Globals, flag, value string) string {
 	words := []string{Program}
+	if g.Dir != "" {
+		words = append(words, "-C", ShellWord(g.Dir))
+	}
 	words = append(words, v.Path...)
 	for _, a := range v.Args {
 		if s, ok := in.args[a.Name]; ok {
-			words = append(words, s)
+			words = append(words, ShellWord(s))
 		}
 	}
 	for _, f := range v.Flags {
 		switch {
 		case f.Name == flag:
-			words = append(words, f.primary(), value)
-		case in.bools[f.Name]:
+			words = append(words, f.primary(), ShellWord(value))
+		case !in.given[f.Name]:
+		case f.Kind == FlagBool:
 			words = append(words, f.primary())
-		case in.strs[f.Name] != "" && in.strs[f.Name] != f.Default:
-			words = append(words, f.primary(), in.strs[f.Name])
+		case f.Kind == FlagString:
+			words = append(words, f.primary(), ShellWord(in.strs[f.Name]))
+		case f.Kind == FlagDuration:
+			words = append(words, f.primary(), in.durations[f.Name].String())
+		case f.Kind == FlagInt:
+			words = append(words, f.primary(), strconv.Itoa(in.ints[f.Name]))
 		}
 	}
 	return strings.Join(words, " ")
+}
+
+// ShellWord quotes w for a POSIX shell unless it is plainly safe.
+func ShellWord(w string) string {
+	if w != "" && strings.Trim(w, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@+,=-") == "" {
+		return w
+	}
+	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
 }

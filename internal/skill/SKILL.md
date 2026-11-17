@@ -9,7 +9,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 
 ## Calling it
 
-- Off a terminal, or with `--json`, every command prints exactly one JSON envelope on stdout and nothing on stderr: `{"ok": true, "v": 1, "data": ..., "meta": ..., "warnings": []}`. A failure is `{"ok": false, "v": 1, "error": {"code", "message", "retryable", "hint", "next_action", "details"}, "changed": false, "exit": N, ...}`. Branch on `error.code` and the exit status, never on `message`.
+- Off a terminal, or with `--json`, every command prints exactly one JSON envelope on stdout and nothing on stderr: `{"ok": true, "v": 1, "data": ..., "meta": ..., "warnings": []}`. A failure is `{"ok": false, "v": 1, "error": {"code", "message", "retryable", "hint", "next_action", "details"}, "changed": false, "exit": N, ...}`. Branch on `error.code` and the exit status, never on `message`. The one exception is a command whose schema says `"output": "text"` (output meant for `eval`): it prints raw text, and on failure leaves stdout empty and writes the diagnostic to stderr, unless you pass `--json`.
 - `error.next_action` is the exact command that moves you forward; run it as given.
 - `git-slot schema` describes every command, flag, and input kind as JSON, and works with no repository, config, HOME, or network. `git-slot schema errors` is the exit-code table.
 - Destructive commands need `--confirm <target>` naming what they act on. `-y`/`--yes` is accepted everywhere and confirms nothing.

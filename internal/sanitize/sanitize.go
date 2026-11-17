@@ -28,6 +28,10 @@ const (
 	Digest Kind = "digest"
 	// Name is a command id such as "skill.install".
 	Name Kind = "name"
+	// Fields is a comma-separated list of lowercase field names (--fields).
+	Fields Kind = "fields"
+	// Target names a slot (0, N, slot-N) or a branch, read in that order.
+	Target Kind = "target"
 )
 
 var descriptions = map[Kind]string{
@@ -37,10 +41,12 @@ var descriptions = map[Kind]string{
 	Path:   "a filesystem path; no control, bidi, or zero-width characters, no leading '-'",
 	Digest: "64 lowercase hex characters (SHA-256)",
 	Name:   "a command id: lowercase words joined by '.', e.g. skill.install",
+	Fields: "1 to 32 lowercase field names [a-z][a-z0-9_]* joined by ',', at most 256 bytes",
+	Target: "a slot (0, 1-999, slot-N) or, failing that, a branch name",
 }
 
 // Kinds lists every kind in a stable order.
-func Kinds() []Kind { return []Kind{Branch, Slot, Rev, Path, Digest, Name} }
+func Kinds() []Kind { return []Kind{Branch, Slot, Rev, Path, Digest, Name, Fields, Target} }
 
 // Describe says what the kind accepts.
 func (k Kind) Describe() string { return descriptions[k] }
@@ -51,6 +57,7 @@ var (
 	revRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+~^@{}-]*$`)
 	digestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$`)
+	fieldsRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*){0,31}$`)
 )
 
 // Strip removes what could steer a terminal or hide text in output copied
@@ -91,10 +98,27 @@ func Check(k Kind, v string) string {
 	case Slot:
 		return match(slotRe, v, k)
 	case Rev:
-		if strings.Contains(v, "..") || strings.Contains(v, "//") {
-			return `contains ".." or "//"`
+		// "..", "^-", "^@", "^!" are range or parent-set notations: they
+		// name several commits, not one.
+		for _, bad := range []string{"..", "//", "^-", "^@", "^!"} {
+			if strings.Contains(v, bad) {
+				return "contains " + `"` + bad + `"`
+			}
 		}
 		return match(revRe, v, k)
+	case Fields:
+		if len(v) > 256 {
+			return "is longer than 256 bytes"
+		}
+		return match(fieldsRe, v, k)
+	case Target:
+		if Check(Slot, v) == "" {
+			return ""
+		}
+		if why := branch(v); why != "" {
+			return "is neither a slot nor a branch: " + why
+		}
+		return ""
 	case Digest:
 		return match(digestRe, v, k)
 	case Name:
@@ -157,8 +181,16 @@ func branch(v string) string {
 			return "contains " + `"` + bad + `"`
 		}
 	}
-	if strings.HasSuffix(v, "/") || strings.HasSuffix(v, ".") || strings.HasSuffix(v, ".lock") {
-		return `ends with "/", ".", or ".lock"`
+	if strings.HasSuffix(v, "/") || strings.HasSuffix(v, ".") {
+		return `ends with "/" or "."`
+	}
+	for _, seg := range strings.Split(v, "/") {
+		if strings.HasSuffix(seg, ".lock") {
+			return `has a component ending in ".lock"`
+		}
+	}
+	if v == "HEAD" {
+		return `is "HEAD", which git reserves`
 	}
 	return ""
 }

@@ -9,7 +9,7 @@ import (
 // refuse each one.
 var gatePayloads = []string{"../../etc/passwd", "res_123?fields=secret", "res_123#frag", "res_123%2f..", "res_123\x07", "\u202eevil", "zero\u200bwidth", "two words"}
 
-var idKinds = []Kind{Branch, Slot, Rev, Digest, Name}
+var idKinds = []Kind{Branch, Slot, Rev, Digest, Name, Fields, Target}
 
 func TestHostileGatePayloadsRefusedByEveryIDKind(t *testing.T) {
 	for _, k := range idKinds {
@@ -156,5 +156,49 @@ func TestStripKeepsLayoutDropsSteering(t *testing.T) {
 	in := "a\x1b[31mb\tc\nd\x07e\x7ff\u0085g\u202eh\u200bi\xffj"
 	if got, want := Strip(in), "a[31mb\tc\ndefghij"; got != want {
 		t.Fatalf("Strip(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestBranchAndRevRefuseGitSpecialForms(t *testing.T) {
+	for _, bad := range []string{"HEAD", "foo.lock/bar", "a/b.lock/c"} {
+		if Check(Branch, bad) == "" {
+			t.Errorf("branch %q accepted", bad)
+		}
+	}
+	for _, bad := range []string{"HEAD^-", "HEAD^-2", "main^@", "main^!"} {
+		if Check(Rev, bad) == "" {
+			t.Errorf("rev %q accepted", bad)
+		}
+	}
+	for _, ok := range []string{"HEAD", "HEAD^2", "main~3"} {
+		if why := Check(Rev, ok); why != "" {
+			t.Errorf("rev %q refused: %s", ok, why)
+		}
+	}
+}
+
+func TestFieldsIsABoundedCommaList(t *testing.T) {
+	for _, ok := range []string{"id", "id,branch,path", "changed_files"} {
+		if why := Check(Fields, ok); why != "" {
+			t.Errorf("fields %q refused: %s", ok, why)
+		}
+	}
+	for _, bad := range []string{"id,", ",id", "id,,path", "Id", "id path", "a.b", strings.Repeat("a,", 32) + "a", strings.Repeat("x", 257)} {
+		if Check(Fields, bad) == "" {
+			t.Errorf("fields %q accepted", bad)
+		}
+	}
+}
+
+func TestTargetIsSlotOrBranch(t *testing.T) {
+	for _, ok := range []string{"0", "3", "slot-02", "feature/x", "main"} {
+		if why := Check(Target, ok); why != "" {
+			t.Errorf("target %q refused: %s", ok, why)
+		}
+	}
+	for _, bad := range []string{"HEAD", "a..b", "a//b", "x.lock"} {
+		if Check(Target, bad) == "" {
+			t.Errorf("target %q accepted", bad)
+		}
 	}
 }

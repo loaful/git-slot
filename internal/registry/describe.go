@@ -257,7 +257,7 @@ type ErrorsSchema struct {
 func (r *Registry) SchemaAll(version string) Schema {
 	s := Schema{
 		Name: Program, Version: version, EnvelopeVersion: envelope.Version,
-		ErrorMode:   "stdout_envelope: every result, failures included, is one JSON envelope on stdout; stderr stays empty",
+		ErrorMode:   "stdout_envelope: every result, failures included, is one JSON envelope on stdout; stderr stays empty. Exception: a verb whose output is \"text\" (meant for eval) prints its text on stdout and, on failure, human diagnostics on stderr with stdout empty, unless --json",
 		GlobalFlags: []FlagSchema{}, InputKinds: map[string]string{}, Commands: []VerbSchema{},
 	}
 	for _, f := range GlobalFlags {

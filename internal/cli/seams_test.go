@@ -36,7 +36,7 @@ func seamRegistry(t *testing.T) *registry.Registry {
 				}},
 			{Path: []string{"remove"}, Summary: "remove", Mutating: true, Run: echo,
 				Args:    []registry.Arg{{Name: "slot", Kind: sanitize.Slot, Required: true}},
-				Flags:   []registry.Flag{{Name: "confirm", Kind: registry.FlagString, Input: sanitize.Slot}, {Name: "dry-run", Kind: registry.FlagBool}},
+				Flags:   []registry.Flag{{Name: "confirm", Kind: registry.FlagString, Input: sanitize.Slot}, {Name: "dry-run", Kind: registry.FlagBool}, {Name: "wait", Kind: registry.FlagDuration, Default: "10s"}, {Name: "keep", Kind: registry.FlagInt, Default: "1", Min: 0}},
 				Confirm: &registry.Confirm{Flag: "confirm", Target: "slot"}},
 			{Path: []string{"park"}, Summary: "park", Mutating: true, Run: echo,
 				Args:    []registry.Arg{{Name: "slot", Kind: sanitize.Slot, Required: true}},
@@ -56,7 +56,9 @@ func seamRegistry(t *testing.T) *registry.Registry {
 					return registry.Result{Data: "drew"}, nil
 				}},
 			{Path: []string{"ls"}, Summary: "ls", Run: echo,
-				Flags: []registry.Flag{{Name: "limit", Kind: registry.FlagInt, Default: "20", Min: 1, Max: 500}}},
+				Flags: []registry.Flag{{Name: "limit", Kind: registry.FlagInt, Default: "20", Min: 1, Max: 500}, {Name: "fields", Kind: registry.FlagString, Input: sanitize.Fields}}},
+			{Path: []string{"path"}, Summary: "path", Run: echo,
+				Args: []registry.Arg{{Name: "target", Kind: sanitize.Target, Required: true}}},
 			{Path: []string{"boom"}, Summary: "panics", Run: func(*registry.Env, registry.Input) (registry.Result, error) {
 				panic("kaboom")
 			}},
@@ -86,6 +88,7 @@ func TestSeamHostileIDsExit2(t *testing.T) {
 		for _, args := range [][]string{
 			{"assign", p}, {"assign", "ok", "--from", p}, {"assign", "ok", "--slot", p},
 			{"remove", p, "--confirm", p}, {"park", p}, {"hook", "approve", "--confirm", p},
+			{"path", p}, {"ls", "--fields", p},
 		} {
 			r := w.run(seamRegistry(t), args...)
 			if r.code != 2 {
@@ -272,6 +275,37 @@ func TestUnknownFlagsAreQuotedInMessages(t *testing.T) {
 		r := w.run(Build(), append(args, "--pretty")...)
 		if r.code != 2 || strings.ContainsRune(r.err, 0x1b) || strings.ContainsRune(r.err, 0x202e) {
 			t.Errorf("%q echoed raw control or bidi bytes: %q", args, r.err)
+		}
+	}
+}
+
+func TestSeamFieldsAndTargetKinds(t *testing.T) {
+	w := newWorld(t)
+	data(t, w.run(seamRegistry(t), "ls", "--fields", "id,branch,path"))
+	for _, target := range []string{"0", "slot-02", "7", "feature/x"} {
+		data(t, w.run(seamRegistry(t), "path", target))
+	}
+	wantError(t, w.run(seamRegistry(t), "path", "HEAD"), 2, envelope.CodeInvalidInput)
+}
+
+// TestSeamConfirmNextActionKeepsTheWholeInvocation: the suggested command
+// reruns exactly what was asked, -C and non-default values included.
+func TestSeamConfirmNextActionKeepsTheWholeInvocation(t *testing.T) {
+	w := newWorld(t)
+	e := wantError(t, w.run(seamRegistry(t), "-C", "/tmp/my repo", "remove", "3", "--wait", "3s", "--keep", "2"), 2, envelope.CodeConfirmationRequired)
+	if e["next_action"] != "git-slot -C '/tmp/my repo' remove 3 --confirm 3 --wait 3s --keep 2" {
+		t.Fatalf("next_action: %v", e["next_action"])
+	}
+}
+
+// TestSeamPrettyAppliesEvenWhenAGlobalFails: --pretty anywhere before --
+// selects text even when parsing an earlier global fails.
+func TestSeamPrettyAppliesEvenWhenAGlobalFails(t *testing.T) {
+	w := newWorld(t)
+	for _, args := range [][]string{{"-C", "-bad", "version", "--pretty"}, {"--pretty", "-C"}} {
+		r := w.run(Build(), args...)
+		if r.code != 2 || r.out != "" || !strings.Contains(r.err, "error [") {
+			t.Errorf("%q: %+v", args, r)
 		}
 	}
 }
