@@ -123,6 +123,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		res.Warnings = append(res.Warnings, handOffCd(verb, inv.Input, res.Data, p.Getenv)...)
 	}
 	meta.Complete = !res.Incomplete
+	meta.LogPath = res.LogPath
 	r := envelope.Response{Data: res.Data, Warnings: res.Warnings}
 	if err != nil {
 		r.Err = envelope.As(err)

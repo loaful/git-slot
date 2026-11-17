@@ -147,6 +147,7 @@ func TestExitCodeMap(t *testing.T) {
 		CodePoolFull: 5, CodeBaseUnset: 5, CodeSlotNotFree: 5, CodeMainWorktree: 5,
 		CodeBranchCheckedOut: 5, CodeStartPointConflict: 5,
 		CodeRemoteAuth: 3, CodeDirty: 5, CodeAnchorConflict: 5, CodeSubmodulesIncomplete: 7, CodeUnpushedCommits: 5,
+		CodeHookUnapproved: 6, CodeHookRejected: 5, CodeHookFailed: 7, CodePlanChanged: 5,
 	}
 	for c, exit := range want {
 		if got := ExitCode(c); got != exit {
@@ -201,5 +202,63 @@ func TestWriteJSONEncodeFailureExits1(t *testing.T) {
 	}
 	if code := Write(Streams{Out: brokenWriter{}, Err: &bytes.Buffer{}}, FormatJSON, Response{Meta: meta(), Err: New(CodeNotFound, "x")}, nil); code != 4 {
 		t.Fatalf("a failure keeps its own exit even when printing fails, got %d", code)
+	}
+}
+
+// TestHookExitOverride: hook_failed exits 7 (the target state was reached)
+// unless the error overrides it, as assign's post-create failure does
+// (exit 5: the slot stayed free). Both output formats honor the override.
+func TestHookExitOverride(t *testing.T) {
+	for _, f := range []Format{FormatJSON, FormatText} {
+		var out, errOut bytes.Buffer
+		code := Write(Streams{Out: &out, Err: &errOut}, f, Response{Meta: meta(), Err: New(CodeHookFailed, "post-park failed").MarkChanged()}, nil)
+		if code != 7 {
+			t.Fatalf("format %d: hook_failed exit %d, want 7", f, code)
+		}
+		out.Reset()
+		errOut.Reset()
+		code = Write(Streams{Out: &out, Err: &errOut}, f, Response{Meta: meta(), Err: New(CodeHookFailed, "post-create failed").WithExit(5).MarkChanged()}, nil)
+		if code != 5 {
+			t.Fatalf("format %d: overridden hook_failed exit %d, want 5", f, code)
+		}
+		if f == FormatJSON {
+			if m := decode(t, out.Bytes()); m["exit"] != float64(5) || m["changed"] != true {
+				t.Fatalf("envelope must report the overridden exit: %v", m)
+			}
+		}
+	}
+	for _, bad := range []int{0, 8, -1} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("WithExit(%d) must panic: exits are 1..7", bad)
+				}
+			}()
+			New(CodeHookFailed, "x").WithExit(bad)
+		}()
+	}
+}
+
+func TestHookPlanChangedIsRetryableAndUnapprovedIsSix(t *testing.T) {
+	if e := New(CodePlanChanged, "x"); !e.Retryable || ExitCode(CodePlanChanged) != 5 {
+		t.Fatalf("plan_changed must be retryable exit 5: %+v", e)
+	}
+	if ExitCode(CodeHookUnapproved) != 6 {
+		t.Fatal("hook_unapproved must exit 6")
+	}
+}
+
+func TestHookLogPathInMeta(t *testing.T) {
+	var out bytes.Buffer
+	m := meta()
+	m.LogPath = "/state/logs/x.log"
+	Write(Streams{Out: &out, Err: &out}, FormatJSON, Response{Meta: m, Data: 1}, nil)
+	if got := decode(t, out.Bytes())["meta"].(map[string]any)["log_path"]; got != "/state/logs/x.log" {
+		t.Fatalf("meta.log_path: %v", got)
+	}
+	out.Reset()
+	Write(Streams{Out: &out, Err: &out}, FormatJSON, Response{Meta: meta(), Data: 1}, nil)
+	if _, has := decode(t, out.Bytes())["meta"].(map[string]any)["log_path"]; has {
+		t.Fatal("meta.log_path must be omitted when no hook ran")
 	}
 }
