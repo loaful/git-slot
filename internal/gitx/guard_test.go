@@ -94,7 +94,7 @@ func TestForbiddenArgvRefused(t *testing.T) {
 // discardForms are the only argv forms that discard work; each passes only
 // with AllowDiscard.
 var discardForms = []string{
-	"restore --source=HEAD --staged --worktree -- .",
+	"restore --source=HEAD --staged --worktree --no-recurse-submodules -- .",
 	"clean -fd",
 	"clean -fd -e /orphan/",
 	"clean -fd -e /a/b/ -e /c/",

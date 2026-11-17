@@ -376,7 +376,8 @@ func (r Runner) Detach(ctx context.Context, sha string) error {
 	return err
 }
 
-// RestoreTracked builds `git restore --source=HEAD --staged --worktree -- .`:
+// RestoreTracked builds
+// `git restore --source=HEAD --staged --worktree --no-recurse-submodules -- .`:
 // every tracked path, staged and in the worktree, back to HEAD. It discards
 // work, so it runs only With(AllowDiscard).
 func RestoreTracked() Cmd { return newCmd("restore", discardRestore...) }

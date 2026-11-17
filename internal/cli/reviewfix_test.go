@@ -485,3 +485,38 @@ func TestReviewfixAttachedRequiresAncestor(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewfixDiscardRestoreNoRecurse(t *testing.T) {
+	w := newSubWorld(t)
+	// libs/c is active in slot 0's config, but nobody can clone it: the slot
+	// keeps it uninitialized.
+	gone := filepath.Join(w.root, "gone.git")
+	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.path", "libs/c")
+	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.url", gone)
+	link := w.git(filepath.Join(w.repo, "libs/b"), "rev-parse", "HEAD")
+	w.git(w.repo, "update-index", "--add", "--cacheinfo", "160000,"+link+",libs/c")
+	w.git(w.repo, "add", ".gitmodules")
+	w.git(w.repo, "commit", "-q", "-m", "add libs/c, which nobody can clone")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	w.git(w.repo, "config", "submodule.c.url", gone)
+	e := wantError(t, w.do("assign", "feature"), 7, envelope.CodeSubmodulesIncomplete)
+	if fmt.Sprint(e["details"].(map[string]any)["submodules_uninitialized"]) != "[libs/c]" {
+		t.Fatalf("fixture: libs/c must be the uninitialized one: %v", e)
+	}
+	w.git(w.repo, "config", "submodule.recurse", "true")
+	s := w.slot(1)
+	w.write(filepath.Join(s, "libs/b", "b.txt"), "discard this\n")
+	w.write(filepath.Join(s, "top.txt"), "discard this too\n")
+	w.git(s, "add", "top.txt")
+
+	wantOK(t, w.do("park", "1", "--discard", "--confirm", "1"))
+	if _, err := os.Stat(filepath.Join(s, "top.txt")); !os.IsNotExist(err) {
+		t.Fatalf("the staged file was not discarded: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(s, "libs/b", "b.txt")); string(b) == "discard this\n" {
+		t.Fatal("libs/b's change was not discarded")
+	}
+	if br := w.git(s, "branch", "--show-current"); br != "" || strings.TrimSpace(w.mark(1)) != "git-slot:free" {
+		t.Fatalf("the slot was not released: branch %q mark %q", br, w.mark(1))
+	}
+}

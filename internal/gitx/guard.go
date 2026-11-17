@@ -19,7 +19,8 @@ import (
 type Capability uint8
 
 // AllowDiscard admits exactly the two discard forms of `park --discard`:
-// `restore --source=HEAD --staged --worktree -- .` and `clean -fd [-e <p>]...`.
+// `restore --source=HEAD --staged --worktree --no-recurse-submodules -- .` and
+// `clean -fd [-e <p>]...`.
 const AllowDiscard Capability = 1
 
 // Cmd is one git invocation: a subcommand and its arguments. It has no slot
@@ -607,8 +608,10 @@ func isKeepPattern(p string) bool {
 }
 
 // discardRestore is the one restore form: reset index and worktree of every
-// tracked path to HEAD.
-var discardRestore = []string{"--source=HEAD", "--staged", "--worktree", "--", "."}
+// tracked path to HEAD. It never recurses into submodules, whatever
+// submodule.recurse says: park discards each submodule on its own, and an
+// uninitialized one has nothing to restore.
+var discardRestore = []string{"--source=HEAD", "--staged", "--worktree", "--no-recurse-submodules", "--", "."}
 
 // checkDiscard admits restore and clean only in their exact discard forms,
 // and only with AllowDiscard. clean never takes -x/-X (ignored files are the
@@ -617,7 +620,7 @@ func checkDiscard(c Cmd) error {
 	form := ""
 	switch c.sub {
 	case "restore":
-		form = "restore --source=HEAD --staged --worktree -- ."
+		form = "restore --source=HEAD --staged --worktree --no-recurse-submodules -- ."
 		if strings.Join(c.args, "\x00") != strings.Join(discardRestore, "\x00") {
 			return fmt.Errorf("git %s refused: the only allowed restore is `git %s`", strings.Join(c.Argv(), " "), form)
 		}
