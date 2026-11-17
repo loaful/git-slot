@@ -858,6 +858,27 @@ func storeInside(modules, store string) error {
 	return nil
 }
 
+// checkStore refuses sm when the git dir it uses, or the store it would be
+// reattached to, is this slot's store under modules/ reached through a
+// symlink: a write there would land outside the slot. A git dir outside
+// modules/ (a checkout's own .git) is not git-slot's store and is left to
+// the other checks.
+func (sm *sub) checkStore() error {
+	if sm.modules == "" {
+		return nil
+	}
+	gitDir := sm.store
+	if _, err := os.Lstat(filepath.Join(sm.dir, ".git")); err == nil {
+		if gd, err := gitDirOf(sm.dir); err == nil {
+			gitDir = gd
+		}
+	}
+	if !within(sm.modules, gitDir) {
+		return nil
+	}
+	return storeInside(sm.modules, gitDir)
+}
+
 func joinRel(base, p string) string {
 	if base == "" {
 		return p

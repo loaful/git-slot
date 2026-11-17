@@ -748,6 +748,41 @@ func TestReviewfixLegitimateCleanSubmoduleRemove(t *testing.T) {
 	}
 }
 
+func TestReviewfixReattachRefusesSymlinkedStore(t *testing.T) {
+	w := parkedSubWorld(t)
+	checkout := filepath.Join(w.slot(1), "libs/b")
+	store := w.store(1, "bee")
+	external := filepath.Join(w.root, "external-store")
+	if err := os.Rename(store, external); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, store); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(checkout); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(checkout, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.git(w.repo, "--git-dir="+external, "config", "core.worktree", checkout)
+	before, err := os.ReadFile(filepath.Join(external, "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := wantError(t, w.do("assign", "next"), 5, envelope.CodePreconditionFailed)
+	if m, _ := e["message"].(string); !strings.Contains(m, "symlink") {
+		t.Fatalf("the refusal must name the symlink: %v", e)
+	}
+	after, _ := os.ReadFile(filepath.Join(external, "HEAD"))
+	if string(before) != string(after) {
+		t.Fatalf("assign wrote through the symlinked store: HEAD %q -> %q", before, after)
+	}
+	if _, err := os.Lstat(filepath.Join(checkout, ".git")); err == nil {
+		t.Fatal("assign wrote a gitfile pointing at the symlinked store")
+	}
+}
+
 // tagOnlyCommit makes a commit in libs/b's origin that only tag v2.0
 // reaches (no branch), pins origin's main to it, and returns it.
 func (w *subWorld) tagOnlyCommit() string {
