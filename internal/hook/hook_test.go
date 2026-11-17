@@ -291,3 +291,39 @@ func TestHookRejectedStopsAtFirstFailureUserFirst(t *testing.T) {
 		t.Fatal("hook stderr must reach the log")
 	}
 }
+
+// TestHookApproveConcurrentApprovalsAllLand: approvals are a read-modify-
+// write of one file; parallel `hook approve` runs of different hooks must
+// each land, none overwriting another's.
+func TestHookApproveConcurrentApprovalsAllLand(t *testing.T) {
+	const n = 16
+	var hooks []config.Hook
+	for i := range n {
+		hooks = append(hooks, proj(config.PreAssign, "h"+strconv.Itoa(i), "true"))
+	}
+	cfg := config.Config{Hooks: hooks}
+	for round := range 5 {
+		state := t.TempDir()
+		errs := make(chan error, n)
+		for _, h := range hooks {
+			go func() {
+				_, _, err := Approve(state, "/repo/.git", cfg, Digest("/repo/.git", h), now())
+				errs <- err
+			}()
+		}
+		for range n {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: approve: %v", round, err)
+			}
+		}
+		entries, err := List(state, "/repo/.git", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if !e.Approved {
+				t.Fatalf("round %d: approval of %s was lost", round, e.Name)
+			}
+		}
+	}
+}

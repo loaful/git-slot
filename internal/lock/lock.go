@@ -290,10 +290,23 @@ func orderError(what string) error {
 	return envelope.New(envelope.CodeInternal, "lock order violation: %s", what)
 }
 
-// acquire opens path and polls a non-blocking exclusive flock every poll
-// until it is granted, wait elapses (resource_locked), or ctx ends
-// (ctx.Err()).
-func acquire(ctx context.Context, path string, wait, poll time.Duration) (*os.File, error) {
+// Dir takes an exclusive lock on the existing directory dir itself (the
+// state dir, for approvals.json's read-modify-write), polled like the
+// pool's locks; it creates no file. It stands apart from the pool order:
+// take it holding no pool or slot lock. release drops it.
+func Dir(ctx context.Context, dir string, wait time.Duration) (release func() error, err error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "open %s to lock it: %v", dir, err)
+	}
+	if err := poll(ctx, f, dir, wait, pollInterval); err != nil {
+		return nil, err
+	}
+	return f.Close, nil
+}
+
+// acquire opens path and polls its flock (poll).
+func acquire(ctx context.Context, path string, wait, interval time.Duration) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "create lock dir: %v", err)
 	}
@@ -301,30 +314,40 @@ func acquire(ctx context.Context, path string, wait, poll time.Duration) (*os.Fi
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "open lock %s: %v", path, err)
 	}
+	if err := poll(ctx, f, path, wait, interval); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// poll tries a non-blocking exclusive flock on f every interval until it
+// is granted, wait elapses (resource_locked), or ctx ends (ctx.Err()). On
+// failure it closes f.
+func poll(ctx context.Context, f *os.File, path string, wait, interval time.Duration) error {
 	start := time.Now()
 	deadline := start.Add(wait)
 	for {
 		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		switch {
 		case err == nil:
-			return f, nil
+			return nil
 		case errors.Is(err, unix.EINTR):
 			continue
 		case !errors.Is(err, unix.EWOULDBLOCK):
 			_ = f.Close()
-			return nil, envelope.New(envelope.CodeInternal, "flock %s: %v", path, err)
+			return envelope.New(envelope.CodeInternal, "flock %s: %v", path, err)
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			_ = f.Close()
-			return nil, locked(path, time.Since(start))
+			return locked(path, time.Since(start))
 		}
-		t := time.NewTimer(min(poll, remaining))
+		t := time.NewTimer(min(interval, remaining))
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			_ = f.Close()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-t.C:
 		}
 	}
