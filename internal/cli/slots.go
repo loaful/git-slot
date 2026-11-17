@@ -38,6 +38,7 @@ func slotVerbs() []*registry.Verb {
 				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it, else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
 				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
+				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: created at the parent's recorded commit, kept when the branch contains it, fast-forwarded when behind; a diverged one is anchor_conflict and a changed one dirty (exit 5, nothing changed); a failed clone is submodules_incomplete (exit 7) and rerunning retries it",
 			},
 			Examples: []string{"git-slot assign feat/login", "git-slot assign fix/crash --from v2.3.1", "git-slot assign feat/login --dry-run --json"},
 			Run:      runAssign, Text: textAssign,
@@ -136,10 +137,13 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 		// The slot holds the branch; the clones that failed are what is
 		// missing (exit 7), and rerunning assign retries them.
 		out.Incomplete = true
-		return out, envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned: %s", res.SlotID, res.Branch, n, strings.Join(res.SubmodulesUninitialized, ", ")).
+		e := envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned: %s", res.SlotID, res.Branch, n, strings.Join(res.SubmodulesUninitialized, ", ")).
 			WithNextAction(sanitize.Command(registry.Program, "assign", res.Branch)).
-			WithDetails(map[string]any{"submodules_uninitialized": res.SubmodulesUninitialized, "submodules": res.Submodules}).
-			MarkChanged()
+			WithDetails(map[string]any{"submodules_uninitialized": res.SubmodulesUninitialized, "submodules": res.Submodules})
+		if res.Changed {
+			e.MarkChanged()
+		}
+		return out, e
 	}
 	return out, nil
 }

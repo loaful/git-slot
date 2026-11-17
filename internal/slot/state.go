@@ -77,7 +77,7 @@ const (
 	OpRevert     Op = "revert"
 )
 
-// ProblemCode is a closed set; s3 adds the submodule codes.
+// ProblemCode is a closed set; the submodule codes are in submodule.go.
 type ProblemCode string
 
 const (
@@ -134,7 +134,7 @@ type parent struct {
 }
 
 // members are the slot's parent and its initialized active submodules;
-// missing are active submodules whose directory is gone.
+// missing are active submodules whose directory, or git dir, is gone.
 func (r *Repo) members(ctx context.Context, s Slot) ([]member, []*sub, error) {
 	subs, missing, err := r.walk(ctx, s)
 	if err != nil {

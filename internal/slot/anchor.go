@@ -184,6 +184,10 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 			return nil, "", err
 		}
 	}
+	if how == MatHeal && on == "" {
+		// The heal leaves a detached clone at its gitlink.
+		head = sm.gitlink
+	}
 	st := &step{rel: sm.rel, dir: sm.dir, git: sm.git, branch: branch, prevBranch: on, prevHead: head}
 	if !fresh && on == branch {
 		// Already anchored: nothing moves, so neither ancestry nor

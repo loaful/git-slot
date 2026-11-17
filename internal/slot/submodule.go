@@ -31,6 +31,9 @@ const (
 	// ProblemSubmoduleOtherBranch: the submodule is on another branch than
 	// the slot's.
 	ProblemSubmoduleOtherBranch ProblemCode = "submodule_other_branch"
+	// ProblemGitDirMissing: the submodule's .git file names a git dir
+	// that no longer exists.
+	ProblemGitDirMissing ProblemCode = "gitdir_missing"
 	// ProblemNotAtGitlink: a free slot's submodule is not detached at the
 	// commit the parent records for it.
 	ProblemNotAtGitlink ProblemCode = "not_at_gitlink"
@@ -240,13 +243,20 @@ func (s *sub) materializeHow(ctx context.Context) (string, error) {
 
 // materialized: the submodule has a git dir in the slot.
 func (s *sub) materialized() bool {
-	_, err := gitDirOf(s.dir)
-	return err == nil
+	gitDir, err := gitDirOf(s.dir)
+	return err == nil && isGitDir(gitDir)
+}
+
+// dangling: the submodule's .git exists but names no git dir (its module
+// store was deleted).
+func (s *sub) dangling() bool {
+	_, err := os.Lstat(filepath.Join(s.dir, ".git"))
+	return err == nil && !s.materialized()
 }
 
 // walk lists the slot's active submodules that are materialized, parents
 // before their own submodules, each at the gitlink its container's HEAD
-// records. missing are active submodules whose directory is gone.
+// records. missing are active submodules whose directory, or git dir, is gone.
 func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, err error) {
 	root, err := r.rootFrame(ctx, s)
 	if err != nil {
@@ -267,7 +277,7 @@ func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, e
 				continue
 			}
 			sm := r.subOf(f, d)
-			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) || sm.dangling() {
 				missing = append(missing, sm)
 				continue
 			}
@@ -432,6 +442,14 @@ func (r *Repo) slotRootOf(dir string) string {
 // directory back, then it reads as not yet cloned and the next assign
 // materializes it.
 func (s *sub) missingProblem(branch string) Problem {
+	if s.dangling() {
+		gitfile := filepath.Join(s.dir, ".git")
+		return Problem{
+			Code: ProblemGitDirMissing, Member: s.rel,
+			Message:    "submodule " + s.rel + "'s .git names a git dir that is gone; restore that module store, or move the directory away and assign again",
+			NextAction: sanitize.Command("cat", gitfile),
+		}
+	}
 	fix := sanitize.Command("mkdir", "-p", s.dir)
 	if branch != "" {
 		fix = sanitize.Command("git-slot", "assign", branch)

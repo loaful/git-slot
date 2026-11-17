@@ -136,7 +136,14 @@ func subRows(t *testing.T, d map[string]any) map[string]map[string]any {
 
 func TestSubmoduleMaterializeHardlinksWithoutAlternates(t *testing.T) {
 	w := newSubWorld(t)
+	sharedConfig, err := os.ReadFile(filepath.Join(w.repo, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	res := data(t, w.do("assign", "feat"))
+	if after, _ := os.ReadFile(filepath.Join(w.repo, ".git", "config")); string(after) != string(sharedConfig) {
+		t.Fatalf("assign wrote slot 0's shared config:\n%s\n---\n%s", sharedConfig, after)
+	}
 	s := w.slot(1)
 	subs := subRows(t, res)
 	for path, store := range map[string]string{
@@ -492,5 +499,93 @@ func TestSubmoduleRemoveFreeSlot(t *testing.T) {
 		if _, err2 := os.Stat(filepath.Join(outside, "a", "a.txt")); err2 != nil {
 			t.Fatalf("remove deleted through the symlink: %v", err2)
 		}
+	}
+}
+
+// TestSubmoduleHalfCheckoutHealsAnInterruptedSeedClone: git-slot died
+// right after the hardlink clone, before it dropped the lent remote,
+// recorded origin, checked out, and deleted the lent branch (slot 0's
+// libs/a is on a branch away from the gitlink). The next assign finishes
+// the clone as if it had never stopped.
+func TestSubmoduleHalfCheckoutHealsAnInterruptedSeedClone(t *testing.T) {
+	w := newSubWorld(t)
+	seedWork := filepath.Join(w.repo, "libs/a")
+	w.git(seedWork, "switch", "-q", "-c", "wip")
+	w.write(filepath.Join(seedWork, "wip.txt"), "w")
+	w.git(seedWork, "add", ".")
+	w.git(seedWork, "commit", "-q", "-m", "wip")
+	data(t, w.do("assign", "x"))
+	s := w.slot(1)
+	a := filepath.Join(s, "libs/a")
+	store := w.store(1, "libs/a")
+	for _, p := range []string{store, a} {
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.git(s, "clone", "-q", "--no-checkout", "--origin=git-slot-seed", "--separate-git-dir="+store, filepath.Join(w.repo, ".git", "modules", "libs/a"), a)
+	if b, _ := w.head(a); b != "wip" {
+		t.Fatalf("fixture: the interrupted clone should sit on the lent branch, got %q", b)
+	}
+
+	res := data(t, w.do("assign", "x"))
+	g := w.gitlink(s, "HEAD", "libs/a")
+	if b, sha := w.head(a); b != "x" || sha != g {
+		t.Fatalf("healed libs/a on %q at %s, want x at %s (%v)", b, sha, g, subRows(t, res)["libs/a"])
+	}
+	if u := w.git(a, "remote"); u != "origin" {
+		t.Fatalf("remotes after heal: %q", u)
+	}
+	if u := w.git(a, "remote", "get-url", "origin"); u != w.a {
+		t.Fatalf("origin after heal: %s", u)
+	}
+	if refs := w.git(a, "for-each-ref", "--format=%(refname)"); refs != "refs/heads/x" {
+		t.Fatalf("refs after heal: %q", refs)
+	}
+	if st := w.git(a, "status", "--porcelain"); st != "" {
+		t.Fatalf("healed libs/a dirty: %q", st)
+	}
+	if ls := rows2(t, w); ls["state"] != "attached" {
+		t.Fatalf("slot after heal: %v", ls)
+	}
+}
+
+// A submodule whose module store was deleted (its .git file now names
+// nothing) is a problem in ls, not a failure of ls.
+func TestSubmoduleLsSurvivesAGoneModuleStore(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	if err := os.RemoveAll(w.store(1, "bee")); err != nil {
+		t.Fatal(err)
+	}
+	ls := rows2(t, w)
+	got := ""
+	for _, it := range ls["problems"].([]any) {
+		p := it.(map[string]any)
+		got += p["member"].(string) + ":" + p["code"].(string) + " "
+	}
+	if ls["state"] != "broken" || !strings.Contains(got, "libs/b:gitdir_missing") {
+		t.Fatalf("gone module store: %v", ls)
+	}
+}
+
+// A submodule assign would move (detached at its gitlink) that has
+// changes stops the whole assign with dirty, exit 5, nothing moved.
+func TestAnchorDirtySubmoduleRefusesWithDirty(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	b := filepath.Join(w.slot(1), "libs/b")
+	w.git(b, "switch", "-q", "--detach")
+	w.write(filepath.Join(b, "wip.txt"), "x")
+	m := envelopeOf(t, w.do("assign", "feat"))
+	e := m["error"].(map[string]any)
+	if m["exit"] != float64(5) || e["code"] != string(envelope.CodeDirty) || e["details"].(map[string]any)["member"] != "libs/b" || m["changed"] != false {
+		t.Fatalf("dirty submodule: %v", m)
+	}
+	if br, _ := w.head(b); br != "" {
+		t.Fatalf("dirty libs/b was moved to %q", br)
 	}
 }

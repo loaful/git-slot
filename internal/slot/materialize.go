@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/gitx"
 )
 
 // How many submodules materialize at once: clones from a local store are
@@ -133,7 +134,7 @@ func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan 
 			return MatHeal, false, false, "", err
 		}
 		defer release()
-		if err := sm.heal(ctx); err != nil {
+		if err := sm.finishClone(ctx); err != nil {
 			return MatHeal, false, true, "the interrupted checkout could not be healed: " + envelope.As(err).Message, nil
 		}
 		return MatHeal, true, true, "", nil
@@ -260,6 +261,65 @@ func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan str
 	return envelope.New(envelope.CodeGitFailed, "submodule %s: origin sent no commit %s", sm.rel, commit)
 }
 
+// finishClone heals a clone that stopped before its checkout, wherever it
+// stopped: it drops what the borrowed store lent (its remote, and each
+// branch that is only a copy of a lent ref), records the real origin,
+// checks the files out (heal), and detaches at the gitlink unless HEAD is
+// on a branch of this slot. Every step is a no-op when already done.
+func (sm *sub) finishClone(ctx context.Context) error {
+	cfg, err := sm.git.ConfigList(ctx)
+	if err != nil {
+		return err
+	}
+	refs, err := sm.git.LocalBranches(ctx)
+	if err != nil {
+		return err
+	}
+	lent := map[string]string{}
+	for _, ref := range refs {
+		if ref.Upstream == "" {
+			continue
+		}
+		if up, found, err := sm.git.Commit(ctx, ref.Upstream); err != nil {
+			return err
+		} else if found && up == ref.SHA {
+			lent[ref.Name] = ref.SHA
+		}
+	}
+	if lastValue(cfg, "remote."+gitx.SeedRemote+".url") != "" {
+		if err := sm.git.DropSeed(ctx); err != nil {
+			return err
+		}
+	}
+	if lastValue(cfg, "remote.origin.url") == "" {
+		if err := sm.git.AddOrigin(ctx, sm.url); err != nil {
+			return err
+		}
+	}
+	if err := sm.heal(ctx); err != nil {
+		return err
+	}
+	on, head, err := sm.git.HeadBranch(ctx)
+	if err != nil {
+		return err
+	}
+	_, onLent := lent[on]
+	if (on == "" && head != sm.gitlink) || onLent {
+		if err := sm.ensureCommit(ctx, sm.gitlink, nil); err != nil {
+			return err
+		}
+		if err := sm.git.Detach(ctx, sm.gitlink); err != nil {
+			return err
+		}
+	}
+	for name, sha := range lent {
+		if err := sm.git.DeleteBranch(ctx, name, sha); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // heal checks out a clone that stopped before its checkout: the index from
 // HEAD, then the files missing from the worktree. Files already there stay.
 func (sm *sub) heal(ctx context.Context) error {
@@ -284,7 +344,7 @@ func (sm *sub) reattach(ctx context.Context) error {
 		return err
 	}
 	if half {
-		return sm.heal(ctx)
+		return sm.finishClone(ctx)
 	}
 	return sm.git.RestoreMissing(ctx)
 }
