@@ -415,9 +415,16 @@ func TestHookPostCreateFailureLeavesTheSlotFree(t *testing.T) {
 	if row["state"] != "free" || row["branch"] != "" {
 		t.Fatalf("the new slot must stay free: %v", row)
 	}
-	// A rerun takes the free slot without creating one.
+	// The next_action reruns the hook on the free slot once it is fixed.
 	w.project(assignHooks(w, nil)...)
 	w.approveAll()
+	os.RemoveAll(w.out)
+	next := strings.Fields(e["next_action"].(string))[1:]
+	data(t, w.do(next...))
+	if c := w.stdin("post-create"); c["slot"] != float64(1) || c["path"] != w.slot(1) {
+		t.Fatalf("hook run post-create: %v", c)
+	}
+	// A rerun takes the free slot without creating one.
 	os.RemoveAll(w.out)
 	if res := data(t, w.do("assign", "feat")); res["slot"] != float64(1) || res["created_slot"] != false {
 		t.Fatalf("rerun: %v", res)
@@ -610,7 +617,7 @@ func TestHookRunVerb(t *testing.T) {
 func TestHookTimeoutRejectsAndKills(t *testing.T) {
 	w := newHookWorld(t)
 	w.user(hookLine("pre-assign", "slow", "sleep 30"))
-	r := w.do("assign", "feat", "--timeout", "1s")
+	r := w.do("assign", "feat", "--timeout", "3s")
 	e := wantError(t, r, 5, envelope.CodeHookRejected)
 	if e["details"].(map[string]any)["timed_out"] != true {
 		t.Fatalf("details: %v", e)
@@ -655,5 +662,90 @@ func TestHookSubmoduleListsReachTheHooks(t *testing.T) {
 		if got := lines(ph + ".uninit"); got != "libs/b" {
 			t.Errorf("%s uninitialized: %q", ph, got)
 		}
+	}
+}
+
+// TestHookRejectedDestructivePreflightKeepsEverything: the preflight of an
+// abandon or a remove is the real command stopped at its gate, so a pre-*
+// hook that rejects must leave every change, commit, branch, and slot.
+func TestHookRejectedDestructivePreflightKeepsEverything(t *testing.T) {
+	w := newHookWorld(t)
+	w.user(hookLine("pre-park", "deny", "exit 1"), hookLine("pre-remove", "deny", "exit 1"))
+	data(t, w.do("assign", "feat"))
+	s := w.slot(1)
+	w.writeFile(filepath.Join(s, "scratch.txt"), "keep me\n")
+	unpushed := w.commit(s, "unpushed")
+	wantError(t, w.do("park", "feat", "--discard", "--confirm", "1"), 5, envelope.CodeHookRejected)
+	if _, err := os.Stat(filepath.Join(s, "scratch.txt")); err != nil {
+		t.Fatalf("a rejected abandon discarded the untracked file: %v", err)
+	}
+	if b := w.git(s, "branch", "--show-current"); b != "feat" || w.git(s, "rev-parse", "HEAD") != unpushed || strings.TrimSpace(w.mark(1)) != "git-slot:attached" {
+		t.Fatalf("a rejected abandon moved the slot: branch %q mark %q", b, w.mark(1))
+	}
+	data(t, w.do("park", "feat", "--discard", "--confirm", "1", "--no-hooks"))
+	wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodeHookRejected)
+	if row := rows(t, w.do("ls"))[0]; row["state"] != "free" || row["path"] != s {
+		t.Fatalf("a rejected remove deleted the slot: %v", row)
+	}
+}
+
+// TestHookPreHooksKeepSubmoduleAndSquashOutcomes: a verb with pre-* hooks
+// plans through its gate (the preview, the fetch) before writing; with
+// hooks that approve everything, the outcomes stay those of a run without
+// hooks: a failed clone is still exit 7, a slot with submodules still
+// goes, and a squash merge origin made while the local origin/main is
+// stale is still delivered (a no-fetch plan would refuse it).
+func TestHookPreHooksKeepSubmoduleAndSquashOutcomes(t *testing.T) {
+	sw := newSubWorld(t)
+	approve := strings.Join([]string{hookLine("pre-assign", "ok", "true"), hookLine("pre-create", "ok", "true"),
+		hookLine("pre-park", "ok", "true"), hookLine("pre-remove", "ok", "true")}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(sw.env["GIT_SLOT_STATE_DIR"], "config.toml"), []byte(approve), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(sw.repo, ".git", "modules", "bee")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(sw.b, sw.b+".away"); err != nil {
+		t.Fatal(err)
+	}
+	r := sw.do("assign", "feat")
+	wantError(t, r, 7, envelope.CodeSubmodulesIncomplete)
+	if u := envelopeOf(t, r)["data"].(map[string]any)["submodules_uninitialized"].([]any); len(u) != 1 || u[0] != "libs/b" {
+		t.Fatalf("uninitialized: %v", u)
+	}
+	if err := os.Rename(sw.b+".away", sw.b); err != nil {
+		t.Fatal(err)
+	}
+	data(t, sw.do("assign", "feat"))
+	sw.park(1, "feat")
+	if gone := data(t, sw.do("remove", "1", "--confirm", "1")); gone["changed"] != true {
+		t.Fatalf("remove with submodules: %v", gone)
+	}
+
+	w := newRepoWorld(t)
+	if err := os.WriteFile(filepath.Join(w.env["GIT_SLOT_STATE_DIR"], "config.toml"), []byte(approve), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data(t, w.do("assign", "feat"))
+	s := w.slot(1)
+	put := func(dir string) {
+		if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("one\ntwo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		w.git(dir, "add", "f.txt")
+		w.git(dir, "commit", "-q", "-m", "f")
+	}
+	put(s)
+	// origin squash-merges the same change from another clone; this
+	// repository's origin/main does not know yet.
+	other := filepath.Join(w.root, "other")
+	w.git(w.root, "clone", "-q", w.origin, other)
+	w.commit(other, "unrelated")
+	put(other)
+	w.git(other, "push", "-q", "origin", "main")
+	wantError(t, w.do("park", "feat", "--dry-run"), 5, envelope.CodeUnpushedCommits)
+	res := data(t, w.do("park", "feat"))
+	if m := res["members"].([]any)[0].(map[string]any); m["delivered"] != "squash" {
+		t.Fatalf("hooked park of a squash-merged slot: %v", m)
 	}
 }

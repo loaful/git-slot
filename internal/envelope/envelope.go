@@ -89,7 +89,7 @@ var codeTable = []CodeInfo{
 	{CodeAnchorConflict, 5, false, "a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed"},
 	{CodeUnpushedCommits, 5, false, "park would drop commits that reached no origin (details.members names each member and its commits); nothing was changed. Push them, or abandon them with --discard --confirm <slot>"},
 	{CodeHookUnapproved, 6, false, "a project hook the command could run has not been approved; details.unapproved lists each (phase, name, command, digest) and next_action approves one. Nothing was changed"},
-	{CodeHookRejected, 5, false, "a pre-* hook exited non-zero (or timed out) before anything was locked or written; details name the hook and meta.log_path holds its output"},
+	{CodeHookRejected, 5, false, "a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output"},
 	{CodePlanChanged, 5, true, "between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry"},
 	{CodeHookFailed, 7, false, "a post-* hook failed after the command reached its target (exit 7, changed: true); a post-create hook inside assign exits 5 instead, leaving the new slot free. details name the hook and meta.log_path holds its output"},
 	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries"},

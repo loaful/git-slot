@@ -127,7 +127,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
 | `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
 | `dirty` | 5 | false | a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed |
-| `hook_rejected` | 5 | false | a pre-* hook exited non-zero (or timed out) before anything was locked or written; details name the hook and meta.log_path holds its output |
+| `hook_rejected` | 5 | false | a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output |
 | `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned or removed |
 | `plan_changed` | 5 | true | between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry |
 | `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
