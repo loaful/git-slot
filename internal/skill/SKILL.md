@@ -7,6 +7,14 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 
 `git-slot` keeps reusable worktrees in `<repo>.slots/slot-NN` beside a repository. Gitignored build caches stay warm because a slot is reused, not recreated. The version of this file is locked to the binary: `git-slot skill show` prints the copy that matches it.
 
+## Slots and their states
+
+- Slot 0 is the repository's main worktree: `git-slot path 0` finds it, and nothing assigns or removes it. Slots 1..N live in `<repo>.slots/slot-NN` beside it.
+- `git-slot ls` derives each slot's state on every call, from git and the slot locks; nothing is cached: `busy` (another git-slot is working in it), `free` (detached, clean, ready to hand out), `attached` (holds a branch, or the user detached HEAD inside it: `detached_by_user`), or `broken` (each `problems[]` entry has a `code` and the `next_action` that fixes it).
+- `git-slot assign <branch>` is the way to get a worktree for a branch. It is idempotent: it returns the slot already holding the branch with `changed: false`. A new branch starts at `--from <rev>`, or else at origin's default branch, and never tracks an upstream. `data.start_point` says which (`source`: `explicit`, `remote`, or `local` with the warning `stale_base_source` when origin did not answer).
+- Every slot is locked with git's own worktree lock, so `git worktree remove` and other tools refuse to delete it. Use `git-slot remove <slot> --confirm <slot>`, which deletes only a `free` slot.
+- Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), or `start_point_conflict`.
+
 ## Calling it
 
 - Off a terminal, or with `--json`, every command prints exactly one JSON envelope on stdout and nothing on stderr: `{"ok": true, "v": 1, "data": ..., "meta": ..., "warnings": []}`. A failure is `{"ok": false, "v": 1, "error": {"code", "message", "retryable", "hint", "next_action", "details"}, "changed": false, "exit": N, ...}`. Branch on `error.code` and the exit status, never on `message`. The one exception is a command whose schema says `"output": "text"` (output meant for `eval`): it prints raw text, and on failure leaves stdout empty and writes the diagnostic to stderr, unless you pass `--json`.
@@ -19,6 +27,23 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 ## Commands
 
 <!-- BEGIN GENERATED: commands -->
+- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
+  - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
+  - `--from`: start a new branch here instead of origin's default branch
+  - `--slot`: use this free slot instead of the lowest one
+  - `--dry-run`: choose the slot and start point and report them; change nothing
+  - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
+  - `--timeout`: give up when the whole command (network included) takes longer
+- `git-slot ls [--changes] [--fields <fields>] [--limit <n>]` — list the pool's slots with their derived state, branch, head, path, and problems (read-only)
+  - `--changes`: add each slot's changed paths (at most 20, with count and truncated)
+  - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,op,path,problems,slot,state
+  - `--limit`: list at most this many slots; total and truncated say how many exist
+- `git-slot path <target>` — print the directory of a slot, of the slot holding a branch, or of slot 0 (the main worktree) (read-only)
+  - `<target>` (target): 0, a slot (3, slot-03), or a branch name
+- `git-slot remove <slot> [--confirm <slot>] [--dry-run]` — delete a free slot's worktree; slot 0 and slots that are not free are refused (mutating, --dry-run, needs --confirm)
+  - `<slot>` (slot): the slot to delete (3, 03, or slot-03)
+  - `--confirm`: repeat the slot to confirm; -y/--yes does not
+  - `--dry-run`: check that the slot could be removed; change nothing
 - `git-slot version` — print the build version (read-only)
 - `git-slot schema [target]` — describe every command, flag, input kind, and exit code as JSON (read-only)
   - `<target>` (name): a command id such as skill.install, a group name, or errors
