@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -31,6 +32,13 @@ const DefaultWait = 10 * time.Second
 const RetryAfter = time.Second
 
 const pollInterval = 25 * time.Millisecond
+
+// claimBudget and claimPoll are TryClaim's retry window: long enough to
+// outlast a Busy probe's momentary shared lock, short enough to stay a try.
+const (
+	claimBudget = 5 * time.Millisecond
+	claimPoll   = 250 * time.Microsecond
+)
 
 // MaxSlot bounds slot numbers (slot-01 .. slot-999); slot 0 is the main
 // worktree and is never locked.
@@ -58,7 +66,8 @@ type Slot struct {
 	f *os.File
 	p *Pool
 
-	once sync.Once
+	once     sync.Once
+	released atomic.Bool
 }
 
 // N is the slot number.
@@ -68,6 +77,7 @@ func (s *Slot) N() int { return s.n }
 func (s *Slot) Release() error {
 	var err error
 	s.once.Do(func() {
+		s.released.Store(true)
 		err = s.f.Close()
 		s.p.mu.Lock()
 		s.p.slotsHeld--
@@ -82,28 +92,35 @@ type Claimer struct {
 	p       *Pool
 	ctx     context.Context
 	claimed []*Slot
+	byN     map[int]*Slot
 	done    bool
 }
 
-// TryClaim takes slot n without waiting: a resource_locked error means
-// another process holds it (Busy).
+// TryClaim takes slot n without waiting for another holder: a
+// resource_locked error means the slot is busy. It retries for a few
+// milliseconds so a concurrent Busy probe (a momentary shared lock) cannot
+// make an idle slot look taken.
 func (c *Claimer) TryClaim(n int) (*Slot, error) {
 	if c.done {
 		return nil, orderError("TryClaim after Select returned")
 	}
-	s, err := c.p.take(c.ctx, n, 0)
+	if s := c.byN[n]; s != nil && !s.released.Load() {
+		return nil, orderError(fmt.Sprintf("slot %d claimed twice in one Select", n))
+	}
+	s, err := c.p.take(c.ctx, n, claimBudget, claimPoll)
 	if err != nil {
 		return nil, err
 	}
 	c.claimed = append(c.claimed, s)
+	c.byN[n] = s
 	return s, nil
 }
 
 // Select takes pool.lock (waiting up to wait), runs choose, releases
 // pool.lock, and returns the one slot choose returned still held. Every
-// other slot choose claimed is released; if choose fails, all are, and its
-// error is returned unchanged.
-func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Claimer) (*Slot, error)) (*Slot, error) {
+// other slot choose claimed is released; if choose fails or panics, all
+// are, and its error (or panic) comes back unchanged.
+func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Claimer) (*Slot, error)) (chosen *Slot, err error) {
 	p.mu.Lock()
 	switch {
 	case p.poolHeld:
@@ -115,76 +132,92 @@ func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Clai
 	}
 	p.mu.Unlock()
 
-	pf, err := acquire(ctx, filepath.Join(p.dir, "pool.lock"), wait)
+	pf, err := acquire(ctx, filepath.Join(p.dir, "pool.lock"), wait, pollInterval)
 	if err != nil {
 		return nil, err
 	}
 	p.setPoolHeld(true)
-	c := &Claimer{p: p, ctx: ctx}
-	chosen, chooseErr := choose(c)
-	c.done = true
-	p.setPoolHeld(false)
-	closeErr := pf.Close()
-
-	owned := false
-	for _, s := range c.claimed {
-		if s == chosen {
-			owned = true
-			continue
+	c := &Claimer{p: p, ctx: ctx, byN: map[int]*Slot{}}
+	defer func() {
+		c.done = true
+		p.setPoolHeld(false)
+		if closeErr := pf.Close(); closeErr != nil && err == nil {
+			chosen, err = nil, envelope.New(envelope.CodeInternal, "release pool.lock: %v", closeErr)
 		}
-		_ = s.Release()
-	}
+		for _, s := range c.claimed {
+			if s != chosen || err != nil {
+				_ = s.Release()
+			}
+		}
+		if err != nil {
+			chosen = nil
+		}
+	}()
+	chosen, err = choose(c)
 	switch {
-	case chooseErr != nil:
-		if owned {
-			_ = chosen.Release()
-		}
-		return nil, chooseErr
+	case err != nil:
+		return nil, err
 	case chosen == nil:
 		return nil, orderError("choose returned neither a slot nor an error")
-	case !owned:
+	case c.byN[chosen.n] != chosen:
 		return nil, orderError("choose returned a slot it did not claim")
-	case closeErr != nil:
-		_ = chosen.Release()
-		return nil, envelope.New(envelope.CodeInternal, "release pool.lock: %v", closeErr)
+	case chosen.released.Load():
+		return nil, orderError("choose returned a slot it already released")
 	}
 	return chosen, nil
 }
 
-// Slot waits up to wait for slot-NN.lock, without the pool lock: the path
-// for commands that already know their slot (park, remove).
+// Slot waits up to wait for slot-NN.lock, holding no other lock: the path
+// for commands that already know their slot (park, remove). Waiting while
+// holding pool.lock or another slot could deadlock, so both are refused.
 func (p *Pool) Slot(ctx context.Context, n int, wait time.Duration) (*Slot, error) {
 	p.mu.Lock()
-	held := p.poolHeld
+	pool, slots := p.poolHeld, p.slotsHeld
 	p.mu.Unlock()
-	if held {
+	switch {
+	case pool:
 		return nil, orderError("blocking wait for a slot lock while holding pool.lock; use Claimer.TryClaim")
+	case slots > 0:
+		return nil, orderError("blocking wait for a slot lock while holding another slot lock")
 	}
-	return p.take(ctx, n, wait)
+	return p.take(ctx, n, wait, pollInterval)
 }
 
-// Busy reports whether another holder has slot n's lock, by trying it and
-// releasing at once. A slot this Pool holds itself also reads as busy.
+// Busy reports whether some process holds slot n's lock. It is read-only:
+// it creates neither the lock file nor its directory, and probes with a
+// shared lock so concurrent probes never see each other. A slot this Pool
+// holds itself also reads as busy.
 func (p *Pool) Busy(n int) (bool, error) {
 	if err := checkSlot(n); err != nil {
 		return false, err
 	}
-	f, err := acquire(context.Background(), p.slotPath(n), 0)
-	var e *envelope.Error
-	if errors.As(err, &e) && e.Code == envelope.CodeResourceLocked {
-		return true, nil
+	f, err := os.Open(p.slotPath(n))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, envelope.New(envelope.CodeInternal, "open lock %s: %v", p.slotPath(n), err)
 	}
-	return false, f.Close()
+	defer f.Close()
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+		switch {
+		case err == nil:
+			return false, nil
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.EWOULDBLOCK):
+			return true, nil
+		}
+		return false, envelope.New(envelope.CodeInternal, "flock %s: %v", p.slotPath(n), err)
+	}
 }
 
-func (p *Pool) take(ctx context.Context, n int, wait time.Duration) (*Slot, error) {
+func (p *Pool) take(ctx context.Context, n int, wait, poll time.Duration) (*Slot, error) {
 	if err := checkSlot(n); err != nil {
 		return nil, err
 	}
-	f, err := acquire(ctx, p.slotPath(n), wait)
+	f, err := acquire(ctx, p.slotPath(n), wait, poll)
 	if err != nil {
 		return nil, err
 	}
@@ -215,9 +248,10 @@ func orderError(what string) error {
 	return envelope.New(envelope.CodeInternal, "lock order violation: %s", what)
 }
 
-// acquire opens path and polls a non-blocking exclusive flock until it is
-// granted, wait elapses (resource_locked), or ctx ends (ctx.Err()).
-func acquire(ctx context.Context, path string, wait time.Duration) (*os.File, error) {
+// acquire opens path and polls a non-blocking exclusive flock every poll
+// until it is granted, wait elapses (resource_locked), or ctx ends
+// (ctx.Err()).
+func acquire(ctx context.Context, path string, wait, poll time.Duration) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "create lock dir: %v", err)
 	}
@@ -243,7 +277,7 @@ func acquire(ctx context.Context, path string, wait time.Duration) (*os.File, er
 			_ = f.Close()
 			return nil, locked(path, time.Since(start))
 		}
-		t := time.NewTimer(min(pollInterval, remaining))
+		t := time.NewTimer(min(poll, remaining))
 		select {
 		case <-ctx.Done():
 			t.Stop()

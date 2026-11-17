@@ -21,7 +21,7 @@ const helperEnv = "GIT_SLOT_LOCK_HELPER_PATH"
 // test binary takes that lock, says "held", and sleeps until killed.
 func TestMain(m *testing.M) {
 	if path := os.Getenv(helperEnv); path != "" {
-		f, err := acquire(context.Background(), path, 0)
+		f, err := acquire(context.Background(), path, 0, pollInterval)
 		if err != nil {
 			os.Exit(3)
 		}
@@ -298,5 +298,165 @@ func TestLockCancelledContextStopsWaiting(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatal("cancellation did not stop the wait")
+	}
+}
+
+// TestLockBusyProbeIsReadOnly: probing creates nothing (no locks dir, no
+// lock file), works on a read-only locks dir, and reports a held slot.
+func TestLockBusyProbeIsReadOnly(t *testing.T) {
+	common := t.TempDir()
+	p := Open(common)
+	if busy, err := p.Busy(1); err != nil || busy {
+		t.Fatalf("absent lock file: busy=%v err=%v", busy, err)
+	}
+	if _, err := os.Stat(filepath.Join(common, "git-slot")); !os.IsNotExist(err) {
+		t.Fatalf("Busy created the locks dir: %v", err)
+	}
+	held, err := Open(common).Slot(bg(t), 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(p.dir, 0o700) })
+	if busy, err := p.Busy(2); err != nil || !busy {
+		t.Fatalf("held slot on a read-only dir: busy=%v err=%v", busy, err)
+	}
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := p.Busy(2); err != nil || busy {
+		t.Fatalf("released slot on a read-only dir: busy=%v err=%v", busy, err)
+	}
+	if busy, err := p.Busy(3); err != nil || busy {
+		t.Fatalf("absent file on a read-only dir: busy=%v err=%v", busy, err)
+	}
+}
+
+// TestLockConcurrentProbesNeverCollide: probes take a shared lock, so
+// probers never see each other as a holder, and a Select that claims the
+// probed slot wins despite them.
+func TestLockConcurrentProbesNeverCollide(t *testing.T) {
+	common := t.TempDir()
+	if s, err := Open(common).Slot(bg(t), 3, 0); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = s.Release()
+	}
+	if s, err := Open(common).Slot(bg(t), 4, 0); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = s.Release()
+	}
+	stop := make(chan struct{})
+	falseBusy := make(chan int, 1000)
+	done := make(chan struct{})
+	for g := 0; g < 3; g++ {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			p := Open(common)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if busy, err := p.Busy(3); err != nil || busy {
+					falseBusy <- 3
+				}
+				_, _ = p.Busy(4)
+				time.Sleep(200 * time.Microsecond)
+			}
+		}()
+	}
+	for i := 0; i < 200; i++ {
+		s, err := Open(common).Select(bg(t), time.Second, func(c *Claimer) (*Slot, error) { return c.TryClaim(4) })
+		if err != nil {
+			close(stop)
+			t.Fatalf("Select #%d lost slot 4 to a probe: %v", i, err)
+		}
+		_ = s.Release()
+	}
+	close(stop)
+	for g := 0; g < 3; g++ {
+		<-done
+	}
+	if n := len(falseBusy); n > 0 {
+		t.Fatalf("an idle slot read as busy %d times under concurrent probes", n)
+	}
+}
+
+// TestLockSelectPanicReleasesEverything: a panicking choose leaves no
+// pool.lock, no claim, and no poolHeld state behind.
+func TestLockSelectPanicReleasesEverything(t *testing.T) {
+	common := t.TempDir()
+	p := Open(common)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("panic did not propagate")
+			}
+		}()
+		_, _ = p.Select(bg(t), 0, func(c *Claimer) (*Slot, error) {
+			if _, err := c.TryClaim(1); err != nil {
+				t.Fatal(err)
+			}
+			panic("choose blew up")
+		})
+	}()
+	if busy, _ := Open(common).Busy(1); busy {
+		t.Fatal("claim leaked after panic")
+	}
+	if _, err := Open(common).Select(bg(t), 0, func(c *Claimer) (*Slot, error) { return c.TryClaim(2) }); err != nil {
+		t.Fatalf("pool.lock leaked after panic: %v", err)
+	}
+	s, err := p.Slot(bg(t), 5, 0)
+	if err != nil {
+		t.Fatalf("poolHeld leaked after panic: %v", err)
+	}
+	_ = s.Release()
+}
+
+func TestLockMoreOrderViolationsRefused(t *testing.T) {
+	common := t.TempDir()
+	p := Open(common)
+	internal := func(name string, err error) {
+		t.Helper()
+		var e *envelope.Error
+		if !errors.As(err, &e) || e.Code != envelope.CodeInternal || !strings.Contains(e.Message, "lock order") {
+			t.Errorf("%s: want internal lock-order error, got %v", name, err)
+		}
+	}
+	held, err := p.Slot(bg(t), 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.Slot(bg(t), 2, time.Second)
+	internal("Slot while holding a slot", err)
+	_ = held.Release()
+
+	_, err = p.Select(bg(t), 0, func(c *Claimer) (*Slot, error) {
+		if _, err := c.TryClaim(3); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.TryClaim(3)
+		internal("duplicate TryClaim", err)
+		return nil, errors.New("stop")
+	})
+	if err == nil || err.Error() != "stop" {
+		t.Fatalf("choose's error must return: %v", err)
+	}
+	_, err = p.Select(bg(t), 0, func(c *Claimer) (*Slot, error) {
+		s, err := c.TryClaim(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = s.Release()
+		return s, nil
+	})
+	internal("returning a released claim", err)
+	if busy, _ := Open(common).Busy(3); busy {
+		t.Fatal("slot 3 leaked")
 	}
 }
