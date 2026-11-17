@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -458,5 +459,92 @@ func TestLockMoreOrderViolationsRefused(t *testing.T) {
 	internal("returning a released claim", err)
 	if busy, _ := Open(common).Busy(3); busy {
 		t.Fatal("slot 3 leaked")
+	}
+}
+
+// TestLockReservationClosesCheckThenAcquireRace: while a Select of one Pool
+// waits for pool.lock, the same Pool cannot take a slot lock (that would
+// let Select enter choose holding a slot: slot -> pool order).
+func TestLockReservationClosesCheckThenAcquireRace(t *testing.T) {
+	common := t.TempDir()
+	release := make(chan struct{})
+	holding := make(chan struct{})
+	go func() {
+		_, _ = Open(common).Select(bg(t), 0, func(c *Claimer) (*Slot, error) {
+			close(holding)
+			<-release
+			return nil, errors.New("done")
+		})
+	}()
+	<-holding
+
+	p := Open(common)
+	selected := make(chan error, 1)
+	go func() {
+		s, err := p.Select(bg(t), 5*time.Second, func(c *Claimer) (*Slot, error) {
+			p.mu.Lock()
+			held := p.slotsHeld
+			p.mu.Unlock()
+			if held != 0 {
+				return nil, fmt.Errorf("choose entered with %d slot locks held", held)
+			}
+			return c.TryClaim(2)
+		})
+		if s != nil {
+			_ = s.Release()
+		}
+		selected <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		p.mu.Lock()
+		reserved := p.poolHeld
+		p.mu.Unlock()
+		if reserved || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s, err := p.Slot(bg(t), 1, 0)
+	if err == nil {
+		_ = s.Release()
+		close(release)
+		<-selected
+		t.Fatal("Slot succeeded while the same Pool's Select waited for pool.lock")
+	}
+	var e *envelope.Error
+	if !errors.As(err, &e) || !strings.Contains(e.Message, "lock order") {
+		t.Fatalf("want lock-order refusal, got %v", err)
+	}
+	close(release)
+	if err := <-selected; err != nil {
+		t.Fatalf("Select after the holder left: %v", err)
+	}
+	if s, err := p.Slot(bg(t), 1, 0); err != nil {
+		t.Fatalf("reservation must unwind after Select: %v", err)
+	} else {
+		_ = s.Release()
+	}
+}
+
+// TestLockFailedAcquireUnwindsReservation: a timed-out Select or Slot
+// leaves no reservation behind.
+func TestLockFailedAcquireUnwindsReservation(t *testing.T) {
+	common := t.TempDir()
+	held, err := Open(common).Slot(bg(t), 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Open(common)
+	_, err = p.Slot(bg(t), 1, 50*time.Millisecond)
+	wantLocked(t, err)
+	_ = held.Release()
+	if s, err := p.Slot(bg(t), 2, 0); err != nil {
+		t.Fatalf("a failed Slot left a reservation: %v", err)
+	} else {
+		_ = s.Release()
+	}
+	if _, err := p.Select(bg(t), 0, func(c *Claimer) (*Slot, error) { return c.TryClaim(3) }); err != nil {
+		t.Fatalf("Select after failed Slot: %v", err)
 	}
 }

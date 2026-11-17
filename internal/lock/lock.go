@@ -49,8 +49,13 @@ const MaxSlot = 999
 type Pool struct {
 	dir string
 
-	mu        sync.Mutex
-	poolHeld  bool
+	// mu guards the two reservations. Each is taken under mu before the
+	// blocking flock and undone if the flock fails, so the order check and
+	// the acquisition cannot be split by a concurrent call on this Pool.
+	mu sync.Mutex
+	// poolHeld: pool.lock is held or being acquired.
+	poolHeld bool
+	// slotsHeld counts slot locks held or being acquired.
 	slotsHeld int
 }
 
@@ -107,6 +112,9 @@ func (c *Claimer) TryClaim(n int) (*Slot, error) {
 	if s := c.byN[n]; s != nil && !s.released.Load() {
 		return nil, orderError(fmt.Sprintf("slot %d claimed twice in one Select", n))
 	}
+	c.p.mu.Lock()
+	c.p.slotsHeld++
+	c.p.mu.Unlock()
 	s, err := c.p.take(c.ctx, n, claimBudget, claimPoll)
 	if err != nil {
 		return nil, err
@@ -130,13 +138,14 @@ func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Clai
 		p.mu.Unlock()
 		return nil, orderError("pool.lock requested while holding a slot lock")
 	}
+	p.poolHeld = true
 	p.mu.Unlock()
 
 	pf, err := acquire(ctx, filepath.Join(p.dir, "pool.lock"), wait, pollInterval)
 	if err != nil {
+		p.setPoolHeld(false)
 		return nil, err
 	}
-	p.setPoolHeld(true)
 	c := &Claimer{p: p, ctx: ctx, byN: map[int]*Slot{}}
 	defer func() {
 		c.done = true
@@ -172,14 +181,16 @@ func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Clai
 // holding pool.lock or another slot could deadlock, so both are refused.
 func (p *Pool) Slot(ctx context.Context, n int, wait time.Duration) (*Slot, error) {
 	p.mu.Lock()
-	pool, slots := p.poolHeld, p.slotsHeld
-	p.mu.Unlock()
 	switch {
-	case pool:
-		return nil, orderError("blocking wait for a slot lock while holding pool.lock; use Claimer.TryClaim")
-	case slots > 0:
-		return nil, orderError("blocking wait for a slot lock while holding another slot lock")
+	case p.poolHeld:
+		p.mu.Unlock()
+		return nil, orderError("blocking wait for a slot lock while holding or acquiring pool.lock; use Claimer.TryClaim")
+	case p.slotsHeld > 0:
+		p.mu.Unlock()
+		return nil, orderError("blocking wait for a slot lock while holding or acquiring another slot lock")
 	}
+	p.slotsHeld++
+	p.mu.Unlock()
 	return p.take(ctx, n, wait, pollInterval)
 }
 
@@ -213,17 +224,20 @@ func (p *Pool) Busy(n int) (bool, error) {
 	}
 }
 
+// take acquires slot n's lock for a caller that already reserved it in
+// slotsHeld; on failure it undoes the reservation.
 func (p *Pool) take(ctx context.Context, n int, wait, poll time.Duration) (*Slot, error) {
-	if err := checkSlot(n); err != nil {
-		return nil, err
+	err := checkSlot(n)
+	var f *os.File
+	if err == nil {
+		f, err = acquire(ctx, p.slotPath(n), wait, poll)
 	}
-	f, err := acquire(ctx, p.slotPath(n), wait, poll)
 	if err != nil {
+		p.mu.Lock()
+		p.slotsHeld--
+		p.mu.Unlock()
 		return nil, err
 	}
-	p.mu.Lock()
-	p.slotsHeld++
-	p.mu.Unlock()
 	return &Slot{n: n, f: f, p: p}, nil
 }
 
