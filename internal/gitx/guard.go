@@ -69,6 +69,7 @@ func (r rule) allows(opt string) bool {
 }
 
 type parsed struct {
+	args   []string
 	sub    string
 	nested string
 	flags  map[string]bool
@@ -166,6 +167,22 @@ var rules = map[string]rule{
 		short:  shorts("no:q"),
 		maxPos: 2,
 	},
+	"status": {
+		long: flags("porcelain=", "untracked-files="), short: shorts("z"), maxPos: 0,
+		check: exactly("--porcelain=v1", "-z", "--untracked-files=normal"),
+	},
+	"rev-list": {
+		long: flags("max-count=", "not", "branches", "tags", "remotes"), maxPos: 1,
+		check: exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
+	},
+	"ls-remote": {
+		long: flags("symref"), maxPos: 2,
+		check: exactly("--symref", "origin", "HEAD"),
+	},
+	"fetch": {
+		long: flags("quiet"), maxPos: 2,
+		check: exactly("--quiet", "origin", argBranch),
+	},
 	"update-ref": {
 		short:  shorts("dm:"),
 		maxPos: 3,
@@ -191,6 +208,39 @@ var rules = map[string]rule{
 			return nil
 		},
 	},
+}
+
+// Placeholders in an exactly form: one argument of that kind.
+const (
+	argOID    = "<oid>"
+	argBranch = "<branch>"
+)
+
+// exactly admits one argv form: the arguments must equal form, where a
+// placeholder matches one argument of its kind. Network and history forms
+// use it so no option a later edit allowlists (--upload-pack, --force,
+// +refspec) can ride along.
+func exactly(form ...string) func(parsed) error {
+	return func(p parsed) error {
+		want := strings.Join(form, " ")
+		if len(p.args) != len(form) {
+			return fmt.Errorf("the only allowed form is `git %s %s`", p.sub, want)
+		}
+		for i, f := range form {
+			a := p.args[i]
+			ok := a == f
+			switch f {
+			case argOID:
+				ok = isFullOID(a)
+			case argBranch:
+				ok = sanitize.Check(sanitize.Branch, a) == ""
+			}
+			if !ok {
+				return fmt.Errorf("the only allowed form is `git %s %s`", p.sub, want)
+			}
+		}
+		return nil
+	}
 }
 
 // isFullOID reports a full SHA-1 or SHA-256 object id in lowercase hex.
@@ -285,7 +335,7 @@ func deniedIn(c Cmd, r rule, known bool) error {
 }
 
 func parse(c Cmd, r rule) (parsed, error) {
-	p := parsed{sub: c.sub, flags: map[string]bool{}}
+	p := parsed{sub: c.sub, args: c.args, flags: map[string]bool{}}
 	refuse := func(format string, a ...any) (parsed, error) {
 		return p, fmt.Errorf("git %s refused: %s", strings.Join(c.Argv(), " "), fmt.Sprintf(format, a...))
 	}

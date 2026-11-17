@@ -58,11 +58,22 @@ const maxStderr = 4 << 10
 // argv is a programming error (internal); a failing git is git_failed with
 // the argv, exit status, and bounded stderr in details.
 func (r Runner) Run(ctx context.Context, c Cmd) ([]byte, error) {
+	out, _, err := r.exec(ctx, c)
+	return out, err
+}
+
+// In returns a Runner for another directory with the same environment.
+func (r Runner) In(dir string) Runner { r.Dir = dir; return r }
+
+// exec is Run that also reports the exit status of a git that ran and
+// failed (0 when it succeeded or never ran), so a query can read "absent"
+// from its documented status instead of parsing stderr.
+func (r Runner) exec(ctx context.Context, c Cmd) ([]byte, int, error) {
 	if err := check(c); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "%v", err)
+		return nil, 0, envelope.New(envelope.CodeInternal, "%v", err)
 	}
 	if r.Dir == "" {
-		return nil, envelope.New(envelope.CodeInternal, "git %s has no directory; a Runner always names one", c.sub)
+		return nil, 0, envelope.New(envelope.CodeInternal, "git %s has no directory; a Runner always names one", c.sub)
 	}
 	program := r.program
 	if program == "" {
@@ -75,19 +86,19 @@ func (r Runner) Run(ctx context.Context, c Cmd) ([]byte, error) {
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if err == nil {
-		return stdout.Bytes(), nil
+		return stdout.Bytes(), 0, nil
 	}
 	clean := sanitize.Strip(stderr.String())
 	details := map[string]any{"argv": append([]string{"git"}, c.Argv()...), "dir": r.Dir, "stderr": bounded(clean)}
 	if ctx.Err() != nil {
-		return nil, envelope.New(envelope.CodeCancelled, "git %s stopped: %v", c.sub, ctx.Err()).WithDetails(details)
+		return nil, 0, envelope.New(envelope.CodeCancelled, "git %s stopped: %v", c.sub, ctx.Err()).WithDetails(details)
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		details["exit_code"] = exit.ExitCode()
-		return nil, envelope.New(envelope.CodeGitFailed, "git %s failed: %s", c.sub, firstLine(clean)).WithDetails(details)
+		return nil, exit.ExitCode(), envelope.New(envelope.CodeGitFailed, "git %s failed: %s", c.sub, firstLine(clean)).WithDetails(details)
 	}
-	return nil, envelope.New(envelope.CodeGitFailed, "git %s could not run: %v", c.sub, err).WithDetails(details)
+	return nil, 0, envelope.New(envelope.CodeGitFailed, "git %s could not run: %v", c.sub, err).WithDetails(details)
 }
 
 func bounded(s string) string {
