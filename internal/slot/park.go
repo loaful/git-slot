@@ -206,14 +206,15 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		return res, warnings, nil
 	}
 	kept, err := r.applyPark(ctx, s, plan, members)
-	if err != nil {
+	if err != nil && envelope.As(err).ExitStatus() != envelope.ExitIncomplete {
 		return ParkResult{}, nil, err
 	}
+	// Released (an exit-7 error says a branch stayed): the result stands.
 	res.Head = start.SHA
 	if len(kept) > 0 {
 		warnings = append(warnings, "kept "+strings.Join(kept, ", ")+": ignored before the abandon restored the tracked ignore rules, which do not ignore them; ls shows them as changes until you move or delete them")
 	}
-	return res, warnings, nil
+	return res, warnings, err
 }
 
 func gate(req ParkRequest, plan ParkPlan, refusal error) error {
@@ -503,7 +504,8 @@ func slotRel(memberRel, p string) string {
 // detached at its target, deepest first, and the parent at R', switching
 // back what moved when one fails. Then each member's branch is deleted
 // while it still points at the planned tip, and the slot is marked free
-// last. A process that dies midway (no rollback runs) leaves: before the
+// last; a branch that moved after the plan checked it is kept, and the
+// error says so with exit 7 (the slot is released). A process that dies midway (no rollback runs) leaves: before the
 // parent moved, Broken (submodule_detached), whose fix is `assign <b>`
 // then park again; after it moved, Attached{DetachedByUser}, which a rerun
 // releases but whose branches it no longer knows, so they stay (nothing is
@@ -557,8 +559,9 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		return nil, changed(err)
 	}
 	if first != nil {
-		return nil, envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
-			WithDetails(map[string]any{"kept": failed}).MarkChanged()
+		// The slot is free; only the branches that moved are left (exit 7).
+		return kept, envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
+			WithDetails(map[string]any{"kept": failed}).MarkChanged().WithExit(envelope.ExitIncomplete)
 	}
 	return kept, nil
 }

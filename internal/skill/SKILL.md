@@ -111,7 +111,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | code | exit | retryable | meaning |
 |---|---|---|---|
 | `cancelled` | 1 | true | a deadline or cancellation stopped a git command before it finished; retry, or allow more time |
-| `git_failed` | 1 | false | a git command failed; details.argv and details.stderr say which and why |
+| `git_failed` | 1 | false | a git command failed; details.argv and details.stderr say which and why. Exit 7 (changed: true, data holds the result) when park released the slot but kept a branch that moved after it was checked (details.kept) |
 | `internal` | 1 | false | unexpected failure inside git-slot; details or a crash dump say where |
 | `rollback_incomplete` | 1 | false | an operation failed and undoing its partial change failed too; details.recover lists the commands that finish the repair |
 | `confirmation_mismatch` | 2 | false | --confirm named a different target than the command acts on |

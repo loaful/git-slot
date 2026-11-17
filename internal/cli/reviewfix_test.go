@@ -520,3 +520,53 @@ func TestReviewfixDiscardRestoreNoRecurse(t *testing.T) {
 		t.Fatalf("the slot was not released: branch %q mark %q", br, w.mark(1))
 	}
 }
+
+// incomplete asserts exit 7 with code, changed: true, data, and
+// meta.complete: false: the target was reached, an attachment was not.
+func incomplete(t *testing.T, r result, code envelope.Code) map[string]any {
+	t.Helper()
+	wantError(t, r, 7, code)
+	m := envelopeOf(t, r)
+	if m["changed"] != true || m["data"] == nil {
+		t.Fatalf("exit 7 must carry the result and changed: true: %v", m)
+	}
+	if meta := m["meta"].(map[string]any); meta["complete"] != false {
+		t.Fatalf("exit 7 must set meta.complete false: %v", meta)
+	}
+	return m["data"].(map[string]any)
+}
+
+func TestReviewfixExit7Incomplete(t *testing.T) {
+	t.Run("post hooks", func(t *testing.T) {
+		w := newHookWorld(t)
+		w.project(hookLine("post-assign", "a", w.cmd("post-assign", 2)), hookLine("post-park", "p", w.cmd("post-park", 3)), hookLine("post-remove", "r", w.cmd("post-remove", 4)))
+		w.approveAll()
+		incomplete(t, w.do("assign", "feat"), envelope.CodeHookFailed)
+		incomplete(t, w.do("park", "feat"), envelope.CodeHookFailed)
+		incomplete(t, w.do("remove", "1", "--confirm", "1"), envelope.CodeHookFailed)
+	})
+	t.Run("park keeps a branch that moved", func(t *testing.T) {
+		w := newRepoWorld(t)
+		data(t, w.do("assign", "feature"))
+		root := w.git(w.repo, "rev-list", "--max-parents=0", "HEAD")
+		// A post-checkout hook moves feature away from the tip park checked,
+		// right after park detaches the slot.
+		hook := filepath.Join(w.repo, ".git", "hooks", "post-checkout")
+		(&subWorld{repoWorld: w}).write(hook, "#!/bin/sh\ngit update-ref refs/heads/feature "+root+"\n")
+		if err := os.Chmod(hook, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w.commit(w.slot(1), "delivered")
+		w.git(w.slot(1), "push", "-q", "origin", "feature")
+		d := incomplete(t, w.do("park", "feature"), envelope.CodeGitFailed)
+		if d["slot"] != float64(1) || d["outcome"] != "deliver" {
+			t.Fatalf("data must be the park result: %v", d)
+		}
+		if got := w.git(w.repo, "rev-parse", "refs/heads/feature"); got != root {
+			t.Fatalf("feature was deleted although it moved: %s", got)
+		}
+		if row := rows(t, w.do("ls"))[0]; row["state"] != "free" {
+			t.Fatalf("the slot is released: %v", row)
+		}
+	})
+}

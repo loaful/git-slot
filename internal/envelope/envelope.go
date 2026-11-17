@@ -66,7 +66,7 @@ type CodeInfo struct {
 var codeTable = []CodeInfo{
 	{CodeInternal, 1, false, "unexpected failure inside git-slot; details or a crash dump say where"},
 	{CodeCancelled, 1, true, "a deadline or cancellation stopped a git command before it finished; retry, or allow more time"},
-	{CodeGitFailed, 1, false, "a git command failed; details.argv and details.stderr say which and why"},
+	{CodeGitFailed, 1, false, "a git command failed; details.argv and details.stderr say which and why. Exit 7 (changed: true, data holds the result) when park released the slot but kept a branch that moved after it was checked (details.kept)"},
 	{CodeUsage, 2, false, "unknown command or flag, a missing argument, or a malformed value; next_action is the help page"},
 	{CodeInvalidInput, 2, false, "a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why"},
 	{CodeConfirmationRequired, 2, false, "a destructive verb ran without its --confirm <target>; -y/--yes never counts"},
@@ -114,6 +114,10 @@ var exitClasses = []ExitClass{
 	{6, "hook_unapproved", "a project hook has not been approved"},
 	{7, "incomplete", "the target state was reached but an attachment (hook, submodule) did not complete"},
 }
+
+// ExitIncomplete is exit class 7: the target state was reached but an
+// attachment did not complete.
+const ExitIncomplete = 7
 
 // ExitClasses lists exit statuses 0..7 in order.
 func ExitClasses() []ExitClass { return append([]ExitClass(nil), exitClasses...) }

@@ -195,6 +195,7 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	out := registry.Result{Data: res, Warnings: warnings}
 	if err := hooks.Run(ctx, assignEvent(config.PostAssign, repo.Main, res.AssignPlan, res)); err != nil {
 		out.LogPath = hooks.LogPath()
+		out.Incomplete = true
 		return out, postFailed(err, res.Changed)
 	}
 	out.LogPath = hooks.LogPath()
@@ -428,6 +429,10 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	res, warnings, err := repo.Park(ctx, req)
 	if err != nil {
+		if envelope.As(err).ExitStatus() == envelope.ExitIncomplete {
+			// Released, with a branch kept: the result stands (exit 7).
+			return registry.Result{Data: res, Warnings: warnings, Incomplete: true, LogPath: hooks.LogPath()}, err
+		}
 		return failed(err)
 	}
 	out := registry.Result{Data: res, Warnings: warnings}
@@ -438,6 +443,7 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 		out.LogPath = hooks.LogPath()
 		if err != nil {
+			out.Incomplete = true
 			return out, postFailed(err, res.Changed)
 		}
 	}
@@ -555,6 +561,7 @@ func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
 	out := registry.Result{Data: res}
 	if err := hooks.Run(ctx, removeEvent(config.PostRemove, repo.Main, res.RemovePlan, res)); err != nil {
 		out.LogPath = hooks.LogPath()
+		out.Incomplete = true
 		return out, postFailed(err, res.Changed)
 	}
 	out.LogPath = hooks.LogPath()
