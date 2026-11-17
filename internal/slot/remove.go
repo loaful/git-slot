@@ -390,7 +390,9 @@ func (r *Repo) provenStore(ctx context.Context, s Slot, store, member string) er
 		return err
 	}
 	for _, ref := range refs {
-		if !strings.HasPrefix(ref.Name, "refs/remotes/") {
+		// Remote-tracking refs and git-slot's copies of origin's tags are
+		// what outlives the store, not work in it.
+		if !strings.HasPrefix(ref.Name, "refs/remotes/") && !strings.HasPrefix(ref.Name, gitx.OriginTagsNS) {
 			tips = append(tips, ref)
 		}
 	}
@@ -420,7 +422,7 @@ func (r *Repo) provenStore(ctx context.Context, s Slot, store, member string) er
 
 // upstreamTag: ref is a tag whose exact object (a tag of a blob or tree
 // included) origin has under the same name, as the store's last fetch of
-// origin recorded it (refs/remotes/origin-tags/<name>), or slot 0's store
+// origin recorded it (refs/git-slot/origin-tags/<name>), or slot 0's store
 // has as refs/tags/<name>: deleting this copy loses nothing.
 func (r *Repo) upstreamTag(ctx context.Context, g gitx.Runner, seed string, ref gitx.StoredRef) (bool, error) {
 	name, ok := strings.CutPrefix(ref.Name, "refs/tags/")
@@ -430,7 +432,7 @@ func (r *Repo) upstreamTag(ctx context.Context, g gitx.Runner, seed string, ref 
 	copies := []struct {
 		g   gitx.Runner
 		ref string
-	}{{g, "refs/remotes/origin-tags/" + name}}
+	}{{g, gitx.OriginTagsNS + name}}
 	if isGitDir(seed) {
 		copies = append(copies, struct {
 			g   gitx.Runner

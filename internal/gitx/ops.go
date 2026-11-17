@@ -118,7 +118,7 @@ func (r Runner) changes(ctx context.Context, untracked string) ([]string, error)
 // Stranded reports whether commit sha has history no branch, tag, or
 // remote-tracking ref reaches: work that only a detached HEAD keeps.
 func (r Runner) Stranded(ctx context.Context, sha string) (bool, error) {
-	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--branches", "--tags", "--remotes"))
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--branches", "--tags", "--remotes", originTagsGlob))
 	if err != nil {
 		return false, err
 	}
@@ -128,7 +128,7 @@ func (r Runner) Stranded(ctx context.Context, sha string) (bool, error) {
 // Unpublished reports whether commit sha has history no remote-tracking
 // ref reaches: work that exists only in this repository.
 func (r Runner) Unpublished(ctx context.Context, sha string) (bool, error) {
-	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes"))
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes", originTagsGlob))
 	if err != nil {
 		return false, err
 	}
@@ -305,12 +305,16 @@ func (r Runner) FetchBranch(ctx context.Context, branch string) error {
 }
 
 // The refspecs FetchOrigin fetches: every branch of origin into
-// refs/remotes/origin/*, and every tag into refs/remotes/origin-tags/*, a
-// remote-tracking namespace (never refs/tags, which would read as this
-// repository's own tags).
+// refs/remotes/origin/*, and every tag into OriginTagsNS, a namespace only
+// git-slot writes. It is not under refs/remotes, where a remote the user
+// named origin-tags would keep its tracking refs, nor refs/tags, which
+// would read as this repository's own tags; the forced update reaches no
+// ref outside it.
 const (
 	OriginBranches = "+refs/heads/*:refs/remotes/origin/*"
-	OriginTags     = "+refs/tags/*:refs/remotes/origin-tags/*"
+	OriginTagsNS   = "refs/git-slot/origin-tags/"
+	OriginTags     = "+refs/tags/*:" + OriginTagsNS + "*"
+	originTagsGlob = "--glob=" + OriginTagsNS + "*"
 )
 
 // FetchOrigin fetches origin's branches and tags into remote-tracking refs:
@@ -323,7 +327,7 @@ func (r Runner) FetchOrigin(ctx context.Context) error {
 // OriginHas reports whether a branch or a tag origin had at the last
 // FetchOrigin reaches commit sha.
 func (r Runner) OriginHas(ctx context.Context, sha string) (bool, error) {
-	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes=origin", "--remotes=origin-tags"))
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes=origin", originTagsGlob))
 	if err != nil {
 		return false, err
 	}

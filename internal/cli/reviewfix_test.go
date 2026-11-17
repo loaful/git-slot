@@ -924,3 +924,41 @@ func TestReviewfixRemoveAcceptsUpstreamTags(t *testing.T) {
 	data(t, w2.do("park", "t"))
 	wantError(t, w2.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
 }
+
+// --- s8 review round 3 ---
+
+func TestReviewfixFetchTagsKeepsOtherRemote(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feature"))
+	b := filepath.Join(w.slot(1), "libs/b")
+	old := w.git(b, "rev-parse", "HEAD")
+	// A remote named origin-tags whose tracking ref is the only name left
+	// for a commit.
+	w.git(b, "switch", "-q", "-c", "personal")
+	w.write(filepath.Join(b, "unique-work.txt"), "only here\n")
+	w.git(b, "add", "unique-work.txt")
+	unique := w.commit(b, "only the other remote's ref keeps this")
+	w.git(b, "switch", "-q", "feature")
+	backup := filepath.Join(w.root, "other-origin.git")
+	w.git(w.root, "init", "-q", "--bare", backup)
+	w.git(b, "remote", "add", "origin-tags", backup)
+	w.git(b, "push", "-q", "origin-tags", "personal:release")
+	w.git(b, "fetch", "-q", "origin-tags")
+	w.git(backup, "update-ref", "-d", "refs/heads/release")
+	w.git(b, "branch", "-q", "-D", "personal")
+	w.git(w.b, "tag", "release", old)
+	refs := func() string { return w.git(b, "for-each-ref", "--format=%(refname) %(objectname)") }
+
+	before := refs()
+	data(t, w.do("park", "1", "--dry-run"))
+	if after := refs(); after != before {
+		t.Fatalf("a dry run fetched:\n%s\n->\n%s", before, after)
+	}
+	wantOK(t, w.do("park", "1"))
+	if got := w.git(b, "rev-parse", "refs/remotes/origin-tags/release"); got != unique {
+		t.Fatalf("park's fetch overwrote remote origin-tags' ref: %s -> %s", unique, got)
+	}
+	if got := w.git(b, "rev-parse", "refs/git-slot/origin-tags/release"); got != old {
+		t.Fatalf("origin's tag must land in git-slot's own namespace: %s", got)
+	}
+}

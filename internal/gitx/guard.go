@@ -181,11 +181,11 @@ var rules = map[string]rule{
 		check: oneOf(exactly("--porcelain=v1", "-z", "--untracked-files=normal"), exactly("--porcelain=v1", "-z", "--untracked-files=all")),
 	},
 	"rev-list": {
-		long: flags("max-count=", "not", "branches", "tags"), inline: map[string]bool{"remotes": true}, maxPos: 2,
+		long: flags("max-count=", "not", "branches", "tags"), inline: map[string]bool{"remotes": true, "glob": true}, maxPos: 2,
 		check: oneOf(
-			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
-			exactly("--max-count=1", argOID, "--not", "--remotes"),
-			exactly("--max-count=1", argOID, "--not", "--remotes=origin", "--remotes=origin-tags"),
+			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes", originTagsGlob),
+			exactly("--max-count=1", argOID, "--not", "--remotes", originTagsGlob),
+			exactly("--max-count=1", argOID, "--not", "--remotes=origin", originTagsGlob),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
 			exactly(argOID, "--not", argOID),

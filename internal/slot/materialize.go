@@ -297,7 +297,7 @@ func (sm *sub) fetchOrigin(ctx context.Context) (offline string, err error) {
 }
 
 // onOrigin: an origin branch or tag, as recorded in sm's store
-// (refs/remotes/origin/*, refs/remotes/origin-tags/*) or in slot 0's store
+// (refs/remotes/origin/*, refs/git-slot/origin-tags/*) or in slot 0's store
 // of the same submodule, reaches commit, so origin has it. Nothing else
 // counts as delivered: a commit that only exists locally (in this slot, or
 // as an object fetched by id) does not.
