@@ -7,8 +7,11 @@ package gitx
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/sanitize"
 )
 
 // Capability widens what check accepts for one Cmd.
@@ -349,22 +352,77 @@ func parse(c Cmd, r rule) (parsed, error) {
 	return p, nil
 }
 
-// keepDir matches an exclude path for clean -e: a plain relative directory,
-// optionally anchored with a leading or trailing '/'. -e takes gitignore
-// patterns, so a glob, a '!' negation ("-e '!*'" re-includes ignored
-// files, which is -x), a '#' comment, or a backslash escape is refused.
-var keepDir = regexp.MustCompile(`^/?[A-Za-z0-9._][A-Za-z0-9._-]*(?:/[A-Za-z0-9._][A-Za-z0-9._-]*)*/?$`)
-
-func isKeepDir(p string) bool {
-	if !keepDir.MatchString(p) {
-		return false
+// CleanUntracked builds `git clean -fd` that removes untracked files but
+// keeps each directory in keep. A keep entry is a literal path relative to
+// the worktree root (spaces and any Unicode allowed); gitx escapes it into
+// an anchored gitignore pattern, so it can never glob, negate, or comment.
+// The result runs only with AllowDiscard.
+func CleanUntracked(keep ...string) (Cmd, error) {
+	args := []string{"-fd"}
+	for _, dir := range keep {
+		pat, err := keepPattern(dir)
+		if err != nil {
+			return Cmd{}, envelope.New(envelope.CodeInternal, "clean keep dir %q: %v", dir, err)
+		}
+		args = append(args, "-e", pat)
 	}
-	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
-		if seg == "." || seg == ".." {
-			return false
+	return newCmd("clean", args...), nil
+}
+
+// keepPattern validates a literal relative directory and renders it as the
+// anchored pattern /<escaped>/: every gitignore metacharacter and every
+// space is backslash-escaped.
+func keepPattern(dir string) (string, error) {
+	dir = strings.TrimSuffix(dir, "/")
+	switch {
+	case dir == "":
+		return "", fmt.Errorf("is empty")
+	case strings.HasPrefix(dir, "/"):
+		return "", fmt.Errorf("is absolute; give a path relative to the worktree root")
+	case !utf8.ValidString(dir) || strings.ContainsAny(dir, "\x00\n\t") || sanitize.Strip(dir) != dir:
+		return "", fmt.Errorf("contains control, bidi, or zero-width characters")
+	}
+	segs := strings.Split(dir, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("has an empty, '.', or '..' component")
 		}
 	}
-	return true
+	if strings.EqualFold(segs[0], ".git") {
+		return "", fmt.Errorf("is inside .git")
+	}
+	var b strings.Builder
+	b.WriteByte('/')
+	for _, r := range dir {
+		if strings.ContainsRune(`\*?[]!# `, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('/')
+	return b.String(), nil
+}
+
+// isKeepPattern accepts exactly what keepPattern renders: it unescapes the
+// pattern and requires re-rendering to give the same bytes, so an
+// unescaped glob, negation, or comment cannot pass.
+func isKeepPattern(p string) bool {
+	if len(p) < 3 || p[0] != '/' || p[len(p)-1] != '/' {
+		return false
+	}
+	var lit strings.Builder
+	body := p[1 : len(p)-1]
+	for i := 0; i < len(body); i++ {
+		if body[i] == '\\' {
+			if i+1 == len(body) {
+				return false
+			}
+			i++
+		}
+		lit.WriteByte(body[i])
+	}
+	again, err := keepPattern(lit.String())
+	return err == nil && again == p
 }
 
 // discardRestore is the one restore form: reset index and worktree of every
@@ -383,7 +441,7 @@ func checkDiscard(c Cmd) error {
 			return fmt.Errorf("git %s refused: the only allowed restore is `git %s`", strings.Join(c.Argv(), " "), form)
 		}
 	case "clean":
-		form = "clean -fd [-e <path>]..."
+		form = "clean -fd [-e /<escaped dir>/]..."
 		for _, a := range c.args {
 			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a, "xX") {
 				return i2(c, "git clean -x/-X")
@@ -394,8 +452,8 @@ func checkDiscard(c Cmd) error {
 		}
 		rest := c.args[1:]
 		for len(rest) > 0 {
-			if len(rest) < 2 || rest[0] != "-e" || !isKeepDir(rest[1]) {
-				return fmt.Errorf("git %s refused: the only allowed clean is `git %s`, each <path> a plain directory name (no glob, negation, '..', or comment)", strings.Join(c.Argv(), " "), form)
+			if len(rest) < 2 || rest[0] != "-e" || !isKeepPattern(rest[1]) {
+				return fmt.Errorf("git %s refused: the only allowed clean is `git %s`, each pattern built by gitx.CleanUntracked", strings.Join(c.Argv(), " "), form)
 			}
 			rest = rest[2:]
 		}

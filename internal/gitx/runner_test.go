@@ -176,3 +176,61 @@ func TestRunnerStripsControlsFromGitStderr(t *testing.T) {
 		t.Errorf("text around the controls must survive: %q", e.Message)
 	}
 }
+
+func touch(t *testing.T, root string, rels ...string) {
+	t.Helper()
+	for _, rel := range rels {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func exists(root, rel string) bool {
+	_, err := os.Stat(filepath.Join(root, rel))
+	return err == nil
+}
+
+// TestCleanUntrackedKeepsLiteralDirsInRealGit drives real git: kept dirs
+// (spaces, Unicode, glob and negation characters) survive, ignored files
+// survive (never -x), and every other untracked file goes.
+func TestCleanUntrackedKeepsLiteralDirsInRealGit(t *testing.T) {
+	env := testEnv(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	git(t, env, root, "init", "-q", "-b", "main", repo)
+	touch(t, repo, ".gitignore")
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("build/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, env, repo, "add", ".gitignore")
+	git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "root")
+	kept := []string{"orphan module/work", "\u6a21\u5757/x", "!*/y", "*/z", "nested/keep me/w"}
+	gone := []string{"loose", "sub/loose2", "orphan/q", "nested/other"}
+	touch(t, repo, append(append([]string{"build/out"}, kept...), gone...)...)
+
+	c, err := CleanUntracked("orphan module", "\u6a21\u5757", "!*", "*", "nested/keep me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Runner{Dir: repo, Environ: env}).Run(ctx(t), c.With(AllowDiscard)); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range append([]string{"build/out", ".gitignore"}, kept...) {
+		if !exists(repo, rel) {
+			t.Errorf("%s was removed", rel)
+		}
+	}
+	for _, rel := range gone {
+		if exists(repo, rel) {
+			t.Errorf("%s survived clean", rel)
+		}
+	}
+}

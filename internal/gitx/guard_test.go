@@ -29,6 +29,8 @@ var forbidden = []string{
 	"clean -fd -e -x", "clean -fd .", "clean -n",
 	"clean -fd -e !*", "clean -fd -e *", "clean -fd -e !build", "clean -fd -e a/../b", "clean -fd -e ../x",
 	"clean -fd -e #x", "clean -fd -e [ab]", "clean -fd -e a?", "clean -fd -e a\\b", "clean -fd -e a//b",
+	"clean -fd -e orphan", "clean -fd -e /*/", "clean -fd -e /!x/", "clean -fd -e /a/../b/", "clean -fd -e /.git/",
+	"clean -fd -e //", "clean -fd -e /a\\/", "clean -fd -e /a//b/",
 	"clone --shared a b", "clone -s a b", "clone --shar a b", "clone -sn a b",
 	"clone --reference r a b", "clone --reference-if-able r a b",
 	"restore .", "restore --staged .", "restore --source=HEAD~1 --staged --worktree -- .",
@@ -54,9 +56,10 @@ func TestForbiddenArgvRefused(t *testing.T) {
 var discardForms = []string{
 	"restore --source=HEAD --staged --worktree -- .",
 	"clean -fd",
-	"clean -fd -e orphan",
-	"clean -fd -e a/b -e c",
-	"clean -fd -e /libs/old/ -e .hidden",
+	"clean -fd -e /orphan/",
+	"clean -fd -e /a/b/ -e /c/",
+	"clean -fd -e /libs/old/ -e /.hidden/",
+	"clean -fd -e /\\!x/ -e /a\\*/",
 }
 
 func TestForbiddenArgvDiscardNeedsCapability(t *testing.T) {
@@ -168,6 +171,37 @@ func TestForbiddenArgvUpdateRefIsRealCAS(t *testing.T) {
 	} {
 		if err := check(c); err != nil {
 			t.Errorf("git %q refused: %v", c.Argv(), err)
+		}
+	}
+}
+
+func TestCleanUntrackedBuildsEscapedAnchoredPatterns(t *testing.T) {
+	cases := map[string]string{
+		"orphan module":  `/orphan\ module/`,
+		"orphan module/": `/orphan\ module/`,
+		"libs/old":       `/libs/old/`,
+		"!*":             `/\!\*/`,
+		"#x":             `/\#x/`,
+		"a[b]?\\c":       `/a\[b\]\?\\c/`,
+		"\u6a21\u5757":   "/\u6a21\u5757/",
+		" lead":          `/\ lead/`,
+	}
+	for dir, want := range cases {
+		c, err := CleanUntracked(dir)
+		if err != nil {
+			t.Errorf("CleanUntracked(%q): %v", dir, err)
+			continue
+		}
+		if got := c.Argv(); len(got) != 4 || got[3] != want {
+			t.Errorf("CleanUntracked(%q) = %q, want -e %q", dir, got, want)
+		}
+		if err := check(c.With(AllowDiscard)); err != nil {
+			t.Errorf("guard refused the builder's own form for %q: %v", dir, err)
+		}
+	}
+	for _, bad := range []string{"", "/abs", "../x", "a/../b", "./a", "a//b", ".git", ".GIT/x", "a\x00b", "a\nb", "a\u202eb", "a\x1bb"} {
+		if _, err := CleanUntracked(bad); err == nil {
+			t.Errorf("CleanUntracked(%q) accepted", bad)
 		}
 	}
 }
