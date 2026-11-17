@@ -71,6 +71,8 @@ type sub struct {
 	// store is this slot's module store (its git dir when materialized by
 	// git-slot); seed is slot 0's module store of the same submodule.
 	store, seed string
+	// modules is the directory store lies in: its container's modules/.
+	modules string
 	// url is its real origin URL, resolved from .gitmodules.
 	url string
 	// gitlink is the commit its container records for it at the commit
@@ -151,6 +153,11 @@ func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declar
 		if !ok || !validRel(d.path) || d.url == "" {
 			continue
 		}
+		if !validName(d.name) {
+			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: its name %q in .gitmodules is not a plain relative path; git-slot keeps a submodule's store at modules/<name> and will not use it", joinRel(f.rel, d.path), d.name).
+				WithHint("give the submodule a name without '..', '.', empty, or absolute components (git submodule refuses such names too)").
+				WithDetails(map[string]any{"member": joinRel(f.rel, d.path), "name": d.name})
+		}
 		d.gitlink = link
 		d.url = resolveURL(f.url, d.url)
 		d.active = isActive(cfg, d.name, d.path)
@@ -180,7 +187,8 @@ func (r *Repo) subOf(f frame, d declared) *sub {
 		git: r.git.In(dir), repo: r,
 	}
 	if f.gitDir != "" {
-		s.store = filepath.Join(f.gitDir, "modules", filepath.FromSlash(d.name))
+		s.modules = filepath.Join(f.gitDir, "modules")
+		s.store = filepath.Join(s.modules, filepath.FromSlash(d.name))
 	}
 	if f.seedDir != "" {
 		s.seed = filepath.Join(f.seedDir, "modules", filepath.FromSlash(d.name))
@@ -765,6 +773,41 @@ func validRel(p string) bool {
 		}
 	}
 	return sanitize.Strip(p) == p
+}
+
+// validName: a submodule name git-slot can use as a store path under
+// modules/: relative, with no empty, ".", "..", or ".git" component, no
+// backslash, and no control or invisible characters.
+func validName(name string) bool {
+	return validRel(name) && !strings.Contains(name, `\`)
+}
+
+// storeInside refuses a store path that is not strictly inside modules, or
+// that reaches it through a symlink from the git dir down, so creating or
+// deleting it cannot touch anything outside modules. Components that do
+// not exist yet are fine: they are created as plain directories.
+func storeInside(modules, store string) error {
+	rel, err := filepath.Rel(modules, store)
+	if err != nil || !filepath.IsLocal(rel) {
+		return envelope.New(envelope.CodePreconditionFailed, "submodule store %s is not inside %s; git-slot will not write it", store, modules).
+			WithDetails(map[string]any{"store": store, "modules": modules})
+	}
+	cur := filepath.Dir(modules)
+	for _, seg := range strings.Split(filepath.Join("modules", rel), string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return envelope.New(envelope.CodePreconditionFailed, "cannot check %s: %v", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return envelope.New(envelope.CodePreconditionFailed, "%s is a symlink; git-slot will not write a submodule store through it", cur).
+				WithDetails(map[string]any{"path": cur, "store": store})
+		}
+	}
+	return nil
 }
 
 func joinRel(base, p string) string {

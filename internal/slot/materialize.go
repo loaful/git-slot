@@ -185,6 +185,9 @@ func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan 
 // real URL, or (seed "") a clone of origin. A clone that cannot check out
 // its gitlink is removed again, so the next assign retries it.
 func (r *Repo) clone(ctx context.Context, sm *sub, seed string, network chan struct{}) (err error) {
+	if err := storeInside(sm.modules, sm.store); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(sm.store), 0o755); err != nil {
 		return envelope.New(envelope.CodeInternal, "create %s: %v", filepath.Dir(sm.store), err)
 	}

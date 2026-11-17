@@ -397,3 +397,37 @@ func TestReviewfixHookPlanDetectsTargetMovement(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewfixSubmoduleNameCannotEscapeStoreRoot(t *testing.T) {
+	for _, name := range []string{"../../../../../escaped-store", "/abs/escaped-store", "libs/../../escaped-store"} {
+		t.Run(name, func(t *testing.T) {
+			w := newSubWorld(t)
+			path := filepath.Join(w.repo, ".gitmodules")
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.write(path, strings.ReplaceAll(string(b), `submodule "bee"`, fmt.Sprintf("submodule %q", name)))
+			w.git(w.repo, "add", ".gitmodules")
+			w.git(w.repo, "commit", "-q", "-m", "hostile submodule name")
+			w.git(w.repo, "push", "-q", "origin", "main")
+			w.git(w.repo, "config", "submodule.active", "libs/b")
+
+			e := wantError(t, w.do("assign", "feature"), 5, envelope.CodePreconditionFailed)
+			if m, _ := e["message"].(string); !strings.Contains(m, "libs/b") {
+				t.Fatalf("the refusal must name the submodule: %v", e)
+			}
+			if e["changed"] == true {
+				t.Fatalf("refused before any write, yet changed: %v", e)
+			}
+			for _, escaped := range []string{filepath.Join(w.root, "escaped-store"), "/abs/escaped-store"} {
+				if _, err := os.Stat(escaped); err == nil {
+					t.Fatalf("a .gitmodules name wrote outside the store root: %s", escaped)
+				}
+			}
+			if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+				t.Fatalf("the slot was created before the refusal: %v", err)
+			}
+		})
+	}
+}

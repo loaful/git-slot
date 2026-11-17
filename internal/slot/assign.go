@@ -301,6 +301,15 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
+	// Refuse a .gitmodules git-slot cannot use (an unsafe submodule name)
+	// before the first write.
+	root, err := r.rootFrame(ctx, c.slot)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	if _, err := r.declaredAt(ctx, root, t.sha); err != nil {
+		return AssignResult{}, nil, err
+	}
 	res := newResult(c.slot, b, t)
 	res.Changed, res.CreatedSlot, res.CreatedBranch, res.DryRun, res.Head = true, c.fresh, !t.local, req.DryRun, t.sha
 	if req.DryRun || req.Gate != nil {
