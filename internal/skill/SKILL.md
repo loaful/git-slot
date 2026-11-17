@@ -89,13 +89,17 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `invalid_input` | 2 | false | a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why |
 | `unknown_config_key` | 2 | false | a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist |
 | `usage` | 2 | false | unknown command or flag, a missing argument, or a malformed value; next_action is the help page |
+| `remote_auth` | 3 | false | origin refused authentication; fix the credentials (details.stderr says what git saw) and retry |
 | `not_found` | 4 | false | the named slot, branch, directory, or file does not exist |
+| `anchor_conflict` | 5 | false | a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed |
 | `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
 | `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
+| `dirty` | 5 | false | a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed |
 | `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned or removed |
 | `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
 | `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository) |
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
 | `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
-| `start_point_conflict` | 5 | false | --from names a different commit than the existing local branch; drop --from to reuse the branch |
+| `start_point_conflict` | 5 | false | --from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it |
+| `submodules_incomplete` | 7 | false | the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries |
 <!-- END GENERATED: exit-codes -->

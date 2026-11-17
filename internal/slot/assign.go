@@ -18,7 +18,7 @@ type AssignRequest struct {
 	// Slot is --slot; nil means any.
 	Slot   *int
 	DryRun bool
-	// Wait bounds the wait for pool.lock.
+	// Wait bounds each lock wait: pool.lock, and the slot assign must have.
 	Wait time.Duration
 	// MaxSlots caps the pool; 0 means no cap.
 	MaxSlots int
@@ -35,8 +35,9 @@ type AssignResult struct {
 	CreatedSlot   bool   `json:"created_slot"`
 	CreatedBranch bool   `json:"created_branch"`
 	DryRun        bool   `json:"dry_run"`
-	// StartPoint is set when a new branch needed one.
-	StartPoint *StartEcho `json:"start_point,omitempty"`
+	// StartPoint is where the branch the slot holds came from: --from,
+	// origin's default branch, origin/<branch>, or the existing branch.
+	StartPoint StartEcho `json:"start_point"`
 }
 
 // choice is what selection settled on, under the slot lock it returns.
@@ -51,26 +52,64 @@ type choice struct {
 // Assign gives req.Branch a slot: the slot already holding it (changed
 // false), else the lowest Free slot, else a new slot under max_slots, else
 // pool_full. pool.lock is held only while choosing; every write happens
-// under the chosen slot's lock alone.
+// under the chosen slot's lock alone. req.Wait bounds both waits: for
+// pool.lock, and for the lock of the one slot assign must have (the slot
+// holding the branch, or --slot) when another process holds it.
 func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []string, error) {
 	if req.Slot != nil && *req.Slot == 0 {
 		return AssignResult{}, nil, mainWorktree(r.Main)
 	}
-	var c choice
-	held, err := r.locks.Select(ctx, req.Wait, func(cl *lock.Claimer) (*lock.Slot, error) {
-		var err error
-		var s *lock.Slot
-		s, c, err = r.choose(ctx, cl, req)
-		return s, err
-	})
-	if err != nil {
-		return AssignResult{}, nil, err
+	deadline := time.Now().Add(req.Wait)
+	for {
+		var c choice
+		held, err := r.locks.Select(ctx, until(deadline), func(cl *lock.Claimer) (*lock.Slot, error) {
+			var err error
+			var s *lock.Slot
+			s, c, err = r.choose(ctx, cl, req)
+			return s, err
+		})
+		var busy *busySlot
+		if errors.As(err, &busy) {
+			// Wait for that slot without holding pool.lock, then choose
+			// again: what it holds may have changed meanwhile.
+			s, err := r.locks.Slot(ctx, busy.n, until(deadline))
+			if err != nil {
+				return AssignResult{}, nil, err
+			}
+			_ = s.Release()
+			if time.Now().After(deadline) {
+				return AssignResult{}, nil, busy.err
+			}
+			continue
+		}
+		if err != nil {
+			return AssignResult{}, nil, err
+		}
+		defer held.Release()
+		if c.holds {
+			return r.keep(ctx, req, c.slot)
+		}
+		return r.attach(ctx, req, c)
 	}
-	defer held.Release()
-	if c.holds {
-		return r.keep(ctx, req, c.slot)
+}
+
+func until(deadline time.Time) time.Duration { return max(0, time.Until(deadline)) }
+
+// busySlot: the one slot assign must have is held by another process.
+type busySlot struct {
+	n   int
+	err error
+}
+
+func (b *busySlot) Error() string { return b.err.Error() }
+
+// claimTarget claims the slot assign must have; a busy one is busySlot.
+func claimTarget(cl *lock.Claimer, n int) (*lock.Slot, error) {
+	held, err := cl.TryClaim(n)
+	if isLocked(err) {
+		return nil, &busySlot{n: n, err: err}
 	}
-	return r.attach(ctx, req, c)
+	return held, err
 }
 
 // choose runs under pool.lock. It inspects only slots it has claimed, so a
@@ -93,7 +132,7 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		if n == 0 || (req.Slot != nil && *req.Slot != n) {
 			return nil, choice{}, checkedOut(req.Branch, path)
 		}
-		held, err := cl.TryClaim(n)
+		held, err := claimTarget(cl, n)
 		if err != nil {
 			return nil, choice{}, err
 		}
@@ -116,7 +155,7 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		if !ok {
 			return nil, choice{}, slotNotFound(*req.Slot)
 		}
-		held, err := cl.TryClaim(s.N)
+		held, err := claimTarget(cl, s.N)
 		if err != nil {
 			return nil, choice{}, err
 		}
@@ -215,26 +254,12 @@ func (r *Repo) claimNew(cl *lock.Claimer, p pool, held []int, max int) (*lock.Sl
 // whatever the mark), then flip the mark.
 func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignResult, []string, error) {
 	b := req.Branch
-	tip, exists, err := r.git.Commit(ctx, "refs/heads/"+b)
+	t, warnings, err := r.branchTarget(ctx, req, !req.DryRun)
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
 	res := AssignResult{Slot: c.slot.N, SlotID: ID(c.slot.N), Path: c.slot.Path, Branch: b, Changed: true,
-		CreatedSlot: c.fresh, CreatedBranch: !exists, DryRun: req.DryRun, Head: tip}
-	var warnings []string
-	var start StartPoint
-	if exists {
-		if err := r.sameStart(ctx, req.From, b, tip); err != nil {
-			return AssignResult{}, nil, err
-		}
-	} else {
-		start, warnings, err = r.resolveStart(ctx, req.From, !req.DryRun)
-		if err != nil {
-			return AssignResult{}, nil, err
-		}
-		echo := start.Echo()
-		res.StartPoint, res.Head = &echo, echo.SHA
-	}
+		CreatedSlot: c.fresh, CreatedBranch: !t.local, DryRun: req.DryRun, Head: t.sha, StartPoint: t.echo}
 	if req.DryRun {
 		return res, warnings, nil
 	}
@@ -251,19 +276,19 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 		adminDir = dirs[c.slot.Path]
 	}
 	g := r.git.In(c.slot.Path)
-	if exists {
+	if t.local {
 		err = g.SwitchTo(ctx, b)
 	} else {
 		err = g.SwitchNew(ctx, b, res.Head)
 	}
 	if err != nil {
-		err = r.explainSwitch(ctx, b, c.slot.Path, !exists, err)
+		err = r.explainSwitch(ctx, b, c.slot.Path, !t.local, err)
 		if c.fresh {
 			err = changed(err)
 		}
 		return AssignResult{}, nil, err
 	}
-	if exists {
+	if t.local {
 		if _, err := r.stripDefaultUpstream(ctx, c.slot.Path, b); err != nil {
 			return AssignResult{}, nil, changed(err)
 		}
@@ -278,14 +303,11 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 // reports changed false; a stale mark or a default-branch upstream is
 // repaired on the way, with a warning naming the repair.
 func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResult, []string, error) {
-	tip, _, err := r.git.Commit(ctx, "refs/heads/"+req.Branch)
+	t, _, err := r.branchTarget(ctx, req, false)
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
-	if err := r.sameStart(ctx, req.From, req.Branch, tip); err != nil {
-		return AssignResult{}, nil, err
-	}
-	res := AssignResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: req.Branch, Head: s.wt.Head, DryRun: req.DryRun}
+	res := AssignResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: req.Branch, Head: s.wt.Head, DryRun: req.DryRun, StartPoint: t.echo}
 	if req.DryRun {
 		return res, nil, nil
 	}
@@ -316,25 +338,67 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 	return res, warnings, nil
 }
 
-// sameStart refuses --from when the branch already exists at another
-// commit: reusing the branch would silently ignore it.
-func (r *Repo) sameStart(ctx context.Context, from, branch, tip string) error {
-	if from == "" {
-		return nil
+// target is where the parent's branch b will point and where that came
+// from.
+type target struct {
+	sha string
+	// local: refs/heads/b exists and is reused as it is.
+	local bool
+	echo  StartEcho
+}
+
+// branchTarget applies the uniform rule T to the parent: the local b,
+// else origin/b (a new local b starts there, without tracking it), else
+// the start point (--from, or origin's default branch). --from must agree
+// with an existing T. fetch false asks origin without fetching (a dry run).
+func (r *Repo) branchTarget(ctx context.Context, req AssignRequest, fetch bool) (target, []string, error) {
+	b := req.Branch
+	for _, ref := range []struct {
+		name   string
+		source string
+	}{{"refs/heads/" + b, SourceBranch}, {"refs/remotes/origin/" + b, SourceOriginBranch}} {
+		sha, found, err := r.git.Commit(ctx, ref.name)
+		if err != nil {
+			return target{}, nil, err
+		}
+		if !found {
+			continue
+		}
+		t := target{sha: sha, local: ref.source == SourceBranch, echo: StartEcho{Ref: ref.name, SHA: sha, Source: ref.source}}
+		if req.From == "" {
+			return t, nil, nil
+		}
+		ex, err := r.sameStart(ctx, req.From, ref.name, sha)
+		if err != nil {
+			return target{}, nil, err
+		}
+		t.echo = ex.Echo()
+		return t, nil, nil
 	}
+	start, warnings, err := r.resolveStart(ctx, req.From, fetch)
+	if err != nil {
+		return target{}, nil, err
+	}
+	echo := start.Echo()
+	return target{sha: echo.SHA, echo: echo}, warnings, nil
+}
+
+// sameStart refuses --from when the branch the slot takes (ref, at tip)
+// is another commit: taking it would silently ignore --from.
+func (r *Repo) sameStart(ctx context.Context, from, ref, tip string) (Explicit, error) {
 	sha, found, err := r.git.Commit(ctx, from)
 	if err != nil {
-		return err
+		return Explicit{}, err
 	}
 	if !found {
-		return envelope.New(envelope.CodeNotFound, "--from %s names no commit", from).WithDetails(map[string]any{"from": from})
+		return Explicit{}, envelope.New(envelope.CodeNotFound, "--from %s names no commit", from).WithDetails(map[string]any{"from": from})
 	}
 	if sha != tip {
-		return envelope.New(envelope.CodeStartPointConflict, "branch %s already exists at %s, but --from %s is %s", branch, short(tip), from, short(sha)).
-			WithHint("drop --from to reuse the branch as it is, or pick a new branch name").
-			WithDetails(map[string]any{"branch": branch, "branch_sha": tip, "from": from, "from_sha": sha})
+		return Explicit{}, envelope.New(envelope.CodeStartPointConflict, "%s already exists at %s, but --from %s is %s", ref, short(tip), from, short(sha)).
+			WithHint("drop --from to take the branch as it is, or pick a new branch name").
+			WithDetails(map[string]any{"ref": ref, "branch_sha": tip, "from": from, "from_sha": sha})
 	}
-	return nil
+	return Explicit{Rev: from, SHA: sha}, nil
 }
 
 // stripDefaultUpstream removes branch's upstream when it is origin's

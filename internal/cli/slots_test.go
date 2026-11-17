@@ -188,9 +188,13 @@ func TestPlainAssignReusesFreeSlotAndExistingBranch(t *testing.T) {
 	// An existing local branch that tracks origin/main (a plain
 	// `git branch --track`) is reused, and I1 strips its upstream.
 	w.git(w.repo, "branch", "-q", "--track", "old", "origin/main")
+	oldTip := w.git(w.repo, "rev-parse", "old")
 	res := data(t, w.do("assign", "old"))
-	if res["slot"] != float64(1) || res["created_slot"] != false || res["created_branch"] != false || res["start_point"] != nil {
+	if res["slot"] != float64(1) || res["created_slot"] != false || res["created_branch"] != false {
 		t.Fatalf("assign onto the free slot: %v", res)
+	}
+	if sp := res["start_point"].(map[string]any); sp["ref"] != "refs/heads/old" || sp["sha"] != oldTip || sp["source"] != "branch" {
+		t.Fatalf("a reused branch echoes itself as start_point: %v", sp)
 	}
 	if up := w.git(w.repo, "branch", "--list", "--format=%(upstream)", "old"); up != "" {
 		t.Fatalf("reused branch still tracks %q", up)

@@ -33,7 +33,8 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"rerunning for a branch a slot already holds returns that slot with changed: false",
 				"never hands out a slot that is busy, attached, or broken; a slot the user detached by hand stays theirs",
-				"a new branch starts at --from, else origin's default branch (asked of origin, offline: the local origin/HEAD with warning stale_base_source); it never tracks an upstream",
+				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it, else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
+				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
 			},
 			Examples: []string{"git-slot assign feat/login", "git-slot assign fix/crash --from v2.3.1", "git-slot assign feat/login --dry-run --json"},

@@ -29,10 +29,18 @@ type RemoteDefault struct {
 type StartEcho struct {
 	Ref string `json:"ref"`
 	SHA string `json:"sha"`
-	// Source is explicit (--from), remote (asked origin now), or local
-	// (offline: the local origin/HEAD).
+	// Source is explicit (--from), remote (origin's default branch, asked
+	// now), local (offline: the local origin/HEAD), branch (the existing
+	// local branch), or origin_branch (origin/<branch>, the only copy).
 	Source string `json:"source"`
 }
+
+// The start_point sources that are not a StartPoint: the branch the slot
+// takes already exists, locally or only at origin.
+const (
+	SourceBranch       = "branch"
+	SourceOriginBranch = "origin_branch"
+)
 
 func (e Explicit) Echo() StartEcho { return StartEcho{Ref: e.Rev, SHA: e.SHA, Source: "explicit"} }
 func (d RemoteDefault) Echo() StartEcho {
@@ -51,8 +59,9 @@ const WarnStaleBase = "stale_base_source"
 
 // resolveStart resolves --from, else origin's default branch: asked of
 // origin with ls-remote and fetched (fetch false: only asked, for a dry
-// run), else the local origin/HEAD with a stale_base_source warning, else
-// base_unset.
+// run); when origin is unreachable (not when it refuses authentication:
+// remote_auth), the local origin/HEAD with a stale_base_source warning;
+// else base_unset.
 func (r *Repo) resolveStart(ctx context.Context, from string, fetch bool) (StartPoint, []string, error) {
 	if from != "" {
 		sha, found, err := r.git.Commit(ctx, from)
@@ -72,7 +81,9 @@ func (r *Repo) resolveStart(ctx context.Context, from string, fetch bool) (Start
 	if remoteErr == nil {
 		return RemoteDefault{Branch: branch, SHA: sha, Fresh: true}, nil, nil
 	}
-	if ctx.Err() != nil {
+	// Only an unreachable origin falls back to the local origin/HEAD; a
+	// refused login or a deadline is reported as it is.
+	if ctx.Err() != nil || isCode(remoteErr, envelope.CodeRemoteAuth) {
 		return nil, nil, remoteErr
 	}
 	branch, sha, found, err := r.git.LocalRemoteHead(ctx)

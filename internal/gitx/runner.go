@@ -98,9 +98,36 @@ func (r Runner) exec(ctx context.Context, c Cmd) ([]byte, int, error) {
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		details["exit_code"] = exit.ExitCode()
-		return nil, exit.ExitCode(), envelope.New(envelope.CodeGitFailed, "git %s failed: %s", c.sub, firstLine(clean)).WithDetails(details)
+		code := envelope.CodeGitFailed
+		if authRefused(clean) {
+			code = envelope.CodeRemoteAuth
+		}
+		return nil, exit.ExitCode(), envelope.New(code, "git %s failed: %s", c.sub, firstLine(clean)).WithDetails(details)
 	}
 	return nil, 0, envelope.New(envelope.CodeGitFailed, "git %s could not run: %v", c.sub, err).WithDetails(details)
+}
+
+// authMarks are what git and its transports print (LC_ALL=C) when a remote
+// refuses the credentials, as opposed to being unreachable.
+var authMarks = []string{
+	"Permission denied (publickey",
+	"Authentication failed",
+	"could not read Username",
+	"could not read Password",
+	"terminal prompts disabled",
+	"The requested URL returned error: 401",
+	"The requested URL returned error: 403",
+	"Host key verification failed",
+}
+
+// authRefused reports a remote that refused authentication.
+func authRefused(stderr string) bool {
+	for _, m := range authMarks {
+		if strings.Contains(stderr, m) {
+			return true
+		}
+	}
+	return false
 }
 
 func bounded(s string) string {
