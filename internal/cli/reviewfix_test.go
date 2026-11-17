@@ -570,3 +570,83 @@ func TestReviewfixExit7Incomplete(t *testing.T) {
 		}
 	})
 }
+
+// TestReviewfixShellInitSetE runs the bash/zsh wrapper in real shells under
+// set -e: a failing git-slot must still have its temp file removed and its
+// exit code returned; shell functions named mktemp, cat, or rm must not
+// replace the commands; a trailing / in $TMPDIR must not double the slash.
+func TestReviewfixShellInitSetE(t *testing.T) {
+	const stub = `#!/bin/sh
+printf '%s\n' "${GIT_SLOT_CD_FILE:-}" >> "$STUB_LOG"
+case "$1" in
+  assign) printf '%s' "$STUB_ROOT/slot-07" > "$GIT_SLOT_CD_FILE" ;;
+  fail) exit 3 ;;
+esac
+exit 0
+`
+	const scene = `set -u
+. "$INIT"
+mktemp() { printf '%s\n' "$STUB_ROOT/shadow-mktemp"; }
+cat() { printf 'shadow-cat'; }
+rm() { :; }
+cd "$START"
+( set -e; slot fail x; echo unreachable )
+echo "fail rc=$? left=$(ls -A "$TMPDIR" | wc -l | tr -d ' ')"
+( set -e; slot assign y; echo "assign pwd=$PWD" )
+echo "assign rc=$? left=$(ls -A "$TMPDIR" | wc -l | tr -d ' ')"
+`
+	ran := 0
+	for _, s := range sessions(t) {
+		if s.init == "fish" {
+			continue
+		}
+		ran++
+		t.Run(s.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range []string{"bin", "start", "slot-07", "tmp"} {
+				if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := map[string]string{"bin/git-slot": stub, "init": shellInit(t, s.init), "scene": scene}
+			for name, body := range files {
+				if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log := filepath.Join(root, "cdfile.log")
+			cmd := exec.Command(s.argv[0], append(s.argv[1:], filepath.Join(root, "scene"))...)
+			cmd.Env = []string{
+				"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin",
+				"HOME=" + root, "TMPDIR=" + filepath.Join(root, "tmp") + "/",
+				"INIT=" + filepath.Join(root, "init"), "START=" + filepath.Join(root, "start"),
+				"STUB_ROOT=" + root, "STUB_LOG=" + log,
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("session: %v\n%s", err, out)
+			}
+			for _, want := range []string{
+				"fail rc=3 left=0",
+				"assign pwd=" + filepath.Join(root, "slot-07"),
+				"assign rc=0 left=0",
+			} {
+				if !strings.Contains(string(out), want+"\n") {
+					t.Errorf("want line %q in:\n%s", want, out)
+				}
+			}
+			b, _ := os.ReadFile(log)
+			for _, f := range strings.Fields(string(b)) {
+				if !strings.HasPrefix(f, filepath.Join(root, "tmp")+"/git-slot-cd.") || strings.Contains(f, "//") {
+					t.Errorf("cd file %q is not a single-slash temp file under $TMPDIR", f)
+				}
+			}
+		})
+	}
+	if ran == 0 {
+		t.Skip("neither bash nor zsh is installed")
+	}
+}
