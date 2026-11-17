@@ -962,3 +962,58 @@ func TestReviewfixFetchTagsKeepsOtherRemote(t *testing.T) {
 		t.Fatalf("origin's tag must land in git-slot's own namespace: %s", got)
 	}
 }
+
+func TestReviewfixAssignChecksStoreBeforeAnchor(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feature"))
+	s := w.slot(1)
+	// keep-subs (origin) declares the submodules; origin's main drops them.
+	w.git(w.repo, "push", "-q", "origin", "main:keep-subs")
+	pc := filepath.Join(w.root, "drop-parent")
+	w.git(w.root, "clone", "-q", w.origin, pc)
+	w.git(pc, "rm", "-q", "libs/a", "libs/b")
+	w.commit(pc, "drop the submodules")
+	w.git(pc, "push", "-q", "origin", "main")
+	// Release slot 1 by hand onto the new main: the submodule checkouts
+	// stay as orphan dirs, each on a branch of its own.
+	w.git(s, "fetch", "-q", "origin")
+	for _, rel := range []string{"libs/a", "libs/a/deep/n", "libs/b"} {
+		w.git(filepath.Join(s, rel), "branch", "-q", "-m", "feature", "side")
+	}
+	w.git(s, "switch", "-q", "--detach", "origin/main")
+	w.git(w.repo, "branch", "-q", "-D", "feature")
+	w.git(w.repo, "worktree", "unlock", s)
+	w.git(w.repo, "worktree", "lock", "--reason", "git-slot:free", s)
+	if ls := rows(t, w.do("ls"))[0]; ls["state"] != "free" {
+		t.Fatalf("fixture: %v", ls)
+	}
+	// The slot's modules/ becomes a symlink to a repository outside it.
+	mods := filepath.Join(w.repo, ".git", "worktrees", "slot-01", "modules")
+	external := filepath.Join(w.root, "external-modules")
+	if err := os.Rename(mods, external); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, mods); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		var out []string
+		for _, store := range []string{"bee", "libs/a", "libs/a/modules/deep/n"} {
+			dir := filepath.Join(external, store)
+			head, err := os.ReadFile(filepath.Join(dir, "HEAD"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, store+" "+string(head), w.git(w.root, "--git-dir="+dir, "for-each-ref", "--format=%(refname) %(objectname)"))
+		}
+		return strings.Join(out, "\n")
+	}
+	before := snapshot()
+	e := wantError(t, w.do("assign", "keep-subs"), 5, envelope.CodePreconditionFailed)
+	if e["changed"] == true {
+		t.Fatalf("the refusal must come before any write: %v", e)
+	}
+	if after := snapshot(); after != before {
+		t.Fatalf("assign wrote into the external repository:\n%s\n->\n%s", before, after)
+	}
+}

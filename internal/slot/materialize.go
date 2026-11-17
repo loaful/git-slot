@@ -77,7 +77,11 @@ func (r *Repo) materialize(ctx context.Context, s Slot) (*matReport, error) {
 			if !d.active {
 				continue
 			}
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				rep.add(func(m *matReport) { m.err = firstErr(m.err, err) })
+				continue
+			}
 			rep.add(func(m *matReport) { m.active++ })
 			wg.Add(1)
 			go func() {
@@ -124,12 +128,6 @@ func acquire(ctx context.Context, sem chan struct{}) (func(), error) {
 // reason says why it is not, when a clone failed; err is a failure that
 // stops assign.
 func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (how string, ok, changed bool, reason string, err error) {
-	// Heal, reattach, and the anchoring of a present one all write through
-	// the store; refuse a symlinked one before the first write.
-	if err := sm.checkStore(); err != nil {
-		how, _ := sm.materializeHow(ctx)
-		return how, false, false, "", err
-	}
 	if sm.materialized() {
 		half, err := sm.halfCheckout(ctx)
 		if err != nil || !half {

@@ -112,7 +112,10 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dr
 			}
 		}
 		for _, d := range decl {
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				return err
+			}
 			row := SubmoduleResult{Path: sm.rel, Name: sm.name}
 			if !d.active {
 				row.State = SubInactive

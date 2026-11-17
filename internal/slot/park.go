@@ -313,9 +313,6 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 	frames := map[*parkMember]frame{parentM: root}
 	for _, sm := range subs {
 		cont := containerOf(members, sm.rel)
-		if err := sm.checkStore(); err != nil {
-			return nil, err
-		}
 		gitDir, _ := gitDirOf(sm.dir)
 		on, head, err := sm.git.HeadBranch(ctx)
 		if err != nil {

@@ -182,8 +182,11 @@ func (r *Repo) activationConfig(ctx context.Context, f frame) ([]gitx.KV, error)
 	return r.git.InGitDir(f.seedDir).ConfigList(ctx)
 }
 
-// subOf places a declared submodule of f in the slot.
-func (r *Repo) subOf(f frame, d declared) *sub {
+// subOf places a declared submodule of f in the slot. It is the only way a
+// sub comes to exist, and it refuses one whose store is reached through a
+// symlink (checkStore), so every read and write through a sub's store,
+// whatever the caller, runs after the ownership check.
+func (r *Repo) subOf(f frame, d declared) (*sub, error) {
 	dir := filepath.Join(f.dir, filepath.FromSlash(d.path))
 	s := &sub{
 		name: d.name, rel: joinRel(f.rel, d.path), dir: dir, url: d.url, gitlink: d.gitlink,
@@ -196,7 +199,10 @@ func (r *Repo) subOf(f frame, d declared) *sub {
 	if f.seedDir != "" {
 		s.seed = filepath.Join(f.seedDir, "modules", filepath.FromSlash(d.name))
 	}
-	return s
+	if err := s.checkStore(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // frameOf is a materialized submodule as the frame of its own submodules.
@@ -295,7 +301,10 @@ func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs []*sub
 			if !d.active && !inactive {
 				continue
 			}
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				return err
+			}
 			_, statErr := os.Stat(sm.dir)
 			absent := errors.Is(statErr, os.ErrNotExist)
 			if (absent && d.active) || sm.dangling() {
@@ -915,7 +924,10 @@ func (r *Repo) submodulePaths(ctx context.Context, s Slot) (initialized, uniniti
 			if !d.active {
 				continue
 			}
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				return err
+			}
 			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) || sm.dangling() || !sm.materialized() {
 				uninitialized = append(uninitialized, sm.rel)
 				continue
