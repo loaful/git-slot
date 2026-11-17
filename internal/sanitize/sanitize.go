@@ -5,6 +5,7 @@ package sanitize
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -51,6 +52,16 @@ var (
 	digestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$`)
 )
+
+// SlotNumber parses a value of kind Slot ("3", "03", "slot-03") into its
+// number.
+func SlotNumber(v string) (int, bool) {
+	if Check(Slot, v) != "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(v, "slot-"))
+	return n, err == nil
+}
 
 // Check returns why v is refused as kind k, or "" when it is accepted.
 func Check(k Kind, v string) string {

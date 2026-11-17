@@ -138,3 +138,16 @@ func TestKindsAreListed(t *testing.T) {
 		}
 	}
 }
+
+func TestSlotNumber(t *testing.T) {
+	for v, want := range map[string]int{"0": 0, "3": 3, "03": 3, "slot-03": 3, "slot-120": 120} {
+		if n, ok := SlotNumber(v); !ok || n != want {
+			t.Errorf("SlotNumber(%q) = %d, %v; want %d", v, n, ok, want)
+		}
+	}
+	for _, v := range []string{"", "x", "slot-", "-3", "1234"} {
+		if _, ok := SlotNumber(v); ok {
+			t.Errorf("SlotNumber(%q) accepted", v)
+		}
+	}
+}

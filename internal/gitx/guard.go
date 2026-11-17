@@ -173,9 +173,28 @@ var rules = map[string]rule{
 			if len(p.pos) != want {
 				return fmt.Errorf("git update-ref must name the old value (compare-and-swap): `update-ref <ref> <new> <old>` or `update-ref -d <ref> <old>`")
 			}
+			// git reads an empty or all-zero old value of a delete as "don't
+			// care" and resolves a symbolic one to the current tip, so only
+			// a full, non-zero object id makes it a compare-and-swap.
+			for _, v := range p.pos[1:] {
+				if !isFullOID(v) {
+					return fmt.Errorf("git update-ref values must be full hex object ids, got %q", v)
+				}
+			}
+			if old := p.pos[len(p.pos)-1]; p.flags["-d"] && strings.Trim(old, "0") == "" {
+				return fmt.Errorf("git update-ref -d with an all-zero old value deletes unconditionally")
+			}
 			return nil
 		},
 	},
+}
+
+// isFullOID reports a full SHA-1 or SHA-256 object id in lowercase hex.
+func isFullOID(v string) bool {
+	if len(v) != 40 && len(v) != 64 {
+		return false
+	}
+	return strings.Trim(v, "0123456789abcdef") == ""
 }
 
 // i2 is the refusal for a banned form.

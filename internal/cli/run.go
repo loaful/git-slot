@@ -74,6 +74,11 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	case g.Pretty:
 		format = envelope.FormatText
 	}
+	// A text-output verb's stdout is meant for eval, so even its errors stay
+	// off stdout unless --json asks for the envelope.
+	if inv.Verb != nil && inv.Verb.Output == registry.OutputText && !g.JSON {
+		format = envelope.FormatText
+	}
 	if err != nil {
 		return fail(err)
 	}
@@ -101,9 +106,6 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	meta.Command = verb.ID()
 	if err := verb.Gate(inv.Input, g, p.Streams.OutTTY); err != nil {
 		return fail(err)
-	}
-	if verb.Output == registry.OutputText && !g.JSON {
-		format = envelope.FormatText
 	}
 	env := &registry.Env{
 		Getenv: p.Getenv, Home: p.Home, Cwd: p.Cwd, Dir: g.Dir, Now: p.Now,

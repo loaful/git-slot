@@ -484,7 +484,7 @@ func (r *Registry) Parse(words []string) (Invocation, error) {
 	}
 	w0 := rest[0]
 	if strings.HasPrefix(w0, "-") {
-		return inv, Usage(nil, "unknown flag %s before the command (only global flags go there)", w0)
+		return inv, Usage(nil, "unknown flag %q before the command (only global flags go there)", w0)
 	}
 	switch {
 	case r.Find(w0) != nil:
@@ -616,7 +616,7 @@ func (v *Verb) parse(words []string) (Input, error) {
 			}
 		}
 		if f == nil {
-			return in, Usage(v.Path, "unknown flag %s for %s", name, v.Command())
+			return in, Usage(v.Path, "unknown flag %q for %s", name, v.Command())
 		}
 		if seen[f.Name] {
 			return in, Usage(v.Path, "%s given twice", f.primary())
@@ -710,11 +710,22 @@ func (v *Verb) Gate(in Input, g Globals, tty bool) error {
 	case got == "":
 		return envelope.New(envelope.CodeConfirmationRequired, "%s needs --%s %s; -y/--yes does not confirm it", v.Command(), c.Flag, target).
 			WithNextAction(next).WithDetails(map[string]any{"flag": "--" + c.Flag, "target": target})
-	case c.Target != "" && got != target:
+	case c.Target != "" && !sameTarget(v.arg(c.Target).Kind, got, target):
 		return envelope.New(envelope.CodeConfirmationMismatch, "--%s %q does not match <%s> %q", c.Flag, got, c.Target, target).
 			WithNextAction(next).WithDetails(map[string]any{"flag": "--" + c.Flag, "target": target, "got": got})
 	}
 	return nil
+}
+
+// sameTarget compares a confirmation with its target; slots compare by
+// number, so 3, 03, and slot-03 all confirm slot 3.
+func sameTarget(k sanitize.Kind, got, target string) bool {
+	if k == sanitize.Slot {
+		g, okG := sanitize.SlotNumber(got)
+		t, okT := sanitize.SlotNumber(target)
+		return okG && okT && g == t
+	}
+	return got == target
 }
 
 // rebuild renders the invocation with --flag set to value, for next_action.

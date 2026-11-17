@@ -75,7 +75,7 @@ func data(t *testing.T, r result) map[string]any {
 
 func TestSeamMissingArgsAreUsageEnvelopes(t *testing.T) {
 	w := newWorld(t)
-	for _, args := range [][]string{{"assign"}, {"remove"}, {"park"}, {"shell-init"}} {
+	for _, args := range [][]string{{"assign"}, {"remove"}, {"park"}} {
 		wantError(t, w.run(seamRegistry(t), args...), 2, envelope.CodeUsage)
 	}
 }
@@ -241,6 +241,37 @@ func TestSeamValidateRejectsBadDeclarations(t *testing.T) {
 		r := &registry.Registry{Verbs: []*registry.Verb{v}}
 		if err := r.Validate(); err == nil {
 			t.Errorf("%s: Validate accepted it", name)
+		}
+	}
+}
+
+// TestSeamTextOutputVerbErrorsLeaveStdoutEmpty: `eval "$(git-slot
+// shell-init)"` must never eval an error envelope.
+func TestSeamTextOutputVerbErrorsLeaveStdoutEmpty(t *testing.T) {
+	w := newWorld(t)
+	for _, args := range [][]string{{"shell-init"}, {"shell-init", "a b"}, {"shell-init", "zsh", "--bogus"}} {
+		r := w.run(seamRegistry(t), args...)
+		if r.code != 2 || r.out != "" || !strings.Contains(r.err, "error [") {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+	wantError(t, w.run(seamRegistry(t), "shell-init", "--json"), 2, envelope.CodeUsage)
+}
+
+func TestSeamSlotConfirmComparesSlotNumbers(t *testing.T) {
+	w := newWorld(t)
+	for _, pair := range [][2]string{{"3", "slot-03"}, {"slot-3", "03"}, {"07", "7"}} {
+		data(t, w.run(seamRegistry(t), "remove", pair[0], "--confirm", pair[1]))
+	}
+	wantError(t, w.run(seamRegistry(t), "remove", "3", "--confirm", "slot-13"), 2, envelope.CodeConfirmationMismatch)
+}
+
+func TestUnknownFlagsAreQuotedInMessages(t *testing.T) {
+	w := newWorld(t)
+	for _, args := range [][]string{{"--\x1b[31mred", "version"}, {"version", "--\u202eevil"}} {
+		r := w.run(Build(), append(args, "--pretty")...)
+		if r.code != 2 || strings.ContainsRune(r.err, 0x1b) || strings.ContainsRune(r.err, 0x202e) {
+			t.Errorf("%q echoed raw control or bidi bytes: %q", args, r.err)
 		}
 	}
 }

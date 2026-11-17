@@ -92,8 +92,6 @@ var safeNeighbours = []string{
 	"submodule status --recursive",
 	"clone --no-checkout --separate-git-dir d a b",
 	"clone -nq a b",
-	"update-ref -d refs/heads/b 0123abcd",
-	"update-ref -m why refs/heads/b 0123abcd 4567ef",
 }
 
 func TestForbiddenArgvSafeNeighboursPass(t *testing.T) {
@@ -136,4 +134,37 @@ func values(m map[string]rule) []rule {
 		out = append(out, r)
 	}
 	return out
+}
+
+// TestForbiddenArgvUpdateRefIsRealCAS: git treats an empty or all-zero old
+// value of `update-ref -d` as "don't care", and resolves a symbolic one
+// (refs/heads/b) to the current tip; each deletes unconditionally. Only a
+// full, non-zero object id makes the delete a compare-and-swap.
+func TestForbiddenArgvUpdateRefIsRealCAS(t *testing.T) {
+	zero := strings.Repeat("0", 40)
+	tip := "0123456789abcdef0123456789abcdef01234567"
+	for _, c := range []Cmd{
+		newCmd("update-ref", "-d", "refs/heads/b", ""),
+		newCmd("update-ref", "-d", "refs/heads/b", zero),
+		newCmd("update-ref", "-d", "refs/heads/b", strings.Repeat("0", 64)),
+		newCmd("update-ref", "-d", "refs/heads/b", "refs/heads/b"),
+		newCmd("update-ref", "-d", "refs/heads/b", "HEAD"),
+		newCmd("update-ref", "-d", "refs/heads/b", "0123abcd"),
+		newCmd("update-ref", "refs/heads/b", tip, ""),
+		newCmd("update-ref", "refs/heads/b", tip, "main"),
+		newCmd("update-ref", "refs/heads/b", "main", zero),
+	} {
+		if err := check(c); err == nil {
+			t.Errorf("git %q was allowed", c.Argv())
+		}
+	}
+	for _, c := range []Cmd{
+		newCmd("update-ref", "-d", "refs/heads/b", tip),
+		newCmd("update-ref", "refs/heads/b", tip, zero),
+		newCmd("update-ref", "-m", "why", "refs/heads/b", tip, tip),
+	} {
+		if err := check(c); err != nil {
+			t.Errorf("git %q refused: %v", c.Argv(), err)
+		}
+	}
 }
