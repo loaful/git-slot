@@ -1,0 +1,176 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/registry"
+)
+
+// Process is everything an invocation reads from the operating system.
+// Main fills it from the real process; tests build their own.
+type Process struct {
+	Args    []string
+	Getenv  func(string) string
+	Home    string
+	Cwd     string
+	Now     func() time.Time
+	Streams envelope.Streams
+}
+
+// Main runs the real process and returns its exit status.
+func Main() int {
+	home, _ := os.UserHomeDir()
+	cwd, _ := os.Getwd()
+	return Execute(Build(), Process{
+		Args:    os.Args[1:],
+		Getenv:  os.Getenv,
+		Home:    home,
+		Cwd:     cwd,
+		Now:     time.Now,
+		Streams: envelope.Process(),
+	})
+}
+
+// HelpText is the data of a --help request.
+type HelpText struct {
+	Text string `json:"text"`
+}
+
+func textHelp(d any) string { return d.(HelpText).Text }
+
+// Execute runs one invocation against reg and returns the exit status. It
+// prints exactly one result: an envelope off a terminal or with --json,
+// text with --pretty or at a terminal.
+func Execute(reg *registry.Registry, p Process) (code int) {
+	format := envelope.FormatJSON
+	if p.Streams.OutTTY {
+		format = envelope.FormatText
+	}
+	meta := envelope.MetaFor("", p.Now(), true)
+	meta.TraceID = traceID(p.Getenv)
+	defer func() {
+		if r := recover(); r != nil {
+			code = crashed(reg, p, meta, format, r)
+		}
+	}()
+	write := func(r envelope.Response, render envelope.Renderer) int {
+		r.Meta = meta
+		return envelope.Write(p.Streams, format, r, render)
+	}
+	fail := func(err error) int { return write(envelope.Response{Err: envelope.As(err)}, nil) }
+
+	inv, err := reg.Parse(p.Args)
+	g := inv.Globals
+	switch {
+	case g.JSON:
+		format = envelope.FormatJSON
+	case g.Pretty:
+		format = envelope.FormatText
+	}
+	if err != nil {
+		return fail(err)
+	}
+	if g.Help {
+		text := reg.HelpRoot()
+		switch {
+		case inv.Verb != nil:
+			meta.Command = inv.Verb.ID()
+			text = inv.Verb.HelpVerb()
+		case inv.Group != "":
+			meta.Command = inv.Group
+			text = reg.HelpGroup(inv.Group)
+		}
+		return write(envelope.Response{Data: HelpText{Text: text}}, textHelp)
+	}
+	verb := inv.Verb
+	interactive := p.Streams.OutTTY && !g.NoInput && !g.JSON
+	if verb == nil {
+		if bare := reg.BareVerb(); bare != nil && interactive {
+			verb = bare
+		} else {
+			return fail(registry.Usage(nil, "missing command; run `%s --help` for the list, or `%s schema` for JSON", registry.Program, registry.Program))
+		}
+	}
+	meta.Command = verb.ID()
+	if err := verb.Gate(inv.Input, g, p.Streams.OutTTY); err != nil {
+		return fail(err)
+	}
+	if verb.Output == registry.OutputText && !g.JSON {
+		format = envelope.FormatText
+	}
+	env := &registry.Env{
+		Getenv: p.Getenv, Home: p.Home, Cwd: p.Cwd, Dir: g.Dir, Now: p.Now,
+		TTY: p.Streams.OutTTY, NoInput: g.NoInput, Registry: reg,
+	}
+	res, err := verb.Run(env, inv.Input)
+	meta.Complete = !res.Incomplete
+	r := envelope.Response{Data: res.Data, Warnings: res.Warnings}
+	if err != nil {
+		r.Err = envelope.As(err)
+	}
+	return write(r, verb.Text)
+}
+
+// traceID is GIT_SLOT_TRACE_ID, else AGENT_TRACE_ID; never a flag.
+func traceID(getenv func(string) string) string {
+	if v := getenv("GIT_SLOT_TRACE_ID"); v != "" {
+		return v
+	}
+	return getenv("AGENT_TRACE_ID")
+}
+
+// crashed turns a panic into an internal error (exit 1; Go's own panic exit
+// 2 would read as a usage error) and leaves a dump in the state directory
+// when there is one. The dump keeps command words, not values.
+func crashed(reg *registry.Registry, p Process, meta envelope.Meta, format envelope.Format, r any) int {
+	e := envelope.New(envelope.CodeInternal, "git-slot crashed: %v", r)
+	env := registry.Env{Getenv: p.Getenv, Home: p.Home}
+	if dir, err := env.StateDir(); err == nil {
+		path := filepath.Join(dir, "crash", "last-crash.json")
+		if err := writeCrash(path, map[string]any{
+			"ts": p.Now().UTC().Format(time.RFC3339), "args": redact(reg, p.Args), "panic": fmt.Sprint(r),
+			"stack": string(debug.Stack()), "trace_id": meta.TraceID, "version": version,
+		}); err == nil {
+			e.WithHint("crash dump: " + path)
+		}
+	}
+	meta.Complete = false
+	return envelope.Write(p.Streams, format, envelope.Response{Meta: meta, Err: e}, nil)
+}
+
+// redact keeps flag names and the command words, and hides every value.
+func redact(reg *registry.Registry, args []string) []string {
+	out := make([]string, 0, len(args))
+	var path []string
+	for _, a := range args {
+		switch {
+		case strings.HasPrefix(a, "-"):
+			name, _, _ := strings.Cut(a, "=")
+			out = append(out, name)
+		case reg.IsCommandPrefix(append(path, a)...):
+			path = append(path, a)
+			out = append(out, a)
+		default:
+			out = append(out, "<redacted>")
+		}
+	}
+	return out
+}
+
+func writeCrash(path string, dump map[string]any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(dump, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o600)
+}
