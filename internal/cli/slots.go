@@ -333,7 +333,16 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Target: in.Arg("target"), Discard: in.Bool("discard"), DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"),
 		Gate: func(p slot.ParkPlan) error {
 			if e := verb.Confirmation(in, env.Dir, slot.ID(p.Slot)); e != nil {
-				e.Details.(map[string]any)["paths"] = p.Discard
+				// Say everything an abandon loses: the paths it discards and
+				// the commits that no origin has once the branches go.
+				dropped := []map[string]any{}
+				for _, m := range p.Members {
+					if m.Delivered == "" && len(m.Unpushed) > 0 {
+						dropped = append(dropped, map[string]any{"member": m.Path, "branch": m.Branch, "unpushed": m.Unpushed, "truncated": m.Truncated})
+					}
+				}
+				d := e.Details.(map[string]any)
+				d["paths"], d["commits"] = p.Discard, dropped
 				return e
 			}
 			return nil

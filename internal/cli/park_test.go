@@ -267,7 +267,7 @@ func TestDiscardAbandonKeepsIgnoredFilesAndOrphanDirs(t *testing.T) {
 	w.write(filepath.Join(s, "new.txt"), "untracked")
 	w.write(filepath.Join(s, ".gitignore"), "build/\nlocal.properties\nchanged\n")
 	w.write(filepath.Join(s, "libs/b", "b.txt"), "edited")
-	w.commit(s, "unpushed work")
+	dropped := w.commit(s, "unpushed work")
 	// origin's main drops libs/b (slot 0 keeps its checkout).
 	drop := filepath.Join(w.root, "p-drop")
 	w.git(w.root, "clone", "-q", w.origin, drop)
@@ -282,6 +282,9 @@ func TestDiscardAbandonKeepsIgnoredFilesAndOrphanDirs(t *testing.T) {
 		if !strings.Contains(paths, p) {
 			t.Fatalf("confirmation details miss %s: %v", p, e["details"])
 		}
+	}
+	if commits := fmt.Sprint(e["details"].(map[string]any)["commits"]); !strings.Contains(commits, dropped) {
+		t.Fatalf("confirmation details do not name the commit abandon drops: %v", commits)
 	}
 	if strings.Contains(paths, "build") || strings.Contains(paths, "local.properties") {
 		t.Fatalf("confirmation lists ignored files: %v", paths)

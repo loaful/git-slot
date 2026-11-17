@@ -472,7 +472,11 @@ func slotRel(memberRel, p string) string {
 // detached at its target, deepest first, and the parent at R', switching
 // back what moved when one fails. Then each member's branch is deleted
 // while it still points at the planned tip, and the slot is marked free
-// last, so a park that dies midway leaves the slot attached for a rerun.
+// last. A process that dies midway (no rollback runs) leaves: before the
+// parent moved, Broken (submodule_detached), whose fix is `assign <b>`
+// then park again; after it moved, Attached{DetachedByUser}, which a rerun
+// releases but whose branches it no longer knows, so they stay (nothing is
+// lost either way).
 func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) error {
 	discarded := plan.Outcome == OutcomeAbandon
 	if discarded {
