@@ -114,3 +114,81 @@ func TestRunnerOpsRemoteHeadFailsWithoutOrigin(t *testing.T) {
 		t.Fatalf("LocalRemoteHead without origin found=%v err=%v", found, err)
 	}
 }
+
+// TestRunnerOpsSquashOracle drives park's delivery oracle on real git: a
+// branch squash-merged after an unrelated commit has its patch-id among
+// main's; a different change to the same binary file does not; and a
+// commit no origin ref reaches is listed until it is excluded.
+func TestRunnerOpsSquashOracle(t *testing.T) {
+	env, _, repo := opsRepo(t)
+	r := Runner{Dir: repo, Environ: env}
+	commit := func(msg string, files map[string]string) string {
+		t.Helper()
+		for p, c := range files {
+			if err := os.WriteFile(filepath.Join(repo, p), []byte(c), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		git(t, env, repo, "add", ".")
+		git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg)
+		sha, _, err := r.Commit(ctx(t), "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha
+	}
+	base := commit("base", map[string]string{"f.txt": "a\n", "b.bin": "\x00\x01"})
+	git(t, env, repo, "switch", "-q", "-c", "feat")
+	commit("feat one", map[string]string{"f.txt": "a\nb\n"})
+	tip := commit("feat two", map[string]string{"f.txt": "a\nb\nc\n"})
+	git(t, env, repo, "switch", "-q", "main")
+	commit("unrelated", map[string]string{"g.txt": "g\n"})
+	git(t, env, repo, "merge", "-q", "--squash", "feat")
+	squashed := commit("squash", nil)
+
+	mb, found, err := r.MergeBase(ctx(t), squashed, tip)
+	if err != nil || !found || mb != base {
+		t.Fatalf("MergeBase = %q %v %v, want %s", mb, found, err, base)
+	}
+	id, err := r.PatchID(ctx(t), mb, tip)
+	if err != nil || id == "" {
+		t.Fatalf("PatchID = %q %v", id, err)
+	}
+	ids, err := r.PatchIDs(ctx(t), mb, squashed)
+	if err != nil || len(ids) != 2 || !ids[id] {
+		t.Fatalf("PatchIDs = %v %v; want the two main commits, the squash's being %s", ids, err, id)
+	}
+	if empty, err := r.PatchID(ctx(t), tip, tip); err != nil || empty != "" {
+		t.Fatalf("an empty diff has patch-id %q %v", empty, err)
+	}
+
+	// Two different changes to one binary file must not share a patch-id.
+	git(t, env, repo, "switch", "-q", "-c", "bin1", base)
+	b1 := commit("bin one", map[string]string{"b.bin": "\x00\x09"})
+	git(t, env, repo, "switch", "-q", "-c", "bin2", base)
+	b2 := commit("bin two", map[string]string{"b.bin": "\x00\x07"})
+	id1, err1 := r.PatchID(ctx(t), base, b1)
+	id2, err2 := r.PatchID(ctx(t), base, b2)
+	if err1 != nil || err2 != nil || id1 == "" || id1 == id2 {
+		t.Fatalf("binary patch-ids %q %q (%v %v) must differ", id1, id2, err1, err2)
+	}
+
+	unpushed, truncated, err := r.Unpushed(ctx(t), tip, "")
+	if err != nil || truncated || len(unpushed) != 3 || unpushed[0] != tip {
+		t.Fatalf("Unpushed(tip) = %v %v %v; want feat two, feat one, base", unpushed, truncated, err)
+	}
+	if none, _, err := r.Unpushed(ctx(t), base, squashed); err != nil || len(none) != 0 {
+		t.Fatalf("Unpushed(base, also main) = %v %v", none, err)
+	}
+	if _, err := r.PatchIDs(ctx(t), mb, strings.Repeat("e", 40)); envelopeCode(err) != "git_failed" {
+		t.Fatalf("a failing pipeline stage: %v", err)
+	}
+}
+
+func envelopeCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	code, _, _ := strings.Cut(err.Error(), ":")
+	return code
+}

@@ -78,6 +78,11 @@ type Confirm struct {
 	// When is a bool flag that turns the gate on (park --discard); "" means
 	// always.
 	When string `json:"when,omitempty"`
+	// Resolved, when set, moves the check into the verb's handler: the
+	// confirmation repeats what Target resolves to (the slot that holds a
+	// branch), which only the handler knows. It says what that is, for
+	// help and schema. The handler calls Verb.Confirmation.
+	Resolved string `json:"resolved,omitempty"`
 }
 
 // Output selects how a successful verb prints off a terminal.
@@ -326,6 +331,9 @@ func (r *Registry) Validate() error {
 			}
 			if c.Target != "" && v.arg(c.Target) == nil {
 				return fmt.Errorf("%s: confirm target <%s> is not a declared arg", id, c.Target)
+			}
+			if c.Resolved != "" && c.Target == "" {
+				return fmt.Errorf("%s: a handler-resolved confirmation needs a target arg", id)
 			}
 		}
 	}
@@ -717,43 +725,61 @@ func (v *Verb) Gate(in Input, g Globals, tty bool) error {
 			WithNextAction(Program + " schema")
 	}
 	c := v.Confirm
-	if c == nil || (c.When != "" && !in.Bool(c.When)) || in.Bool("dry-run") {
+	if c == nil || c.Resolved != "" {
 		return nil
 	}
 	target := "<" + c.Flag + ">"
 	if c.Target != "" {
 		target = in.Arg(c.Target)
 	}
+	if e := v.Confirmation(in, g.Dir, target); e != nil {
+		return e
+	}
+	return nil
+}
+
+// Confirmation checks the verb's --confirm against target, the value it
+// must repeat; dir is -C as given. It is nil when the confirmation holds,
+// is not needed (its When flag is off), or the run is a --dry-run preview.
+// The error's next_action is the same invocation with the right value, and
+// its details are a map a handler may add to. Gate calls it with the
+// target arg; a verb with Confirm.Resolved calls it from its handler.
+func (v *Verb) Confirmation(in Input, dir, target string) *envelope.Error {
+	c := v.Confirm
+	if c == nil || (c.When != "" && !in.Bool(c.When)) || in.Bool("dry-run") {
+		return nil
+	}
 	got := in.Str(c.Flag)
-	next := v.rebuild(in, g, c.Flag, target)
+	next := v.rebuild(in, dir, c.Flag, target)
 	switch {
 	case got == "":
 		return envelope.New(envelope.CodeConfirmationRequired, "%s needs --%s %s; -y/--yes does not confirm it", v.Command(), c.Flag, target).
 			WithNextAction(next).WithDetails(map[string]any{"flag": "--" + c.Flag, "target": target})
-	case c.Target != "" && !sameTarget(v.arg(c.Target).Kind, got, target):
-		return envelope.New(envelope.CodeConfirmationMismatch, "--%s %q does not match <%s> %q", c.Flag, got, c.Target, target).
+	case c.Target != "" && !sameTarget(got, target):
+		return envelope.New(envelope.CodeConfirmationMismatch, "--%s %q does not match %s", c.Flag, got, target).
 			WithNextAction(next).WithDetails(map[string]any{"flag": "--" + c.Flag, "target": target, "got": got})
 	}
 	return nil
 }
 
-// sameTarget compares a confirmation with its target; slots compare by
-// number, so 3, 03, and slot-03 all confirm slot 3.
-func sameTarget(k sanitize.Kind, got, target string) bool {
-	if k == sanitize.Slot {
-		g, okG := sanitize.SlotNumber(got)
-		t, okT := sanitize.SlotNumber(target)
-		return okG && okT && g == t
+// sameTarget compares a confirmation with its target. When both parse as
+// slots they compare by number, so 3, 03, and slot-03 all confirm slot 3.
+func sameTarget(got, target string) bool {
+	g, okG := sanitize.SlotNumber(got)
+	t, okT := sanitize.SlotNumber(target)
+	if okG && okT {
+		return g == t
 	}
 	return got == target
 }
 
 // rebuild renders the invocation with --flag set to value, for
-// next_action: -C and every flag the caller gave are kept, shell-quoted.
-func (v *Verb) rebuild(in Input, g Globals, flag, value string) string {
+// next_action: -C (dir) and every flag the caller gave are kept,
+// shell-quoted.
+func (v *Verb) rebuild(in Input, dir, flag, value string) string {
 	words := []string{Program}
-	if g.Dir != "" {
-		words = append(words, "-C", sanitize.ShellWord(g.Dir))
+	if dir != "" {
+		words = append(words, "-C", sanitize.ShellWord(dir))
 	}
 	words = append(words, v.Path...)
 	for _, a := range v.Args {

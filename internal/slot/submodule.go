@@ -387,8 +387,12 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 	if half, err := s.halfCheckout(ctx); err != nil || half {
 		return []Problem{s.halfProblem()}, err
 	}
-	var out []Problem
 	gitDir, _ := gitDirOf(s.dir)
+	changes, orphans, err := memberChanges(ctx, s.git, gitDir)
+	if err != nil {
+		return nil, err
+	}
+	out := orphanProblems(s.rel, s.dir, orphans)
 	if op, _ := operation(gitDir); op != OpNone {
 		out = append(out, Problem{
 			Code: ProblemOperationInProgress, Member: s.rel,
@@ -412,10 +416,6 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 			NextAction: sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD") + " && " +
 				sanitize.Command("git", "-C", s.dir, "switch", "--detach", s.gitlink),
 		})
-	}
-	changes, err := s.git.Changes(ctx)
-	if err != nil {
-		return nil, err
 	}
 	if len(changes) > 0 {
 		out = append(out, Problem{

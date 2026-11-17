@@ -49,8 +49,12 @@ func (c Cmd) Argv() []string { return append([]string{c.sub}, c.args...) }
 // rule allowlists one subcommand's options. A long option maps to whether it
 // takes a value ("--name v" or "--name=v"); so does a short option char.
 type rule struct {
-	long  map[string]bool
-	short map[byte]bool
+	long map[string]bool
+	// inline are long options whose value is optional and only ever
+	// inline: "--name" or "--name=v", never a separate word (git's
+	// optional-argument options, such as rev-list --remotes[=<pattern>]).
+	inline map[string]bool
+	short  map[byte]bool
 	// subs, when set, makes the first positional a nested command
 	// (worktree add) with its own rule.
 	subs map[string]rule
@@ -63,7 +67,7 @@ type rule struct {
 func (r rule) allows(opt string) bool {
 	if strings.HasPrefix(opt, "--") {
 		_, ok := r.long[opt[2:]]
-		return ok
+		return ok || r.inline[opt[2:]]
 	}
 	_, ok := r.short[opt[1]]
 	return ok
@@ -127,7 +131,7 @@ var rules = map[string]rule{
 		maxPos: -1,
 	},
 	"switch": {
-		long:   flags("detach", "create=", "no-track", "no-guess", "quiet", "no-recurse-submodules"),
+		long:   flags("detach", "create=", "no-track", "no-guess", "quiet", "no-recurse-submodules", "no-overwrite-ignore"),
 		short:  shorts("c:q"),
 		maxPos: 1,
 	},
@@ -170,11 +174,16 @@ var rules = map[string]rule{
 	},
 	"status": {
 		long: flags("porcelain=", "untracked-files="), short: shorts("z"), maxPos: 0,
-		check: exactly("--porcelain=v1", "-z", "--untracked-files=normal"),
+		check: oneOf(exactly("--porcelain=v1", "-z", "--untracked-files=normal"), exactly("--porcelain=v1", "-z", "--untracked-files=all")),
 	},
 	"rev-list": {
-		long: flags("max-count=", "not", "branches", "tags", "remotes"), maxPos: 1,
-		check: exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
+		long: flags("max-count=", "not", "branches", "tags"), inline: map[string]bool{"remotes": true}, maxPos: 2,
+		check: oneOf(
+			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
+			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
+			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
+			exactly(argOID, "--not", argOID),
+		),
 	},
 	"ls-remote": {
 		long: flags("symref"), maxPos: 2,
@@ -208,7 +217,15 @@ var rules = map[string]rule{
 	},
 	"merge-base": {
 		long: flags("is-ancestor"), maxPos: 2,
-		check: exactly("--is-ancestor", argOID, argOID),
+		check: oneOf(exactly("--is-ancestor", argOID, argOID), exactly(argOID, argOID)),
+	},
+	"diff-tree": {
+		long: flags("full-index", "stdin"), short: shorts("p"), maxPos: 2,
+		check: oneOf(exactly("-p", "--full-index", argOID, argOID), exactly("--stdin", "-p", "--full-index")),
+	},
+	"patch-id": {
+		long: flags("stable"), maxPos: 0,
+		check: exactly("--stable"),
 	},
 	"reset": {
 		long: flags("quiet"), maxPos: 0,
@@ -442,6 +459,10 @@ func parse(c Cmd, r rule) (parsed, error) {
 			return refuse(`"--" pathspecs are not allowed for git %s`, c.sub)
 		case strings.HasPrefix(a, "--"):
 			name, _, inline := strings.Cut(a[2:], "=")
+			if r.inline[name] {
+				p.flags["--"+name] = true
+				continue
+			}
 			takes, ok := r.long[name]
 			if !ok {
 				return refuse("option --%s is not on the allowlist for git %s", name, c.sub)

@@ -48,6 +48,7 @@ const (
 	CodeDirty                Code = "dirty"
 	CodeAnchorConflict       Code = "anchor_conflict"
 	CodeSubmodulesIncomplete Code = "submodules_incomplete"
+	CodeUnpushedCommits      Code = "unpushed_commits"
 )
 
 // CodeInfo is one row of `git-slot schema errors`.
@@ -82,6 +83,7 @@ var codeTable = []CodeInfo{
 	{CodeRemoteAuth, 3, false, "origin refused authentication; fix the credentials (details.stderr says what git saw) and retry"},
 	{CodeDirty, 5, false, "a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed"},
 	{CodeAnchorConflict, 5, false, "a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed"},
+	{CodeUnpushedCommits, 5, false, "park would drop commits that reached no origin (details.members names each member and its commits); nothing was changed. Push them, or abandon them with --discard --confirm <slot>"},
 	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries"},
 }
 

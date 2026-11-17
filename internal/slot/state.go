@@ -35,8 +35,13 @@ const (
 type Busy struct{}
 
 // Free: detached, marked git-slot:free, every member clean, no stranded
-// commits. assign may hand it out.
-type Free struct{ Head string }
+// commits. assign may hand it out. Orphans are orphan_dir problems: kept
+// directories of submodules HEAD no longer has, which do not make the slot
+// unclean.
+type Free struct {
+	Head    string
+	Orphans []Problem
+}
 
 // Attached: the slot belongs to Branch (HEAD on it, or an operation that
 // names it), or the user detached HEAD inside a slot marked attached.
@@ -98,6 +103,10 @@ const (
 	// ProblemUpstreamDefault: the branch tracks origin's default branch,
 	// which invariant I1 forbids.
 	ProblemUpstreamDefault ProblemCode = "upstream_default"
+	// ProblemOrphanDir: the directory of a submodule HEAD no longer
+	// declares, kept with its checkout. It alone leaves a slot free:
+	// cleanliness checks skip it, and nothing deletes it.
+	ProblemOrphanDir ProblemCode = "orphan_dir"
 )
 
 // Problem is one reason a slot is Broken.
@@ -131,6 +140,9 @@ type member interface {
 type parent struct {
 	repo *Repo
 	git  gitx.Runner
+	// gitDir is the worktree's admin dir; its modules/ holds the slot's
+	// submodule stores.
+	gitDir string
 }
 
 // members are the slot's parent and its initialized active submodules;
@@ -140,7 +152,7 @@ func (r *Repo) members(ctx context.Context, s Slot) ([]member, []*sub, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	out := []member{parent{repo: r, git: r.git.In(s.Path)}}
+	out := []member{parent{repo: r, git: r.git.In(s.Path), gitDir: s.adminDir}}
 	for _, sm := range subs {
 		out = append(out, sm)
 	}
@@ -164,11 +176,11 @@ func (p parent) attachedProblems(ctx context.Context, branch string) ([]Problem,
 }
 
 func (p parent) freeProblems(ctx context.Context, head string) ([]Problem, error) {
-	var out []Problem
-	changes, err := p.git.Changes(ctx)
+	changes, orphans, err := memberChanges(ctx, p.git, p.gitDir)
 	if err != nil {
 		return nil, err
 	}
+	out := orphanProblems(".", p.git.Dir, orphans)
 	if len(changes) > 0 {
 		out = append(out, Problem{
 			Code: ProblemDirty, Member: ".",
@@ -297,10 +309,69 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 		}
 		problems = append(problems, ps...)
 	}
-	if len(problems) > 0 {
+	var orphans []Problem
+	for _, p := range problems {
+		if p.Code == ProblemOrphanDir {
+			orphans = append(orphans, p)
+		}
+	}
+	if len(problems) > len(orphans) {
 		return Broken{Head: head, Problems: problems}, nil
 	}
-	return Free{Head: head}, nil
+	return Free{Head: head, Orphans: orphans}, nil
+}
+
+// memberChanges is a member's changes as cleanliness checks see them, and
+// its orphan dirs: untracked directories that hold the checkout of one of
+// its own submodule stores (gitDir/modules/...), left behind when HEAD
+// stopped declaring that submodule. Paths are relative to the member.
+// Every untracked file is listed on its own, so a stray file beside an
+// orphan dir is still a change.
+func memberChanges(ctx context.Context, g gitx.Runner, gitDir string) (changes, orphans []string, err error) {
+	paths, err := g.ChangesAll(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range paths {
+		if dir, ok := strings.CutSuffix(p, "/"); ok && gitDir != "" && ownsCheckout(gitDir, filepath.Join(g.Dir, filepath.FromSlash(dir))) {
+			orphans = append(orphans, dir)
+			continue
+		}
+		changes = append(changes, p)
+	}
+	return changes, orphans, nil
+}
+
+// ownsCheckout: dir's .git names a git dir inside gitDir/modules.
+func ownsCheckout(gitDir, dir string) bool {
+	target, err := gitDirOf(dir)
+	if err != nil {
+		return false
+	}
+	modules := filepath.Join(gitDir, "modules")
+	if m, err := filepath.EvalSymlinks(modules); err == nil {
+		modules = m
+	}
+	if t, err := filepath.EvalSymlinks(target); err == nil {
+		target = t
+	}
+	rel, err := filepath.Rel(modules, target)
+	return err == nil && rel != "." && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// orphanProblems reports the orphan dirs of the member at rel (dir is its
+// worktree).
+func orphanProblems(rel, dir string, orphans []string) []Problem {
+	var out []Problem
+	for _, o := range orphans {
+		path := joinRel(strings.TrimPrefix(rel, "."), o)
+		out = append(out, Problem{
+			Code: ProblemOrphanDir, Member: path,
+			Message:    path + " holds the checkout of a submodule HEAD no longer declares; git-slot keeps it and skips it in cleanliness checks",
+			NextAction: sanitize.Command("rm", "-rf", filepath.Join(dir, filepath.FromSlash(o))),
+		})
+	}
+	return out
 }
 
 // operation reads the operation markers in a worktree's admin dir and the

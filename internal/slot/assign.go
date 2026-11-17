@@ -633,7 +633,7 @@ func isCode(err error, code envelope.Code) bool {
 func changed(err error) error { return envelope.As(err).MarkChanged() }
 
 func mainWorktree(main string) error {
-	return envelope.New(envelope.CodeMainWorktree, "slot 0 is the main worktree (%s); it is never assigned or removed", main).
+	return envelope.New(envelope.CodeMainWorktree, "slot 0 is the main worktree (%s); it is never assigned, parked, or removed", main).
 		WithDetails(map[string]any{"slot": 0, "path": main})
 }
 
