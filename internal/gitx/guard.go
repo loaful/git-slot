@@ -7,6 +7,7 @@ package gitx
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -126,7 +127,7 @@ var rules = map[string]rule{
 		maxPos: -1,
 	},
 	"switch": {
-		long:   flags("detach", "create=", "no-track", "no-guess", "quiet"),
+		long:   flags("detach", "create=", "no-track", "no-guess", "quiet", "no-recurse-submodules"),
 		short:  shorts("c:q"),
 		maxPos: 1,
 	},
@@ -181,7 +182,47 @@ var rules = map[string]rule{
 	},
 	"fetch": {
 		long: flags("quiet"), maxPos: 2,
-		check: exactly("--quiet", "origin", argBranch),
+		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID)),
+	},
+	"config": {
+		long: flags("null", "list", "blob="), maxPos: 0,
+		check: oneOf(exactly("--null", "--list"), exactly("--null", "--list", argGitmodulesBlob)),
+	},
+	"ls-tree": {
+		long: flags("full-tree"), short: shorts("z"), maxPos: -1,
+		check: func(p parsed) error {
+			if len(p.args) < 3 || p.args[0] != "-z" || p.args[1] != "--full-tree" || !IsFullOID(p.args[2]) {
+				return fmt.Errorf("the only allowed form is `git ls-tree -z --full-tree <oid> <path>...`")
+			}
+			for _, path := range p.args[3:] {
+				if err := relPath(path); err != nil {
+					return fmt.Errorf("path %q %v", path, err)
+				}
+			}
+			return nil
+		},
+	},
+	"ls-files": {
+		short: shorts("z"), maxPos: 0,
+		check: exactly("-z"),
+	},
+	"merge-base": {
+		long: flags("is-ancestor"), maxPos: 2,
+		check: exactly("--is-ancestor", argOID, argOID),
+	},
+	"reset": {
+		long: flags("quiet"), maxPos: 0,
+		check: exactly("--quiet"),
+	},
+	"checkout-index": {
+		long: flags("all", "quiet"), maxPos: 0,
+		check: exactly("--all", "--quiet"),
+	},
+	"remote": {
+		subs: map[string]rule{
+			"remove": {maxPos: 1, check: exactly("remove", SeedRemote)},
+			"add":    {maxPos: 2, check: exactly("add", "origin", argURL)},
+		},
 	},
 	"update-ref": {
 		short:  shorts("dm:"),
@@ -214,7 +255,54 @@ var rules = map[string]rule{
 const (
 	argOID    = "<oid>"
 	argBranch = "<branch>"
+	// argSource is origin or an absolute path to a local repository.
+	argSource = "<source>"
+	// argURL is a remote URL: no leading "-", no control characters.
+	argURL = "<url>"
+	// argGitmodulesBlob is --blob=<oid>:.gitmodules.
+	argGitmodulesBlob = "--blob=<oid>:.gitmodules"
 )
+
+// SeedRemote names the remote a hardlink clone of a local module store
+// gets; removing it drops every ref the borrowed store brought. No user
+// remote is ever removed: this is the only name `remote remove` takes.
+const SeedRemote = "git-slot-seed"
+
+// oneOf admits a command that any of checks admits.
+func oneOf(checks ...func(parsed) error) func(parsed) error {
+	return func(p parsed) error {
+		var errs []string
+		for _, c := range checks {
+			err := c(p)
+			if err == nil {
+				return nil
+			}
+			errs = append(errs, err.Error())
+		}
+		return fmt.Errorf("%s", strings.Join(errs, "; or "))
+	}
+}
+
+// relPath accepts a literal path relative to a repository root.
+func relPath(p string) error {
+	switch {
+	case p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-"):
+		return fmt.Errorf("is empty, absolute, or starts with '-'")
+	case !utf8.ValidString(p) || sanitize.Strip(p) != p || strings.ContainsAny(p, "\x00\n"):
+		return fmt.Errorf("contains control, bidi, or zero-width characters")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("has an empty, '.', or '..' component")
+		}
+	}
+	return nil
+}
+
+// isURL accepts a remote URL git can be handed as a positional.
+func isURL(u string) bool {
+	return u != "" && !strings.HasPrefix(u, "-") && utf8.ValidString(u) && sanitize.Strip(u) == u && !strings.ContainsAny(u, "\x00\n\r\t")
+}
 
 // exactly admits one argv form: the arguments must equal form, where a
 // placeholder matches one argument of its kind. Network and history forms
@@ -234,6 +322,14 @@ func exactly(form ...string) func(parsed) error {
 				ok = IsFullOID(a)
 			case argBranch:
 				ok = sanitize.Check(sanitize.Branch, a) == ""
+			case argSource:
+				ok = a == "origin" || (filepath.IsAbs(a) && filepath.Clean(a) == a && relPath(a[1:]) == nil)
+			case argURL:
+				ok = isURL(a)
+			case argGitmodulesBlob:
+				oid, ok2 := strings.CutPrefix(a, "--blob=")
+				oid, ok3 := strings.CutSuffix(oid, ":.gitmodules")
+				ok = ok2 && ok3 && IsFullOID(oid)
 			}
 			if !ok {
 				return fmt.Errorf("the only allowed form is `git %s %s`", p.sub, want)

@@ -1,0 +1,674 @@
+package slot
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/gitx"
+	"github.com/est7/git-slot/internal/sanitize"
+)
+
+// The submodule problem codes (invariant I1 and the Free rule). A
+// submodule's dirty, stranded, upstream, and operation problems reuse the
+// parent's codes with Member set to the submodule's path.
+const (
+	// ProblemSubmoduleMissing: an active submodule's directory is gone.
+	ProblemSubmoduleMissing ProblemCode = "submodule_missing"
+	// ProblemHalfCheckout: the submodule has a git dir and a HEAD with
+	// files, but its index lists nothing: a clone stopped before its
+	// checkout (Unmaterialized{interrupted}).
+	ProblemHalfCheckout ProblemCode = "half_checkout"
+	// ProblemSubmoduleDetached: the slot holds a branch, the submodule is
+	// detached.
+	ProblemSubmoduleDetached ProblemCode = "submodule_detached"
+	// ProblemSubmoduleOtherBranch: the submodule is on another branch than
+	// the slot's.
+	ProblemSubmoduleOtherBranch ProblemCode = "submodule_other_branch"
+	// ProblemNotAtGitlink: a free slot's submodule is not detached at the
+	// commit the parent records for it.
+	ProblemNotAtGitlink ProblemCode = "not_at_gitlink"
+)
+
+// frame is a repository that contains submodules: the slot's parent, or
+// a submodule with its own.
+type frame struct {
+	// dir is its worktree root.
+	dir string
+	// gitDir is its git dir; its submodules' stores are gitDir/modules/<name>.
+	gitDir string
+	// seedDir is slot 0's git dir of the same repository, "" when slot 0
+	// has none. Its config decides which submodules are active, and its
+	// modules/<name> are the local seeds for clones.
+	seedDir string
+	// rel is its path from the slot root ("" for the parent).
+	rel string
+	// url is its origin URL, the base of relative submodule URLs.
+	url string
+}
+
+// sub is one active submodule of a slot, a member beside the parent.
+type sub struct {
+	name string
+	// rel is its path from the slot root.
+	rel string
+	dir string
+	// store is this slot's module store (its git dir when materialized by
+	// git-slot); seed is slot 0's module store of the same submodule.
+	store, seed string
+	// url is its real origin URL, resolved from .gitmodules.
+	url string
+	// gitlink is the commit its container records for it at the commit
+	// the walk read.
+	gitlink string
+	git     gitx.Runner
+	repo    *Repo
+}
+
+// declared is one submodule a commit's .gitmodules declares, with a
+// gitlink at that commit.
+type declared struct {
+	name, path, url, gitlink string
+	active                   bool
+}
+
+// rootFrame is the slot's parent repository as a frame.
+func (r *Repo) rootFrame(ctx context.Context, s Slot) (frame, error) {
+	cfg, err := r.git.ConfigList(ctx)
+	if err != nil {
+		return frame{}, err
+	}
+	url := lastValue(cfg, "remote.origin.url")
+	if url == "" {
+		url = r.Main
+	}
+	return frame{dir: s.Path, gitDir: s.adminDir, seedDir: r.CommonDir, url: url}, nil
+}
+
+// declaredAt lists the submodules f's commit declares in .gitmodules and
+// records as gitlinks, and which are active by git's own rule on slot 0's
+// config. found is false when the commit has no .gitmodules.
+func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declared, error) {
+	g := r.git.In(f.dir)
+	entries, found, err := g.Gitmodules(ctx, commit)
+	if err != nil || !found {
+		return nil, err
+	}
+	byName := map[string]*declared{}
+	var order []string
+	for _, kv := range entries {
+		name, key, ok := submoduleKey(kv.Key)
+		if !ok {
+			continue
+		}
+		d := byName[name]
+		if d == nil {
+			d = &declared{name: name}
+			byName[name] = d
+			order = append(order, name)
+		}
+		switch key {
+		case "path":
+			d.path = strings.TrimSuffix(kv.Value, "/")
+		case "url":
+			d.url = kv.Value
+		}
+	}
+	var paths []string
+	for _, name := range order {
+		if d := byName[name]; validRel(d.path) && d.url != "" {
+			paths = append(paths, d.path)
+		}
+	}
+	links, err := g.Gitlinks(ctx, commit, paths)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := r.activationConfig(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	var out []declared
+	for _, name := range order {
+		d := byName[name]
+		link, ok := links[d.path]
+		if !ok || !validRel(d.path) || d.url == "" {
+			continue
+		}
+		d.gitlink = link
+		d.url = resolveURL(f.url, d.url)
+		d.active = isActive(cfg, d.name, d.path)
+		out = append(out, *d)
+	}
+	return out, nil
+}
+
+// activationConfig is slot 0's config for f: the shared repository config
+// for the parent, the seed store's config for a nested submodule (none when
+// slot 0 never cloned the container).
+func (r *Repo) activationConfig(ctx context.Context, f frame) ([]gitx.KV, error) {
+	if f.rel == "" {
+		return r.git.ConfigList(ctx)
+	}
+	if !isGitDir(f.seedDir) {
+		return nil, nil
+	}
+	return r.git.In(f.seedDir).ConfigList(ctx)
+}
+
+// subOf places a declared submodule of f in the slot.
+func (r *Repo) subOf(f frame, d declared) *sub {
+	dir := filepath.Join(f.dir, filepath.FromSlash(d.path))
+	s := &sub{
+		name: d.name, rel: joinRel(f.rel, d.path), dir: dir, url: d.url, gitlink: d.gitlink,
+		store: filepath.Join(f.gitDir, "modules", filepath.FromSlash(d.name)),
+		git:   r.git.In(dir), repo: r,
+	}
+	if f.seedDir != "" {
+		s.seed = filepath.Join(f.seedDir, "modules", filepath.FromSlash(d.name))
+	}
+	return s
+}
+
+// frameOf is a materialized submodule as the frame of its own submodules.
+func (s *sub) frameOf() frame {
+	gitDir, _ := gitDirOf(s.dir)
+	seed := s.seed
+	if !isGitDir(seed) {
+		seed = ""
+	}
+	return frame{dir: s.dir, gitDir: gitDir, seedDir: seed, rel: s.rel, url: s.url}
+}
+
+// materialized: the submodule has a git dir in the slot.
+func (s *sub) materialized() bool {
+	_, err := gitDirOf(s.dir)
+	return err == nil
+}
+
+// walk lists the slot's active submodules that are materialized, parents
+// before their own submodules, each at the gitlink its container's HEAD
+// records. missing are active submodules whose directory is gone.
+func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, err error) {
+	root, err := r.rootFrame(ctx, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	var visit func(f frame) error
+	visit = func(f frame) error {
+		_, head, err := r.git.In(f.dir).HeadBranch(ctx)
+		if err != nil || head == "" {
+			return err
+		}
+		decl, err := r.declaredAt(ctx, f, head)
+		if err != nil {
+			return err
+		}
+		for _, d := range decl {
+			if !d.active {
+				continue
+			}
+			sm := r.subOf(f, d)
+			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) {
+				missing = append(missing, sm)
+				continue
+			}
+			if !sm.materialized() {
+				continue
+			}
+			subs = append(subs, sm)
+			if err := visit(sm.frameOf()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return subs, missing, visit(root)
+}
+
+// halfCheckout detects the interrupted-clone signature: a git dir whose
+// index lists nothing while HEAD's tree has files.
+func (s *sub) halfCheckout(ctx context.Context) (bool, error) {
+	gitDir, err := gitDirOf(s.dir)
+	if err != nil {
+		return false, nil
+	}
+	if n, ok := indexEntries(gitDir); ok && n > 0 {
+		return false, nil
+	}
+	// The header says empty or is unreadable (a split index keeps its
+	// entries elsewhere): ask git.
+	empty, err := s.git.IndexEmpty(ctx)
+	if err != nil || !empty {
+		return false, err
+	}
+	noTree, err := s.git.EmptyTree(ctx)
+	return !noTree, err
+}
+
+// defaultBranch is the submodule's origin default branch: its own
+// origin/HEAD, else slot 0's store's (a seeded clone has no remote refs).
+func (s *sub) defaultBranch(ctx context.Context) (string, error) {
+	for _, g := range []gitx.Runner{s.git, s.git.In(s.seed)} {
+		if g.Dir == "" || (g.Dir == s.seed && !isGitDir(s.seed)) {
+			continue
+		}
+		def, _, found, err := g.LocalRemoteHead(ctx)
+		if err != nil || found {
+			return def, err
+		}
+	}
+	return "", nil
+}
+
+// upstreamProblem reports branch tracking origin's default branch.
+func (s *sub) upstreamProblem(ctx context.Context, branch string) ([]Problem, error) {
+	def, err := s.defaultBranch(ctx)
+	if err != nil || def == "" {
+		return nil, err
+	}
+	up, err := s.git.Upstream(ctx, branch)
+	if err != nil || up != "refs/remotes/origin/"+def {
+		return nil, err
+	}
+	return []Problem{{
+		Code: ProblemUpstreamDefault, Member: s.rel,
+		Message:    "submodule branch " + branch + " tracks origin/" + def + ", the default branch",
+		NextAction: sanitize.Command("git", "-C", s.dir, "branch", "--unset-upstream", branch),
+	}}, nil
+}
+
+func (s *sub) halfProblem() Problem {
+	return Problem{
+		Code: ProblemHalfCheckout, Member: s.rel,
+		Message:    "submodule " + s.rel + " was cloned but never checked out (its index is empty)",
+		NextAction: sanitize.Command("git", "-C", s.dir, "reset", "--quiet") + " && " + sanitize.Command("git", "-C", s.dir, "checkout-index", "--all", "--quiet"),
+	}
+}
+
+func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, error) {
+	if half, err := s.halfCheckout(ctx); err != nil || half {
+		return []Problem{s.halfProblem()}, err
+	}
+	on, _, err := s.git.HeadBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if on == "" {
+		gitDir, _ := gitDirOf(s.dir)
+		_, on = operation(gitDir)
+	}
+	switch on {
+	case branch:
+		return s.upstreamProblem(ctx, branch)
+	case "":
+		return []Problem{{
+			Code: ProblemSubmoduleDetached, Member: s.rel,
+			Message:    "submodule " + s.rel + " is detached; the slot holds " + branch,
+			NextAction: sanitize.Command("git-slot", "assign", branch),
+		}}, nil
+	}
+	return []Problem{{
+		Code: ProblemSubmoduleOtherBranch, Member: s.rel,
+		Message:    "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
+		NextAction: sanitize.Command("git", "-C", s.dir, "switch", "--no-guess", branch),
+	}}, nil
+}
+
+func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
+	if half, err := s.halfCheckout(ctx); err != nil || half {
+		return []Problem{s.halfProblem()}, err
+	}
+	var out []Problem
+	gitDir, _ := gitDirOf(s.dir)
+	if op, _ := operation(gitDir); op != OpNone {
+		out = append(out, Problem{
+			Code: ProblemOperationInProgress, Member: s.rel,
+			Message:    "a " + string(op) + " is in progress in submodule " + s.rel,
+			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
+		})
+	}
+	on, head, err := s.git.HeadBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if on != "" || head != s.gitlink {
+		where := "detached at " + short(head)
+		if on != "" {
+			where = "on branch " + on
+		}
+		out = append(out, Problem{
+			Code: ProblemNotAtGitlink, Member: s.rel,
+			Message: "submodule " + s.rel + " is " + where + ", not detached at " + short(s.gitlink) + " as the parent records",
+			// Name the current HEAD first, so switching away strands nothing.
+			NextAction: sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD") + " && " +
+				sanitize.Command("git", "-C", s.dir, "switch", "--detach", s.gitlink),
+		})
+	}
+	changes, err := s.git.Changes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(changes) > 0 {
+		out = append(out, Problem{
+			Code: ProblemDirty, Member: s.rel,
+			Message:    "submodule " + s.rel + " has uncommitted or untracked changes",
+			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
+		})
+	}
+	return out, nil
+}
+
+// slotRootOf is the slot directory that contains dir.
+func (r *Repo) slotRootOf(dir string) string {
+	rel, err := filepath.Rel(r.PoolDir, dir)
+	if err != nil {
+		return dir
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return filepath.Join(r.PoolDir, first)
+}
+
+// missingProblem reports an active submodule whose directory is gone. In
+// an attached slot assign brings it back; a free slot needs the empty
+// directory back, then it reads as not yet cloned and the next assign
+// materializes it.
+func (s *sub) missingProblem(branch string) Problem {
+	fix := sanitize.Command("mkdir", "-p", s.dir)
+	if branch != "" {
+		fix = sanitize.Command("git-slot", "assign", branch)
+	}
+	return Problem{
+		Code: ProblemSubmoduleMissing, Member: s.rel,
+		Message:    "active submodule " + s.rel + " has no directory",
+		NextAction: fix,
+	}
+}
+
+// submoduleKey splits "submodule.<name>.<key>"; the name may hold dots.
+func submoduleKey(k string) (name, key string, ok bool) {
+	rest, ok := strings.CutPrefix(k, "submodule.")
+	if !ok {
+		return "", "", false
+	}
+	i := strings.LastIndex(rest, ".")
+	if i <= 0 {
+		return "", "", false
+	}
+	return rest[:i], rest[i+1:], true
+}
+
+func lastValue(cfg []gitx.KV, key string) string {
+	v := ""
+	for _, kv := range cfg {
+		if kv.Key == key {
+			v = kv.Value
+		}
+	}
+	return v
+}
+
+// isActive is git's is_submodule_active: submodule.<name>.active when set,
+// else whether the submodule.active pathspecs match its path, else whether
+// submodule.<name>.url is set.
+func isActive(cfg []gitx.KV, name, path string) bool {
+	var explicit *gitx.KV
+	var specs []string
+	hasURL := false
+	for i, kv := range cfg {
+		switch kv.Key {
+		case "submodule." + name + ".active":
+			explicit = &cfg[i]
+		case "submodule.active":
+			specs = append(specs, kv.Value)
+		case "submodule." + name + ".url":
+			hasURL = true
+		}
+	}
+	switch {
+	case explicit != nil:
+		return explicit.Implicit || gitBool(explicit.Value)
+	case len(specs) > 0:
+		return matchPathspecs(specs, path)
+	}
+	return hasURL
+}
+
+func gitBool(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "yes", "on", "1":
+		return true
+	}
+	return false
+}
+
+// matchPathspecs is git's match_pathspec for submodule.active: the path
+// matches when an including spec matches it (every path, when all specs
+// exclude) and no excluding spec does. It knows the magic git-slot can
+// meet in a config value: exclude (:! :^), top (:/), literal, glob, icase.
+// A spec with other magic matches nothing.
+func matchPathspecs(specs []string, path string) bool {
+	included, anyInclude := false, false
+	for _, raw := range specs {
+		m, ok := parseSpec(raw)
+		if !ok {
+			continue
+		}
+		hit := m.match(path)
+		if m.exclude {
+			if hit {
+				return false
+			}
+			continue
+		}
+		anyInclude = true
+		included = included || hit
+	}
+	return included || !anyInclude
+}
+
+type pathspec struct {
+	pattern                string
+	exclude, literal, glob bool
+	icase                  bool
+}
+
+func parseSpec(raw string) (pathspec, bool) {
+	var p pathspec
+	switch {
+	case strings.HasPrefix(raw, ":("):
+		end := strings.Index(raw, ")")
+		if end < 0 {
+			return p, false
+		}
+		for _, m := range strings.Split(raw[2:end], ",") {
+			switch strings.TrimSpace(m) {
+			case "exclude":
+				p.exclude = true
+			case "top", "":
+			case "literal":
+				p.literal = true
+			case "glob":
+				p.glob = true
+			case "icase":
+				p.icase = true
+			default:
+				return p, false
+			}
+		}
+		raw = raw[end+1:]
+	case strings.HasPrefix(raw, ":"):
+		i := 1
+		for i < len(raw) && strings.ContainsRune("!^/", rune(raw[i])) {
+			if raw[i] != '/' {
+				p.exclude = true
+			}
+			i++
+		}
+		raw = strings.TrimPrefix(raw[i:], ":")
+	}
+	p.pattern = strings.TrimSuffix(raw, "/")
+	return p, true
+}
+
+func (p pathspec) match(path string) bool {
+	pat := p.pattern
+	if p.icase {
+		pat, path = strings.ToLower(pat), strings.ToLower(path)
+	}
+	if pat == "" || pat == "." {
+		return true
+	}
+	if p.literal || !strings.ContainsAny(pat, "*?[\\") {
+		return path == pat || strings.HasPrefix(path, pat+"/")
+	}
+	re, err := regexp.Compile("^" + globRegexp(pat, p.glob) + "(/.*)?$")
+	return err == nil && re.MatchString(path)
+}
+
+// globRegexp translates a wildcard pathspec: * and ? cross "/" unless glob
+// magic is on (then only ** does), [...] is a class, \ escapes.
+func globRegexp(pat string, glob bool) string {
+	var b strings.Builder
+	for i := 0; i < len(pat); i++ {
+		c := pat[i]
+		switch {
+		case c == '\\' && i+1 < len(pat):
+			i++
+			b.WriteString(regexp.QuoteMeta(string(pat[i])))
+		case c == '*' && glob && strings.HasPrefix(pat[i:], "**"):
+			b.WriteString(".*")
+			i++
+		case c == '*' && glob:
+			b.WriteString("[^/]*")
+		case c == '*':
+			b.WriteString(".*")
+		case c == '?' && glob:
+			b.WriteString("[^/]")
+		case c == '?':
+			b.WriteString(".")
+		case c == '[':
+			end := strings.IndexByte(pat[i+1:], ']')
+			if end < 0 {
+				b.WriteString(`\[`)
+				continue
+			}
+			class := pat[i+1 : i+1+end]
+			if strings.HasPrefix(class, "!") {
+				class = "^" + class[1:]
+			}
+			b.WriteString("[" + strings.ReplaceAll(class, `\`, `\\`) + "]")
+			i += end + 1
+		default:
+			b.WriteString(regexp.QuoteMeta(string(c)))
+		}
+	}
+	return b.String()
+}
+
+// resolveURL is git's resolution of a relative submodule URL ("./x",
+// "../x") against the containing repository's origin URL; any other URL is
+// returned as it is.
+func resolveURL(base, rel string) string {
+	if !strings.HasPrefix(rel, "./") && !strings.HasPrefix(rel, "../") {
+		return rel
+	}
+	remote := strings.TrimSuffix(base, "/")
+	colon := false
+	for {
+		if r, ok := strings.CutPrefix(rel, "../"); ok {
+			rel = r
+			if i := strings.LastIndex(remote, "/"); i >= 0 {
+				remote = remote[:i]
+			} else if i := strings.LastIndex(remote, ":"); i >= 0 {
+				remote, colon = remote[:i], true
+			} else {
+				remote = "."
+			}
+			continue
+		}
+		if r, ok := strings.CutPrefix(rel, "./"); ok {
+			rel = r
+			continue
+		}
+		break
+	}
+	sep := "/"
+	if colon {
+		sep = ":"
+	}
+	return strings.TrimPrefix(strings.TrimSuffix(remote+sep+rel, "/"), "./")
+}
+
+// gitDirOf is the git dir of the worktree at dir: the target of its .git
+// file, or its .git directory.
+func gitDirOf(dir string) (string, error) {
+	p := filepath.Join(dir, ".git")
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return p, nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
+	if !ok {
+		return "", envelope.New(envelope.CodeInternal, "%s is not a gitfile", p)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(dir, target)
+	}
+	return filepath.Clean(target), nil
+}
+
+func isGitDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, "HEAD"))
+	return err == nil
+}
+
+// indexEntries reads the entry count from an index header ("DIRC", version,
+// count). ok is false when there is no readable index.
+func indexEntries(gitDir string) (n uint32, ok bool) {
+	f, err := os.Open(filepath.Join(gitDir, "index"))
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	var h [12]byte
+	if _, err := io.ReadFull(f, h[:]); err != nil || string(h[:4]) != "DIRC" {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(h[8:]), true
+}
+
+func validRel(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git") {
+			return false
+		}
+	}
+	return sanitize.Strip(p) == p
+}
+
+func joinRel(base, p string) string {
+	if base == "" {
+		return p
+	}
+	return base + "/" + p
+}

@@ -50,6 +50,19 @@ var forbidden = []string{
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --all",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes --reflog",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags",
+	// s3: submodule forms. Each near-miss of an exact form is refused.
+	"config --list", "config --null --get x", "config --null --list --global", "config --null --list x",
+	"config --null --list --blob=HEAD:.gitmodules", "config --null --list --blob=0123456789abcdef0123456789abcdef01234567:x", "config --null --list --blob 0123456789abcdef0123456789abcdef01234567:.gitmodules",
+	"ls-tree HEAD", "ls-tree -z --full-tree HEAD a", "ls-tree -z --full-tree -r 0123456789abcdef0123456789abcdef01234567", "ls-tree --full-tree -z 0123456789abcdef0123456789abcdef01234567 a",
+	"ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 ../x", "ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 /abs", "ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 a//b",
+	"ls-files", "ls-files -z --others", "ls-files -z -s",
+	"merge-base 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567", "merge-base --is-ancestor HEAD main", "merge-base --is-ancestor 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567",
+	"reset", "reset --quiet HEAD", "reset --quiet --soft", "reset -q",
+	"checkout-index --all", "checkout-index --all --quiet --force", "checkout-index -f -a", "checkout-index --all --quiet x",
+	"remote remove origin", "remote rm git-slot-seed", "remote add upstream x", "remote add origin -x", "remote set-url origin x", "remote -v",
+	"remote add origin x y",
+	"fetch --quiet relative/path 0123456789abcdef0123456789abcdef01234567", "fetch --quiet /abs/../x 0123456789abcdef0123456789abcdef01234567", "fetch --quiet /abs main", "fetch --quiet origin 0123456789abcdef0123456789abcdef01234567 extra",
+	"switch --no-recurse-submodules -f 0123456789abcdef0123456789abcdef01234567", "clone --recurse-submodules a b",
 }
 
 func TestForbiddenArgvRefused(t *testing.T) {
@@ -119,6 +132,14 @@ var safeNeighbours = []string{
 	"switch --quiet --no-guess b",
 	"switch --quiet --no-guess --no-track -c b 0123456789abcdef0123456789abcdef01234567",
 	"worktree lock --reason git-slot:free p",
+	"config --null --list", "config --null --list --blob=0123456789abcdef0123456789abcdef01234567:.gitmodules",
+	"ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 libs/a deep/n c", "ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567",
+	"ls-files -z", "merge-base --is-ancestor 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567", "reset --quiet", "checkout-index --all --quiet",
+	"remote remove git-slot-seed", "remote add origin ../x.git", "remote add origin git@host:a/b.git", "remote add origin /p/with/x.git",
+	"fetch --quiet /abs/store/modules/a 0123456789abcdef0123456789abcdef01234567", "fetch --quiet origin 0123456789abcdef0123456789abcdef01234567",
+	"switch --quiet --no-recurse-submodules --detach 0123456789abcdef0123456789abcdef01234567", "switch --quiet --no-recurse-submodules --no-guess b",
+	"clone --quiet --no-checkout --origin=git-slot-seed --separate-git-dir=/x/modules/a /src/a p",
+	"clone --quiet --no-checkout --separate-git-dir=/x/modules/a git@host:a/b.git p",
 }
 
 func TestForbiddenArgvSafeNeighboursPass(t *testing.T) {

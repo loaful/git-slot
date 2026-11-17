@@ -1,0 +1,285 @@
+package slot
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/est7/git-slot/internal/envelope"
+)
+
+// How many submodules materialize at once: clones from a local store are
+// disk-bound, clones from origin network-bound.
+const (
+	localJobs   = 8
+	networkJobs = 3
+)
+
+// Uninit is an active submodule assign could not clone.
+type Uninit struct {
+	Path   string `json:"path"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// matReport is what one materialize pass found and did.
+type matReport struct {
+	mu sync.Mutex
+	// declared: the parent's HEAD declares submodules in .gitmodules.
+	declared bool
+	active   int
+	uninit   []Uninit
+	changed  bool
+	err      error
+}
+
+func (m *matReport) add(f func(*matReport)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f(m)
+}
+
+// materialize brings every active submodule of the slot's HEAD, nested
+// ones too, into the slot at the gitlink its container records: from this
+// slot's module store (reattached), else a hardlink clone of slot 0's
+// store, else a clone of origin. A clone that stopped before its checkout
+// is checked out (heal). A submodule nobody can clone is reported, not an
+// error; the rest still materialize.
+func (r *Repo) materialize(ctx context.Context, s Slot) (*matReport, error) {
+	root, err := r.rootFrame(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	rep := &matReport{}
+	local, network := make(chan struct{}, localJobs), make(chan struct{}, networkJobs)
+	var wg sync.WaitGroup
+	var visit func(f frame)
+	visit = func(f frame) {
+		_, head, err := r.git.In(f.dir).HeadBranch(ctx)
+		var decl []declared
+		if err == nil && head != "" {
+			decl, err = r.declaredAt(ctx, f, head)
+		}
+		if err != nil {
+			rep.add(func(m *matReport) { m.err = firstErr(m.err, err) })
+			return
+		}
+		for _, d := range decl {
+			if f.rel == "" {
+				rep.add(func(m *matReport) { m.declared = true })
+			}
+			if !d.active {
+				continue
+			}
+			sm := r.subOf(f, d)
+			rep.add(func(m *matReport) { m.active++ })
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, changed, reason, err := r.materializeOne(ctx, sm, local, network)
+				rep.add(func(m *matReport) {
+					m.changed = m.changed || changed
+					m.err = firstErr(m.err, err)
+					if reason != "" {
+						m.uninit = append(m.uninit, Uninit{Path: sm.rel, Name: sm.name, Reason: reason})
+					}
+				})
+				if ok {
+					visit(sm.frameOf())
+				}
+			}()
+		}
+	}
+	visit(root)
+	wg.Wait()
+	sort.Slice(rep.uninit, func(i, j int) bool { return rep.uninit[i].Path < rep.uninit[j].Path })
+	return rep, rep.err
+}
+
+func firstErr(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+func acquire(ctx context.Context, sem chan struct{}) (func(), error) {
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, envelope.New(envelope.CodeCancelled, "materializing submodules stopped: %v", ctx.Err())
+	}
+}
+
+// materializeOne makes sm a checked-out repository. ok says it is one now;
+// reason says why it is not, when a clone failed; err is a failure that
+// stops assign.
+func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (ok, changed bool, reason string, err error) {
+	if sm.materialized() {
+		half, err := sm.halfCheckout(ctx)
+		if err != nil || !half {
+			return err == nil, false, "", err
+		}
+		release, err := acquire(ctx, local)
+		if err != nil {
+			return false, false, "", err
+		}
+		defer release()
+		if err := sm.heal(ctx); err != nil {
+			return false, true, "the interrupted checkout could not be healed: " + envelope.As(err).Message, nil
+		}
+		return true, true, "", nil
+	}
+	if isGitDir(sm.store) {
+		release, err := acquire(ctx, local)
+		if err != nil {
+			return false, false, "", err
+		}
+		defer release()
+		if err := sm.reattach(ctx); err != nil {
+			return false, true, "reattaching its module store failed: " + envelope.As(err).Message, nil
+		}
+		return true, true, "", nil
+	}
+	var seedErr error
+	if isGitDir(sm.seed) {
+		release, err := acquire(ctx, local)
+		if err != nil {
+			return false, false, "", err
+		}
+		seedErr = r.clone(ctx, sm, sm.seed, network)
+		release()
+		if seedErr == nil {
+			return true, true, "", nil
+		}
+	}
+	release, err := acquire(ctx, network)
+	if err != nil {
+		return false, false, "", err
+	}
+	defer release()
+	// This goroutine holds a network slot already; nil keeps ensureCommit
+	// from waiting for a second one (three such clones would deadlock).
+	if err := r.clone(ctx, sm, "", nil); err != nil {
+		msg := "cloning " + sm.url + " failed: " + envelope.As(err).Message
+		if seedErr != nil {
+			msg = "cloning slot 0's copy failed (" + envelope.As(seedErr).Message + "), then " + msg
+		}
+		return false, false, msg, nil
+	}
+	return true, true, "", nil
+}
+
+// clone makes sm a new clone with its git dir at sm.store, checked out
+// detached at its gitlink: a hardlink clone of the local store seed, whose
+// borrowed remote and branches are dropped and whose origin becomes the
+// real URL, or (seed "") a clone of origin. A clone that cannot check out
+// its gitlink is removed again, so the next assign retries it.
+func (r *Repo) clone(ctx context.Context, sm *sub, seed string, network chan struct{}) (err error) {
+	if err := os.MkdirAll(filepath.Dir(sm.store), 0o755); err != nil {
+		return envelope.New(envelope.CodeInternal, "create %s: %v", filepath.Dir(sm.store), err)
+	}
+	g := r.git.In(r.Main)
+	if seed != "" {
+		err = g.CloneSeed(ctx, seed, sm.store, sm.dir)
+	} else {
+		err = g.CloneRemote(ctx, sm.url, sm.store, sm.dir)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(sm.store)
+			_ = os.Remove(filepath.Join(sm.dir, ".git"))
+		}
+	}()
+	if seed != "" {
+		if err := sm.git.DropSeed(ctx); err != nil {
+			return err
+		}
+		if err := sm.git.AddOrigin(ctx, sm.url); err != nil {
+			return err
+		}
+	}
+	if err := sm.ensureCommit(ctx, sm.gitlink, network); err != nil {
+		return err
+	}
+	if err := sm.git.Detach(ctx, sm.gitlink); err != nil {
+		return err
+	}
+	// Every local branch of a new clone is the source's, not this slot's.
+	refs, err := sm.git.LocalBranches(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if err := sm.git.DeleteBranch(ctx, ref.Name, ref.SHA); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureCommit fetches commit into sm's store when it lacks it: from slot
+// 0's store, else from origin (holding a network slot; network nil means
+// the caller already holds one).
+func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan struct{}) error {
+	if _, found, err := sm.git.Commit(ctx, commit); err != nil || found {
+		return err
+	}
+	if isGitDir(sm.seed) {
+		if _, found, _ := sm.git.In(sm.seed).Commit(ctx, commit); found {
+			if err := sm.git.FetchObject(ctx, sm.seed, commit); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+	if network != nil {
+		release, err := acquire(ctx, network)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	if err := sm.git.FetchObject(ctx, "origin", commit); err != nil {
+		return err
+	}
+	if _, found, err := sm.git.Commit(ctx, commit); err != nil || found {
+		return err
+	}
+	return envelope.New(envelope.CodeGitFailed, "submodule %s: origin sent no commit %s", sm.rel, commit)
+}
+
+// heal checks out a clone that stopped before its checkout: the index from
+// HEAD, then the files missing from the worktree. Files already there stay.
+func (sm *sub) heal(ctx context.Context) error {
+	if err := sm.git.ResetIndex(ctx); err != nil {
+		return err
+	}
+	return sm.git.RestoreMissing(ctx)
+}
+
+// reattach points sm's directory back at this slot's own module store
+// (its directory was emptied or deleted) and writes back the files its
+// index lists.
+func (sm *sub) reattach(ctx context.Context) error {
+	if err := os.MkdirAll(sm.dir, 0o755); err != nil {
+		return envelope.New(envelope.CodeInternal, "create %s: %v", sm.dir, err)
+	}
+	if err := os.WriteFile(filepath.Join(sm.dir, ".git"), []byte("gitdir: "+sm.store+"\n"), 0o644); err != nil {
+		return envelope.New(envelope.CodeInternal, "write %s: %v", filepath.Join(sm.dir, ".git"), err)
+	}
+	half, err := sm.halfCheckout(ctx)
+	if err != nil {
+		return err
+	}
+	if half {
+		return sm.heal(ctx)
+	}
+	return sm.git.RestoreMissing(ctx)
+}

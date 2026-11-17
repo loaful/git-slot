@@ -33,6 +33,9 @@ type Repo struct {
 
 	git   gitx.Runner
 	locks *lock.Pool
+	// fault is the test seam on each member's apply and rollback step
+	// (internal tests set it); nil runs every step.
+	fault func(ctx context.Context, phase, member string) error
 }
 
 // Open finds the repository that contains dir. environ is the base

@@ -1,0 +1,416 @@
+package cli
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/est7/git-slot/internal/envelope"
+)
+
+// subWorld is a repoWorld whose parent has two submodules, each with its
+// own local bare origin: libs/a (absolute URL) with a nested submodule
+// deep/n, and libs/b named "bee" (name differs from path) with the
+// relative URL ../b.git. Slot 0 has them all initialized.
+type subWorld struct {
+	*repoWorld
+	// a, b, n are the bare origins.
+	a, b, n string
+}
+
+func newSubWorld(t *testing.T) *subWorld {
+	t.Helper()
+	w := &subWorld{repoWorld: newRepoWorld(t)}
+	w.n = w.bare("n", "n.txt")
+	w.a = w.bare("a", "a.txt")
+	work := filepath.Join(w.root, "a-work")
+	w.git(w.root, "clone", "-q", w.a, work)
+	w.git(work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", w.n, "deep/n")
+	w.git(work, "commit", "-q", "-m", "nest n")
+	w.git(work, "push", "-q", "origin", "main")
+	w.b = w.bare("b", "b.txt")
+	w.git(w.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", w.a, "libs/a")
+	w.git(w.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "bee", "../b.git", "libs/b")
+	w.git(w.repo, "commit", "-q", "-m", "add submodules")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	w.git(w.repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+	return w
+}
+
+// bare makes <root>/<name>.git with two commits on main, each changing
+// file, and returns its path.
+func (w *subWorld) bare(name, file string) string {
+	origin := filepath.Join(w.root, name+".git")
+	work := filepath.Join(w.root, name+"-seed")
+	w.git(w.root, "init", "-q", "--bare", "-b", "main", origin)
+	w.git(w.root, "init", "-q", "-b", "main", work)
+	for _, v := range []string{"one", "two"} {
+		w.write(filepath.Join(work, file), v+"\n")
+		w.write(filepath.Join(work, "dir", "keep.txt"), name+"\n")
+		w.git(work, "add", ".")
+		w.git(work, "commit", "-q", "-m", name+" "+v)
+	}
+	w.git(work, "push", "-q", origin, "main")
+	return origin
+}
+
+func (w *subWorld) write(path, content string) {
+	w.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// store is slot n's module store of submodule name (nested: "a/modules/x").
+func (w *subWorld) store(n int, name string) string {
+	return filepath.Join(w.repo, ".git", "worktrees", filepathID(n), "modules", name)
+}
+
+func filepathID(n int) string { return filepath.Base((&repoWorld{root: "/"}).slot(n)) }
+
+// gitlink is the commit the parent (or a submodule) records for path.
+func (w *subWorld) gitlink(dir, rev, path string) string {
+	f := strings.Fields(w.git(dir, "ls-tree", rev, path))
+	if len(f) < 3 {
+		w.t.Fatalf("no gitlink %s at %s:%s", path, dir, rev)
+	}
+	return f[2]
+}
+
+// park does by hand what park will: every submodule detached at its
+// gitlink, the branch deleted everywhere, the parent detached at
+// origin/main, the slot marked free.
+func (w *subWorld) park(n int, branch string) {
+	w.t.Helper()
+	s := w.slot(n)
+	w.git(s, "switch", "-q", "--detach", "origin/main")
+	for _, sm := range []struct{ dir, container, path string }{
+		{filepath.Join(s, "libs/a"), s, "libs/a"},
+		{filepath.Join(s, "libs/b"), s, "libs/b"},
+		{filepath.Join(s, "libs/a/deep/n"), filepath.Join(s, "libs/a"), "deep/n"},
+	} {
+		if _, err := os.Stat(filepath.Join(sm.dir, ".git")); err != nil {
+			continue
+		}
+		link := w.gitlink(sm.container, "HEAD", sm.path)
+		if sm.container != s {
+			// The nested gitlink is the one the parked libs/a records.
+			link = w.gitlink(sm.container, w.gitlink(s, "HEAD", "libs/a"), sm.path)
+		}
+		w.git(sm.dir, "switch", "-q", "--detach", link)
+		if w.has(sm.dir, "refs/heads/"+branch) {
+			w.git(sm.dir, "branch", "-q", "-D", branch)
+		}
+	}
+	w.git(w.repo, "branch", "-q", "-D", branch)
+	w.git(w.repo, "worktree", "unlock", s)
+	w.git(w.repo, "worktree", "lock", "--reason", "git-slot:free", s)
+}
+
+func (w *subWorld) has(dir, ref string) bool {
+	w.t.Helper()
+	out := w.git(dir, "for-each-ref", "--format=%(refname)", ref)
+	return out == ref
+}
+
+func (w *subWorld) head(dir string) (branch, sha string) {
+	return w.git(dir, "branch", "--show-current"), w.git(dir, "rev-parse", "HEAD")
+}
+
+func subRows(t *testing.T, d map[string]any) map[string]map[string]any {
+	t.Helper()
+	out := map[string]map[string]any{}
+	for _, it := range d["submodules"].([]any) {
+		row := it.(map[string]any)
+		out[row["path"].(string)] = row
+	}
+	return out
+}
+
+func TestSubmoduleMaterializeHardlinksWithoutAlternates(t *testing.T) {
+	w := newSubWorld(t)
+	res := data(t, w.do("assign", "feat"))
+	s := w.slot(1)
+	subs := subRows(t, res)
+	for path, store := range map[string]string{
+		"libs/a":        w.store(1, "libs/a"),
+		"libs/b":        w.store(1, "bee"),
+		"libs/a/deep/n": filepath.Join(w.store(1, "libs/a"), "modules", "deep/n"),
+	} {
+		dir := filepath.Join(s, path)
+		container, rel := s, path
+		if path == "libs/a/deep/n" {
+			container, rel = filepath.Join(s, "libs/a"), "deep/n"
+		}
+		link := w.gitlink(container, "HEAD", rel)
+		if b, sha := w.head(dir); b != "feat" || sha != link {
+			t.Errorf("%s on %q at %s, want feat at the gitlink %s", path, b, sha, link)
+		}
+		if up := w.git(dir, "branch", "--list", "--format=%(upstream)", "feat"); up != "" {
+			t.Errorf("%s: feat tracks %q; I1 wants --no-track", path, up)
+		}
+		if got := w.git(dir, "rev-parse", "--absolute-git-dir"); got != store {
+			t.Errorf("%s git dir %s, want this slot's store %s", path, got, store)
+		}
+		if _, err := os.Stat(filepath.Join(store, "objects", "info", "alternates")); !os.IsNotExist(err) {
+			t.Errorf("%s borrows objects through alternates (a --shared clone): %v", path, err)
+		}
+		if !hasHardlink(t, filepath.Join(store, "objects")) {
+			t.Errorf("%s: no object file is hardlinked to slot 0's store", path)
+		}
+		if refs := w.git(dir, "for-each-ref", "--format=%(refname)", "refs/remotes/"); refs != "" {
+			t.Errorf("%s kept refs the borrowed store brought: %s", path, refs)
+		}
+		if branches := w.git(dir, "for-each-ref", "--format=%(refname)", "refs/heads/"); branches != "refs/heads/feat" {
+			t.Errorf("%s has branches %q, want only feat", path, branches)
+		}
+		if subs[path]["state"] != "anchored" || subs[path]["action"] != "created" || subs[path]["head"] != link {
+			t.Errorf("%s result row: %v", path, subs[path])
+		}
+	}
+	// The real origin URL, the relative ../b.git resolved against the
+	// parent's origin.
+	if u := w.git(filepath.Join(s, "libs/b"), "remote", "get-url", "origin"); u != w.b {
+		t.Errorf("libs/b origin %s, want %s", u, w.b)
+	}
+	if u := w.git(filepath.Join(s, "libs/a"), "remote", "get-url", "origin"); u != w.a {
+		t.Errorf("libs/a origin %s, want %s", u, w.a)
+	}
+	if u := w.git(filepath.Join(s, "libs/a/deep/n"), "remote", "get-url", "origin"); u != w.n {
+		t.Errorf("deep/n origin %s, want %s", u, w.n)
+	}
+	init := res["submodules_initialized"].([]any)
+	if len(init) != 3 || len(res["submodules_uninitialized"].([]any)) != 0 {
+		t.Errorf("initialized %v uninitialized %v", init, res["submodules_uninitialized"])
+	}
+	if got := w.git(w.repo, "config", "--get-regexp", "^remote\\."); strings.Contains(got, "git-slot-seed") {
+		t.Errorf("slot 0's shared config gained a remote: %s", got)
+	}
+	ls := rows(t, w.do("ls"))
+	if ls[0]["state"] != "attached" || len(ls[0]["problems"].([]any)) != 0 {
+		t.Fatalf("ls after a submodule assign: %v", ls[0])
+	}
+	if st := w.git(s, "status", "--porcelain"); st != "" {
+		t.Fatalf("slot dirty after assign: %q", st)
+	}
+}
+
+func hasHardlink(t *testing.T, dir string) bool {
+	t.Helper()
+	found := false
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || found {
+			return nil
+		}
+		fi, err := os.Stat(p)
+		if err == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+				found = true
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+func TestSubmoduleHalfCheckoutIsHealed(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	b := filepath.Join(w.slot(1), "libs/b")
+	// An interrupted checkout: no index, one file never written, one
+	// written half.
+	if err := os.Remove(filepath.Join(w.store(1, "bee"), "index")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(b, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	w.write(filepath.Join(b, "b.txt"), "half")
+
+	ls := rows(t, w.do("ls"))
+	probs := ls[0]["problems"].([]any)
+	if ls[0]["state"] != "broken" || len(probs) != 1 {
+		t.Fatalf("half checkout: %v", ls[0])
+	}
+	p := probs[0].(map[string]any)
+	if p["code"] != "half_checkout" || p["member"] != "libs/b" || !strings.Contains(p["next_action"].(string), "checkout-index") {
+		t.Fatalf("half checkout problem: %v", p)
+	}
+
+	res := data(t, w.do("assign", "feat"))
+	if res["changed"] != true {
+		t.Fatalf("healing assign reports changed false: %v", res)
+	}
+	if got, err := os.ReadFile(filepath.Join(b, "dir", "keep.txt")); err != nil || string(got) != "b\n" {
+		t.Fatalf("missing file not restored: %q %v", got, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(b, "b.txt")); string(got) != "half" {
+		t.Fatalf("heal overwrote an existing file: %q", got)
+	}
+	if st := w.git(b, "status", "--porcelain"); st != "M b.txt" {
+		t.Fatalf("after heal, status %q; want only the kept file modified", st)
+	}
+	if ls := rows(t, w.do("ls")); ls[0]["state"] != "attached" {
+		t.Fatalf("after heal: %v", ls[0])
+	}
+}
+
+func TestSubmoduleLsReportsMemberViolations(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	s := w.slot(1)
+	w.git(filepath.Join(s, "libs/a"), "switch", "-q", "--detach")
+	w.git(filepath.Join(s, "libs/b"), "switch", "-q", "-c", "other")
+	w.git(filepath.Join(s, "libs/a/deep/n"), "fetch", "-q", "origin")
+	w.git(filepath.Join(s, "libs/a/deep/n"), "remote", "set-head", "origin", "main")
+	w.git(filepath.Join(s, "libs/a/deep/n"), "branch", "-q", "--set-upstream-to", "origin/main", "feat")
+
+	got := map[string]string{}
+	for _, it := range rows(t, w.do("ls"))[0]["problems"].([]any) {
+		p := it.(map[string]any)
+		if p["next_action"] == "" {
+			t.Errorf("problem without next_action: %v", p)
+		}
+		got[p["member"].(string)] = p["code"].(string)
+	}
+	want := map[string]string{"libs/a": "submodule_detached", "libs/b": "submodule_other_branch", "libs/a/deep/n": "upstream_default"}
+	for m, code := range want {
+		if got[m] != code {
+			t.Errorf("member %s: problem %q, want %q (all: %v)", m, got[m], code, got)
+		}
+	}
+
+	// A missing submodule directory.
+	w.git(filepath.Join(s, "libs/a"), "switch", "-q", "feat")
+	w.git(filepath.Join(s, "libs/b"), "switch", "-q", "feat")
+	if err := os.RemoveAll(filepath.Join(s, "libs/b")); err != nil {
+		t.Fatal(err)
+	}
+	probs := rows(t, w.do("ls"))[0]["problems"].([]any)
+	codes := []string{}
+	for _, it := range probs {
+		p := it.(map[string]any)
+		codes = append(codes, p["member"].(string)+":"+p["code"].(string))
+	}
+	if !slices.Contains(codes, "libs/b:submodule_missing") {
+		t.Fatalf("missing submodule dir not reported: %v", codes)
+	}
+	// assign brings it back from this slot's own module store.
+	data(t, w.do("assign", "feat"))
+	if b, _ := w.head(filepath.Join(s, "libs/b")); b != "feat" {
+		t.Fatalf("libs/b after reattach on %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(s, "libs/b", "dir", "keep.txt")); err != nil {
+		t.Fatalf("reattach did not restore the files: %v", err)
+	}
+}
+
+func TestSubmoduleFreeSlotNeedsSubmodulesAtTheirGitlinks(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	w.park(1, "feat")
+	if ls := rows(t, w.do("ls")); ls[0]["state"] != "free" {
+		t.Fatalf("parked slot: %v", ls[0])
+	}
+	a := filepath.Join(w.slot(1), "libs/a")
+	w.git(a, "switch", "-q", "--detach", "HEAD~1")
+	w.write(filepath.Join(w.slot(1), "libs/b", "new.txt"), "x")
+	got := map[string]bool{}
+	for _, it := range rows(t, w.do("ls"))[0]["problems"].([]any) {
+		p := it.(map[string]any)
+		got[p["member"].(string)+":"+p["code"].(string)] = true
+	}
+	for _, want := range []string{"libs/a:not_at_gitlink", "libs/b:dirty"} {
+		if !got[want] {
+			t.Errorf("free-rule problem %s missing: %v", want, got)
+		}
+	}
+	// A broken slot is not handed out: the next assign takes a new one.
+	if res := data(t, w.do("assign", "next")); res["slot"] != float64(2) {
+		t.Fatalf("assign took the broken slot: %v", res)
+	}
+}
+
+func TestSubmoduleActivationFollowsSlot0Config(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.repo, "config", "submodule.bee.active", "false")
+	res := data(t, w.do("assign", "one"))
+	subs := subRows(t, res)
+	if subs["libs/b"]["state"] != "inactive" || subs["libs/a"]["state"] != "anchored" {
+		t.Fatalf("explicitly excluded submodule: %v", subs)
+	}
+	if _, err := os.Stat(filepath.Join(w.slot(1), "libs/b", ".git")); !os.IsNotExist(err) {
+		t.Fatalf("an inactive submodule was cloned")
+	}
+	if ls := rows2(t, w); ls["state"] != "attached" {
+		t.Fatalf("an inactive submodule broke the slot: %v", ls)
+	}
+
+	w.git(w.repo, "config", "submodule.libs/a.active", "false")
+	m := wantOK(t, w.do("assign", "two"))
+	d := m["data"].(map[string]any)
+	if ws := m["warnings"].([]any); len(ws) != 1 || ws[0] != "no_active_submodules" {
+		t.Fatalf("warnings %v", ws)
+	}
+	if d["next_action"] != "git -C "+w.repo+" submodule update --init" {
+		t.Fatalf("next_action %v", d["next_action"])
+	}
+	// submodule.active pathspecs decide when <name>.active is unset.
+	w.git(w.repo, "config", "--unset", "submodule.libs/a.active")
+	w.git(w.repo, "config", "--unset", "submodule.bee.active")
+	w.git(w.repo, "config", "--add", "submodule.active", "libs/*")
+	w.git(w.repo, "config", "--add", "submodule.active", ":(exclude)libs/b")
+	rows3 := subRows(t, data(t, w.do("assign", "three")))
+	if rows3["libs/a"]["state"] != "anchored" || rows3["libs/b"]["state"] != "inactive" {
+		t.Fatalf("pathspec activation: %v", rows3)
+	}
+}
+
+func rows2(t *testing.T, w *subWorld) map[string]any { return rows(t, w.do("ls"))[0] }
+
+func TestSubmoduleCloneFailureIsExit7AndRetries(t *testing.T) {
+	w := newSubWorld(t)
+	// Slot 0 never cloned bee, and its origin is unreachable.
+	if err := os.RemoveAll(filepath.Join(w.repo, ".git", "modules", "bee")); err != nil {
+		t.Fatal(err)
+	}
+	hidden := w.b + ".away"
+	if err := os.Rename(w.b, hidden); err != nil {
+		t.Fatal(err)
+	}
+	r := w.do("assign", "feat")
+	m := envelopeOf(t, r)
+	if r.code != 7 || m["error"].(map[string]any)["code"] != string(envelope.CodeSubmodulesIncomplete) || m["meta"].(map[string]any)["complete"] != false {
+		t.Fatalf("clone failure: exit %d %v", r.code, m)
+	}
+	d := m["data"].(map[string]any)
+	if u := d["submodules_uninitialized"].([]any); len(u) != 1 || u[0] != "libs/b" {
+		t.Fatalf("uninitialized %v", u)
+	}
+	if row := subRows(t, d)["libs/b"]; row["state"] != "uninitialized" || !strings.Contains(row["reason"].(string), "b.git") {
+		t.Fatalf("libs/b row: %v", row)
+	}
+	if b, _ := w.head(filepath.Join(w.slot(1), "libs/a")); b != "feat" {
+		t.Fatalf("libs/a not anchored after the other clone failed: %q", b)
+	}
+	if ls := rows2(t, w); ls["state"] != "attached" {
+		t.Fatalf("slot with an uncloned submodule: %v", ls)
+	}
+
+	if err := os.Rename(hidden, w.b); err != nil {
+		t.Fatal(err)
+	}
+	res := data(t, w.do("assign", "feat"))
+	if row := subRows(t, res)["libs/b"]; row["state"] != "anchored" || row["action"] != "created" {
+		t.Fatalf("retry from origin: %v", row)
+	}
+	if u := w.git(filepath.Join(w.slot(1), "libs/b"), "remote", "get-url", "origin"); u != w.b {
+		t.Fatalf("origin clone url %s", u)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/est7/git-slot/internal/config"
+	"github.com/est7/git-slot/internal/envelope"
 	"github.com/est7/git-slot/internal/lock"
 	"github.com/est7/git-slot/internal/registry"
 	"github.com/est7/git-slot/internal/sanitize"
@@ -127,7 +128,17 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return registry.Result{Data: res, Warnings: warnings}, nil
+	out := registry.Result{Data: res, Warnings: warnings}
+	if n := len(res.SubmodulesUninitialized); n > 0 {
+		// The slot holds the branch; the clones that failed are what is
+		// missing (exit 7), and rerunning assign retries them.
+		out.Incomplete = true
+		return out, envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned: %s", res.SlotID, res.Branch, n, strings.Join(res.SubmodulesUninitialized, ", ")).
+			WithNextAction(sanitize.Command(registry.Program, "assign", res.Branch)).
+			WithDetails(map[string]any{"submodules_uninitialized": res.SubmodulesUninitialized, "submodules": res.Submodules}).
+			MarkChanged()
+	}
+	return out, nil
 }
 
 func textAssign(d any) string {
@@ -139,7 +150,19 @@ func textAssign(d any) string {
 	case !r.Changed:
 		verb = "already holds"
 	}
-	return fmt.Sprintf("%s %s %s\n%s", slot.ID(r.Slot), verb, r.Branch, r.Path)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s %s\n%s\n", slot.ID(r.Slot), verb, r.Branch, r.Path)
+	for _, sm := range r.Submodules {
+		line := "  " + sm.Path + ": " + sm.State
+		if sm.Action != "" && sm.Action != slot.ActionNone {
+			line += " (" + sm.Action + ")"
+		}
+		if sm.Reason != "" {
+			line += ": " + sm.Reason
+		}
+		b.WriteString(line + "\n")
+	}
+	return b.String()
 }
 
 // LsData is `git-slot ls`'s data.
