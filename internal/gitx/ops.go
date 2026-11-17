@@ -274,31 +274,26 @@ func (r Runner) AddLockedDetached(ctx context.Context, path, sha, reason string)
 
 // Every switch passes --no-recurse-submodules: git-slot moves each
 // submodule itself, in its own order, so a submodule.recurse setting must
-// not move them behind its back.
+// not move them behind its back. Every switch also passes
+// --no-overwrite-ignore: when the target tracks a path where the worktree
+// holds an ignored file, git refuses and changes nothing instead of
+// overwriting the file (invariant I3: ignored files are warm caches).
 
 // SwitchTo checks out the existing local branch; it never guesses a
 // tracking branch from a remote one.
 func (r Runner) SwitchTo(ctx context.Context, branch string) error {
-	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-guess", branch))
+	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--no-guess", branch))
 	return err
 }
 
 // SwitchNew creates branch at sha without an upstream and checks it out.
 func (r Runner) SwitchNew(ctx context.Context, branch, sha string) error {
-	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-guess", "--no-track", "-c", branch, sha))
+	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--no-guess", "--no-track", "-c", branch, sha))
 	return err
 }
 
 // Detach checks out sha with a detached HEAD.
 func (r Runner) Detach(ctx context.Context, sha string) error {
-	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--detach", sha))
-	return err
-}
-
-// DetachKeepIgnored is Detach that refuses, changing nothing, when the
-// commit tracks a path where the worktree holds an ignored file, instead of
-// overwriting the file (invariant I3: ignored files are warm caches).
-func (r Runner) DetachKeepIgnored(ctx context.Context, sha string) error {
 	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", sha))
 	return err
 }

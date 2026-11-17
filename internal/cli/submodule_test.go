@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -587,5 +588,90 @@ func TestAnchorDirtySubmoduleRefusesWithDirty(t *testing.T) {
 	}
 	if br, _ := w.head(b); br != "" {
 		t.Fatalf("dirty libs/b was moved to %q", br)
+	}
+}
+
+// Slot 0's module store keeps core.worktree after `git rm` deletes the
+// submodule's directory there. Reading that store as a seed (its
+// origin/HEAD, its commits) must not chdir into the dead worktree, so ls,
+// assign, and park still work for slots that have the submodule.
+func TestSubmoduleSeedStoreWithDeletedWorktree(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	w.git(w.repo, "rm", "-q", "libs/b")
+	if _, err := os.Stat(filepath.Join(w.repo, "libs/b")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("slot 0 libs/b still there: %v", err)
+	}
+	if ls := rows2(t, w); ls["state"] != "attached" {
+		t.Fatalf("ls with a dead seed worktree: %v", ls)
+	}
+	data(t, w.do("assign", "feat"))
+	data(t, w.do("assign", "other", "--dry-run"))
+	data(t, w.do("park", "feat"))
+	if ls := rows2(t, w); ls["state"] != "free" {
+		t.Fatalf("slot after park: %v", ls)
+	}
+	data(t, w.do("assign", "other"))
+	// A second slot clones libs/b from the seed store itself.
+	data(t, w.do("assign", "third", "--dry-run"))
+	third := data(t, w.do("assign", "third"))
+	if third["slot"] != float64(2) || subRows(t, third)["libs/b"]["materialize"] != "clone_seed" {
+		t.Fatalf("third: %v", third)
+	}
+	if _, err := os.Stat(filepath.Join(w.slot(2), "libs/b", "b.txt")); err != nil {
+		t.Fatalf("libs/b not materialized from the seed: %v", err)
+	}
+}
+
+// TestSubmoduleRemoveFreeSlotWithAnOrphanDir: a free slot keeps libs/b as
+// an orphan dir after origin dropped it. remove proves the orphan holds
+// nothing that exists only there (no changes, no commits only it reaches;
+// I2), refusing before any write when it does, and then deletes it with
+// the slot instead of failing in git's non-force worktree remove.
+func TestSubmoduleRemoveFreeSlotWithAnOrphanDir(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	drop := filepath.Join(w.root, "p-drop")
+	w.git(w.root, "clone", "-q", w.origin, drop)
+	w.git(drop, "rm", "-q", "libs/b")
+	w.git(drop, "commit", "-q", "-m", "drop b")
+	w.git(drop, "push", "-q", "origin", "main")
+	data(t, w.do("park", "feat"))
+	b := filepath.Join(w.slot(1), "libs/b")
+
+	// Uncommitted work in the orphan: refused, nothing changed.
+	stray := filepath.Join(b, "stray.txt")
+	w.write(stray, "x")
+	e := wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodeDirty)
+	if e["details"].(map[string]any)["member"] != "libs/b" {
+		t.Fatalf("dirty orphan refusal: %v", e)
+	}
+	wantError(t, w.do("remove", "1", "--confirm", "1", "--dry-run"), 5, envelope.CodeDirty)
+	if _, err := os.Stat(stray); err != nil || strings.TrimSpace(w.mark(1)) != "git-slot:free" {
+		t.Fatalf("refused remove changed the slot: %v, mark %q", err, w.mark(1))
+	}
+	if err := os.Remove(stray); err != nil {
+		t.Fatal(err)
+	}
+
+	// A detached commit only the orphan reaches: refused.
+	gitlink := w.git(b, "rev-parse", "HEAD")
+	w.commit(b, "only here")
+	e = wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+	if e["details"].(map[string]any)["member"] != "libs/b" {
+		t.Fatalf("stranded orphan refusal: %v", e)
+	}
+	w.git(b, "switch", "-q", "--detach", gitlink)
+
+	dry := data(t, w.do("remove", "1", "--confirm", "1", "--dry-run"))
+	if fmt.Sprint(dry["orphan_dirs"]) != "[libs/b]" {
+		t.Fatalf("dry run: %v", dry)
+	}
+	data(t, w.do("remove", "1", "--confirm", "1"))
+	if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+		t.Fatalf("slot 1 survived remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.repo, ".git", "modules", "bee", "HEAD")); err != nil {
+		t.Fatalf("slot 0's store of libs/b went with the slot: %v", err)
 	}
 }

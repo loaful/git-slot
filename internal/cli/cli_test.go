@@ -228,3 +228,24 @@ func TestGlobalsAnywhereAndDashDashEndsThem(t *testing.T) {
 		t.Fatalf("a word after -- is an argument, not a global: %+v", r)
 	}
 }
+
+// TestTraceIDComesFromTheEnvironmentOnly (R7): meta.trace_id is
+// GIT_SLOT_TRACE_ID, else AGENT_TRACE_ID, else absent.
+func TestTraceIDComesFromTheEnvironmentOnly(t *testing.T) {
+	w := newWorld(t)
+	trace := func() any {
+		t.Helper()
+		return wantOK(t, w.run(Build(), "version"))["meta"].(map[string]any)["trace_id"]
+	}
+	if got := trace(); got != nil {
+		t.Fatalf("no trace id set, got %v", got)
+	}
+	w.env["AGENT_TRACE_ID"] = "agent-1"
+	if got := trace(); got != "agent-1" {
+		t.Fatalf("AGENT_TRACE_ID: got %v", got)
+	}
+	w.env["GIT_SLOT_TRACE_ID"] = "own-1"
+	if got := trace(); got != "own-1" {
+		t.Fatalf("GIT_SLOT_TRACE_ID wins: got %v", got)
+	}
+}

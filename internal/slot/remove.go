@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/gitx"
 	"github.com/est7/git-slot/internal/sanitize"
 )
 
@@ -35,6 +36,9 @@ type RemovePlan struct {
 	// slot never cloned (slot-relative).
 	SubmodulesInitialized   []string `json:"submodules_initialized"`
 	SubmodulesUninitialized []string `json:"submodules_uninitialized"`
+	// OrphanDirs are the slot's orphan dirs (slot-relative), proven to
+	// hold nothing that exists only there; they go with the slot.
+	OrphanDirs []string `json:"orphan_dirs"`
 }
 
 // RemoveResult is remove's data.
@@ -80,7 +84,7 @@ func (r *Repo) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, err
 	if !isFree {
 		return RemoveResult{}, notFree(s, st)
 	}
-	teardown, err := r.submoduleTeardown(ctx, s)
+	teardown, orphans, err := r.submoduleTeardown(ctx, s, free.Orphans)
 	if err != nil {
 		return RemoveResult{}, err
 	}
@@ -89,7 +93,7 @@ func (r *Repo) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, err
 		return RemoveResult{}, err
 	}
 	res := RemoveResult{RemovePlan: RemovePlan{Slot: n, SlotID: ID(n), Path: s.Path, Head: free.Head,
-		SubmodulesInitialized: init, SubmodulesUninitialized: uninit}, Changed: true, DryRun: dryRun}
+		SubmodulesInitialized: init, SubmodulesUninitialized: uninit, OrphanDirs: orphans}, Changed: true, DryRun: dryRun}
 	if dryRun {
 		return res, nil
 	}
@@ -125,31 +129,33 @@ func (r *Repo) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, err
 // showed every submodule clean and detached at its gitlink. Two things
 // it does not cover are refused here: a module store with local branches
 // (they exist only in this slot; I2), and a submodule path that passes a
-// symlink (emptying it could reach outside the slot). The step empties
-// each top-level submodule directory (an empty gitlink directory reads as
-// not cloned, so the worktree stays clean) and deletes the slot's module
-// stores.
-func (r *Repo) submoduleTeardown(ctx context.Context, s Slot) (func() error, error) {
+// symlink (emptying it could reach outside the slot). Orphan dirs, which
+// the Free proof skips, are proven here (provenOrphan). The step deletes
+// the orphan dirs outside every submodule directory (the parent sees them
+// as untracked), empties each top-level submodule directory (an empty
+// gitlink directory reads as not cloned, so the worktree stays clean), and
+// deletes the slot's module stores. orphans lists the orphan dirs.
+func (r *Repo) submoduleTeardown(ctx context.Context, s Slot, orphanProblems []Problem) (teardown func() error, orphans []string, err error) {
 	subs, _, err := r.walk(ctx, s)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	modules := filepath.Join(s.adminDir, "modules")
 	stores, err := moduleStores(modules)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, store := range stores {
-		refs, err := r.git.In(store).LocalBranches(ctx)
+		refs, err := r.git.InGitDir(store).LocalBranches(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(refs) > 0 {
 			names := make([]string, 0, len(refs))
 			for _, ref := range refs {
 				names = append(names, ref.Name)
 			}
-			return nil, envelope.New(envelope.CodePreconditionFailed, "%s keeps local branches in a submodule store (%s): %s; removing the slot would lose them", ID(s.N), store, strings.Join(names, ", ")).
+			return nil, nil, envelope.New(envelope.CodePreconditionFailed, "%s keeps local branches in a submodule store (%s): %s; removing the slot would lose them", ID(s.N), store, strings.Join(names, ", ")).
 				WithHint("push or delete those branches, then remove the slot").
 				WithNextAction(sanitize.Command("git", "--git-dir="+store, "branch", "--list", "-vv")).
 				WithDetails(map[string]any{"store": store, "branches": names})
@@ -167,16 +173,36 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot) (func() error, err
 			continue
 		}
 		if err := insideWithoutSymlinks(s.Path, sm.dir); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tops = append(tops, sm.dir)
 	}
+	var gone []string
+	orphans = []string{}
+	for _, o := range orphanProblems {
+		dir := filepath.Join(s.Path, filepath.FromSlash(o.Member))
+		if err := insideWithoutSymlinks(s.Path, dir); err != nil {
+			return nil, nil, err
+		}
+		if err := r.provenOrphan(ctx, s, o.Member, dir); err != nil {
+			return nil, nil, err
+		}
+		orphans = append(orphans, o.Member)
+		if !insideAny(dir, tops) {
+			gone = append(gone, dir)
+		}
+	}
 	if len(stores) > 0 {
 		if err := insideWithoutSymlinks(s.adminDir, modules); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	return func() error {
+		for _, dir := range gone {
+			if err := os.RemoveAll(dir); err != nil {
+				return envelope.New(envelope.CodeInternal, "delete orphan dir %s: %v", dir, err).MarkChanged()
+			}
+		}
 		for _, dir := range tops {
 			entries, err := os.ReadDir(dir)
 			if err != nil {
@@ -192,7 +218,89 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot) (func() error, err
 			return envelope.New(envelope.CodeInternal, "delete the slot's module stores %s: %v", modules, err).MarkChanged()
 		}
 		return nil
-	}, nil
+	}, orphans, nil
+}
+
+// provenOrphan refuses to delete the orphan dir at rel (dir) when that
+// would lose work (I2): changes or an operation in its checkout, or a HEAD
+// that no ref reaches, in its own store or in slot 0's store of the same
+// submodule (a hardlink clone of slot 0's store keeps no refs, so slot 0's
+// refs are what reach the commits it was cloned with). Local branches in
+// its store are refused with the slot's other stores.
+func (r *Repo) provenOrphan(ctx context.Context, s Slot, rel, dir string) error {
+	g := r.git.In(dir)
+	gitDir, _ := gitDirOf(dir)
+	status := sanitize.Command("git", "-C", dir, "status")
+	if op, _ := operation(gitDir); op != OpNone {
+		return envelope.New(envelope.CodeDirty, "orphan dir %s of %s has a %s in progress; removing the slot would lose it", rel, ID(s.N), op).
+			WithNextAction(status).
+			WithDetails(map[string]any{"member": rel, "op": op})
+	}
+	changes, err := g.ChangesAll(ctx)
+	if err != nil {
+		return err
+	}
+	if len(changes) > 0 {
+		return envelope.New(envelope.CodeDirty, "orphan dir %s of %s has uncommitted or untracked changes; removing the slot would lose them", rel, ID(s.N)).
+			WithNextAction(status).
+			WithDetails(map[string]any{"member": rel, "paths": changes})
+	}
+	_, head, err := g.HeadBranch(ctx)
+	if err != nil {
+		return err
+	}
+	reached, err := r.reached(ctx, s, g, gitDir, head)
+	if err != nil {
+		return err
+	}
+	if !reached {
+		return envelope.New(envelope.CodePreconditionFailed, "orphan dir %s of %s is at %s, which no branch, tag, or remote ref reaches; removing the slot would lose it", rel, ID(s.N), short(head)).
+			WithHint("push that commit, or name it with a branch and keep the slot").
+			WithNextAction(sanitize.Command("git", "-C", dir, "log", "--oneline", "HEAD", "--not", "--branches", "--tags", "--remotes")).
+			WithDetails(map[string]any{"member": rel, "head": head})
+	}
+	return nil
+}
+
+// reached: a ref of the store g reads (gitDir), or of slot 0's store at the
+// same modules/ path, reaches commit.
+func (r *Repo) reached(ctx context.Context, s Slot, g gitx.Runner, gitDir, commit string) (bool, error) {
+	stranded, err := g.Stranded(ctx, commit)
+	if err != nil || !stranded {
+		return !stranded, err
+	}
+	rel, err := filepath.Rel(evalPath(s.adminDir), evalPath(gitDir))
+	if err != nil || !strings.HasPrefix(rel, "modules"+string(filepath.Separator)) {
+		return false, nil
+	}
+	seed := filepath.Join(r.CommonDir, rel)
+	if !isGitDir(seed) {
+		return false, nil
+	}
+	sg := r.git.InGitDir(seed)
+	if _, found, err := sg.Commit(ctx, commit); err != nil || !found {
+		return false, err
+	}
+	stranded, err = sg.Stranded(ctx, commit)
+	return !stranded, err
+}
+
+// evalPath is path with its symlinks resolved, or path when that fails.
+func evalPath(path string) string {
+	if p, err := filepath.EvalSymlinks(path); err == nil {
+		return p
+	}
+	return path
+}
+
+// insideAny: path lies strictly inside one of dirs.
+func insideAny(path string, dirs []string) bool {
+	for _, d := range dirs {
+		if strings.HasPrefix(path, d+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // moduleStores lists every git dir under modules, nested stores included.

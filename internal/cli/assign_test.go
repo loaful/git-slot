@@ -91,3 +91,43 @@ func TestLockWaitBoundsTheHoldersSlotLock(t *testing.T) {
 		t.Fatalf("after the holder released: %v", res)
 	}
 }
+
+// TestPlainAssignKeepsAnIgnoredFile (I3): a free slot keeps an ignored
+// local.properties; the branch assign hands it tracks that path. Whether
+// the branch is new (from origin) or already local, assign refuses instead
+// of overwriting the file, and the slot stays free.
+func TestPlainAssignKeepsAnIgnoredFile(t *testing.T) {
+	w := newRepoWorld(t)
+	sw := w.subWorld()
+	sw.write(filepath.Join(w.repo, ".gitignore"), "local.properties\n")
+	w.git(w.repo, "add", ".")
+	w.git(w.repo, "commit", "-q", "-m", "ignore")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	data(t, w.do("assign", "x"))
+	mine := filepath.Join(w.slot(1), "local.properties")
+	sw.write(mine, "mine")
+	data(t, w.do("park", "x"))
+
+	tracked := filepath.Join(w.root, "p-track")
+	w.git(w.root, "clone", "-q", w.origin, tracked)
+	w.git(tracked, "switch", "-q", "-c", "remote-y")
+	sw.write(filepath.Join(tracked, "local.properties"), "theirs")
+	w.git(tracked, "add", "-f", "local.properties")
+	w.git(tracked, "commit", "-q", "-m", "track it")
+	w.git(tracked, "push", "-q", "origin", "remote-y")
+	w.git(w.repo, "fetch", "-q", "origin")
+	w.git(w.repo, "branch", "-q", "--no-track", "local-y", "origin/remote-y")
+
+	for _, b := range []string{"remote-y", "local-y"} {
+		r := w.do("assign", b, "--slot", "1")
+		if r.code == 0 {
+			t.Fatalf("assign %s overwrote or ignored the conflict: %s", b, r.out)
+		}
+		if got, _ := os.ReadFile(mine); string(got) != "mine" {
+			t.Fatalf("assign %s overwrote the ignored file: %q", b, got)
+		}
+		if ls := rows(t, w.do("ls"))[0]; ls["state"] != "free" {
+			t.Fatalf("slot after refused assign %s: %v", b, ls)
+		}
+	}
+}

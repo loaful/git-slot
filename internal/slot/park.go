@@ -498,7 +498,7 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		if err := r.inject(ctx, "apply", "."); err != nil {
 			return err
 		}
-		return parentM.git.DetachKeepIgnored(ctx, parentM.target)
+		return parentM.git.Detach(ctx, parentM.target)
 	})
 	if err != nil {
 		if discarded {

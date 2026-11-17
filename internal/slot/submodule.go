@@ -105,7 +105,7 @@ func (r *Repo) rootFrame(ctx context.Context, s Slot) (frame, error) {
 // records as gitlinks, and which are active by git's own rule on slot 0's
 // config. found is false when the commit has no .gitmodules.
 func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declared, error) {
-	g := r.git.In(f.read)
+	g := r.gitAt(f.read)
 	entries, found, err := g.Gitmodules(ctx, commit)
 	if err != nil || !found {
 		return nil, err
@@ -169,7 +169,7 @@ func (r *Repo) activationConfig(ctx context.Context, f frame) ([]gitx.KV, error)
 	if !isGitDir(f.seedDir) {
 		return nil, nil
 	}
-	return r.git.In(f.seedDir).ConfigList(ctx)
+	return r.git.InGitDir(f.seedDir).ConfigList(ctx)
 }
 
 // subOf places a declared submodule of f in the slot.
@@ -317,7 +317,7 @@ func (s *sub) halfCheckout(ctx context.Context) (bool, error) {
 // defaultBranch is the submodule's origin default branch: its own
 // origin/HEAD, else slot 0's store's (a seeded clone has no remote refs).
 func (s *sub) defaultBranch(ctx context.Context) (string, error) {
-	for _, g := range []gitx.Runner{s.git, s.git.In(s.seed)} {
+	for _, g := range []gitx.Runner{s.git, s.git.InGitDir(s.seed)} {
 		if g.Dir == "" || (g.Dir == s.seed && !isGitDir(s.seed)) {
 			continue
 		}
@@ -699,6 +699,15 @@ func gitDirOf(dir string) (string, error) {
 		target = filepath.Join(dir, target)
 	}
 	return filepath.Clean(target), nil
+}
+
+// gitAt runs git in path, a worktree or a git dir: a git dir (a module
+// store) runs with its worktree pinned to itself (gitx.Runner.InGitDir).
+func (r *Repo) gitAt(path string) gitx.Runner {
+	if _, err := os.Lstat(filepath.Join(path, ".git")); err != nil && isGitDir(path) {
+		return r.git.InGitDir(path)
+	}
+	return r.git.In(path)
 }
 
 func isGitDir(dir string) bool {

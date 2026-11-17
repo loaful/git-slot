@@ -10,6 +10,7 @@
 package hook
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/est7/git-slot/internal/config"
 	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/lock"
 )
 
 // RepoIdentity is the repository part of a project hook's digest: the git
@@ -164,27 +166,50 @@ func List(stateDir, repo string, cfg config.Config) ([]Entry, error) {
 
 // Approve records digest when it is the digest of one of cfg's project
 // hooks; changed is false when it was already approved. Any other digest
-// (a user hook's, a stale one, a typo) is not_found: approval names
-// exactly the command text configured now.
-func Approve(stateDir, repo string, cfg config.Config, digest string, now time.Time) (Entry, bool, error) {
+// (a user hook's, a stale one, a typo) is not_found, and touches nothing:
+// approval names exactly the command text configured now. The read-modify-
+// write runs under a lock on the state dir itself (no lock file), so
+// parallel approvals all land; readers need no lock, since save replaces
+// the file by rename.
+func Approve(stateDir, repo string, cfg config.Config, digest string, now time.Time) (entry Entry, changed bool, err error) {
+	h, found := projectHook(repo, cfg, digest)
+	if !found {
+		return Entry{}, false, envelope.New(envelope.CodeNotFound, "no project hook of this repository has digest %s", digest).
+			WithHint("digests change with the command text; list the current ones").
+			WithNextAction("git-slot hook ls").
+			WithDetails(map[string]any{"digest": digest})
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return Entry{}, false, envelope.New(envelope.CodeInternal, "create the state dir %s: %v", stateDir, err)
+	}
+	release, err := lock.Dir(context.Background(), stateDir, lock.DefaultWait)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer func() {
+		if rerr := release(); err == nil && rerr != nil {
+			err = envelope.New(envelope.CodeInternal, "unlock %s: %v", stateDir, rerr)
+		}
+	}()
 	f, err := loadApprovals(stateDir)
 	if err != nil {
 		return Entry{}, false, err
 	}
-	for _, h := range cfg.Hooks {
-		if h.Origin != config.Project || Digest(repo, h) != digest {
-			continue
-		}
-		e := Entry{Phase: h.Phase, Name: h.Name, Source: h.Origin, Command: h.Command, Digest: digest, Approved: true}
-		if f.has(digest) {
-			return e, false, nil
-		}
-		f.Approvals = append(f.Approvals, Approval{Digest: digest, Repo: repo, Phase: string(h.Phase), Name: h.Name, Command: h.Command,
-			ApprovedAt: now.UTC().Format(time.RFC3339)})
-		return e, true, f.save(stateDir)
+	e := Entry{Phase: h.Phase, Name: h.Name, Source: h.Origin, Command: h.Command, Digest: digest, Approved: true}
+	if f.has(digest) {
+		return e, false, nil
 	}
-	return Entry{}, false, envelope.New(envelope.CodeNotFound, "no project hook of this repository has digest %s", digest).
-		WithHint("digests change with the command text; list the current ones").
-		WithNextAction("git-slot hook ls").
-		WithDetails(map[string]any{"digest": digest})
+	f.Approvals = append(f.Approvals, Approval{Digest: digest, Repo: repo, Phase: string(h.Phase), Name: h.Name, Command: h.Command,
+		ApprovedAt: now.UTC().Format(time.RFC3339)})
+	return e, true, f.save(stateDir)
+}
+
+// projectHook is the project hook of cfg whose digest is digest.
+func projectHook(repo string, cfg config.Config, digest string) (config.Hook, bool) {
+	for _, h := range cfg.Hooks {
+		if h.Origin == config.Project && Digest(repo, h) == digest {
+			return h, true
+		}
+	}
+	return config.Hook{}, false
 }

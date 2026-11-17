@@ -151,7 +151,7 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dr
 			if next.read == "" || st.at == "" {
 				continue
 			}
-			if _, found, err := r.git.In(next.read).Commit(ctx, st.at); err != nil || !found {
+			if _, found, err := r.gitAt(next.read).Commit(ctx, st.at); err != nil || !found {
 				if err != nil {
 					return err
 				}
@@ -173,10 +173,10 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 	q := sm.git
 	fresh := how == MatCloneSeed || how == MatCloneOrigin
 	if how == MatHeal || how == MatReattach {
-		q = sm.git.In(sm.store)
+		q = sm.git.InGitDir(sm.store)
 		if how == MatHeal {
 			gitDir, _ := gitDirOf(sm.dir)
-			q = sm.git.In(gitDir)
+			q = sm.git.InGitDir(gitDir)
 		}
 	}
 	var on, head string
@@ -203,7 +203,7 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		return st, "", err
 	}
 	if !fresh && containerHead != "" {
-		cur, err := r.git.In(f.read).Gitlinks(ctx, containerHead, []string{relIn(f, sm)})
+		cur, err := r.gitAt(f.read).Gitlinks(ctx, containerHead, []string{relIn(f, sm)})
 		if err != nil {
 			return nil, "", err
 		}
@@ -378,7 +378,7 @@ func (r *Repo) applyStep(ctx context.Context, st *step) error {
 		}
 		st.switched = true
 	case ActionDetached:
-		if err := st.git.DetachKeepIgnored(ctx, st.at); err != nil {
+		if err := st.git.Detach(ctx, st.at); err != nil {
 			return err
 		}
 		st.switched = true
