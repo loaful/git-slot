@@ -198,11 +198,17 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return out, postFailed(err, res.Changed)
 	}
 	out.LogPath = hooks.LogPath()
-	if n := len(res.SubmodulesUninitialized); n > 0 {
-		// The slot holds the branch; the clones that failed are what is
-		// missing (exit 7), and rerunning assign retries them.
+	missing := append([]string{}, res.SubmodulesUninitialized...)
+	for _, sm := range res.Submodules {
+		if sm.State == slot.SubUnanchored {
+			missing = append(missing, sm.Path)
+		}
+	}
+	if n := len(missing); n > 0 {
+		// The slot holds the branch; the clones (or heals) that failed are
+		// what is missing (exit 7), and rerunning assign retries them.
 		out.Incomplete = true
-		e := envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned: %s", res.SlotID, res.Branch, n, strings.Join(res.SubmodulesUninitialized, ", ")).
+		e := envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned or checked out: %s", res.SlotID, res.Branch, n, strings.Join(missing, ", ")).
 			WithNextAction(sanitize.Command(registry.Program, "assign", res.Branch)).
 			WithDetails(map[string]any{"submodules_uninitialized": res.SubmodulesUninitialized, "submodules": res.Submodules})
 		if res.Changed {

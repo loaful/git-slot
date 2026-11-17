@@ -31,6 +31,9 @@ const (
 	// ProblemSubmoduleOtherBranch: the submodule is on another branch than
 	// the slot's.
 	ProblemSubmoduleOtherBranch ProblemCode = "submodule_other_branch"
+	// ProblemGitlinkNotInBranch: the submodule is on the slot's branch, but
+	// that branch does not contain the commit its parent records (I1).
+	ProblemGitlinkNotInBranch ProblemCode = "gitlink_not_in_branch"
 	// ProblemGitDirMissing: the submodule's .git file names a git dir
 	// that no longer exists.
 	ProblemGitDirMissing ProblemCode = "gitdir_missing"
@@ -386,7 +389,14 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 	}
 	switch on {
 	case branch:
-		return s.upstreamProblem(ctx, branch)
+		ps, err := s.upstreamProblem(ctx, branch)
+		if err != nil {
+			return nil, err
+		}
+		if p, err := s.gitlinkProblem(ctx, branch); err != nil || p != nil {
+			return append(ps, *p), err
+		}
+		return ps, nil
 	case "":
 		return []Problem{{
 			Code: ProblemSubmoduleDetached, Member: s.rel,
@@ -396,9 +406,47 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 	}
 	return []Problem{{
 		Code: ProblemSubmoduleOtherBranch, Member: s.rel,
-		Message:    "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
-		NextAction: sanitize.Command("git", "-C", s.dir, "switch", "--no-guess", branch),
+		Message: "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
+		// assign puts a clean submodule on the slot's branch (creating it
+		// when it does not exist yet); on keeps its commits.
+		NextAction: sanitize.Command("git-slot", "assign", branch),
 	}}, nil
+}
+
+// gitlinkProblem reports a submodule on branch whose branch does not
+// contain G_HEAD(s), the commit its container's HEAD records; nil when it
+// does.
+func (s *sub) gitlinkProblem(ctx context.Context, branch string) (*Problem, error) {
+	p := &Problem{Code: ProblemGitlinkNotInBranch, Member: s.rel}
+	_, found, err := s.git.Commit(ctx, s.gitlink)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		p.Message = "submodule " + s.rel + " does not have " + short(s.gitlink) + ", the commit its parent records, so its branch " + branch + " cannot contain it"
+		p.NextAction = sanitize.Command("git-slot", "assign", branch)
+		return p, nil
+	}
+	_, head, err := s.git.HeadBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in, err := s.git.IsAncestor(ctx, s.gitlink, head)
+	if err != nil || in {
+		return nil, err
+	}
+	behind, err := s.git.IsAncestor(ctx, head, s.gitlink)
+	if err != nil {
+		return nil, err
+	}
+	p.Message = "submodule " + s.rel + "'s branch " + branch + " does not contain " + short(s.gitlink) + ", the commit its parent records"
+	if behind {
+		p.Message += " (it is behind it)"
+		p.NextAction = sanitize.Command("git", "-C", s.dir, "merge", "--ff-only", s.gitlink)
+	} else {
+		p.NextAction = sanitize.Command("git", "-C", s.dir, "merge", s.gitlink)
+	}
+	return p, nil
 }
 
 func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {

@@ -431,3 +431,57 @@ func TestReviewfixSubmoduleNameCannotEscapeStoreRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewfixAttachedRequiresAncestor(t *testing.T) {
+	t.Run("diverged branch", func(t *testing.T) {
+		w := newSubWorld(t)
+		data(t, w.do("assign", "feature"))
+		dir := filepath.Join(w.slot(1), "libs/b")
+		g := w.gitlink(w.slot(1), "HEAD", "libs/b")
+		w.git(dir, "switch", "-q", "--detach", g+"~1")
+		other := w.commit(dir, "diverges from the recorded commit")
+		w.git(dir, "branch", "-q", "-f", "feature", other)
+		w.git(dir, "switch", "-q", "feature")
+
+		ls := rows(t, w.do("ls"))[0]
+		if ls["state"] != "broken" || !hasProblem(ls, "gitlink_not_in_branch", "libs/b") {
+			t.Fatalf("ls must not call a diverged submodule branch attached: %v", ls)
+		}
+		e := wantError(t, w.do("assign", "feature"), 5, envelope.CodeAnchorConflict)
+		if e["details"].(map[string]any)["member"] != "libs/b" || e["next_action"] == "" {
+			t.Fatalf("anchor_conflict must name libs/b and a fix: %v", e)
+		}
+		if _, head := w.head(dir); head != other {
+			t.Fatalf("assign moved libs/b: %s", head)
+		}
+	})
+	t.Run("parent moved, submodules stayed", func(t *testing.T) {
+		w := newSubWorld(t)
+		data(t, w.do("assign", "first"))
+		w.git(w.slot(1), "switch", "-q", "-c", "second")
+		ls := rows(t, w.do("ls"))[0]
+		var fix string
+		for _, p := range ls["problems"].([]any) {
+			p := p.(map[string]any)
+			if p["code"] == "submodule_other_branch" && p["member"] == "libs/b" {
+				fix, _ = p["next_action"].(string)
+			}
+		}
+		if ls["state"] != "broken" || fix != "git-slot assign second" {
+			t.Fatalf("ls must say libs/b is on first, with a runnable fix: %v", ls)
+		}
+		wantOK(t, w.do("assign", "second"))
+		ls = rows(t, w.do("ls"))[0]
+		if ls["state"] != "attached" {
+			t.Fatalf("assign exited 0 but ls says %v", ls)
+		}
+		for _, m := range memberDirs(w.slot(1)) {
+			if br := w.git(m.dir, "branch", "--show-current"); br != "second" {
+				t.Errorf("%s is on %q, want second", m.rel, br)
+			}
+			if !w.has(m.dir, "refs/heads/first") {
+				t.Errorf("%s lost branch first", m.rel)
+			}
+		}
+	})
+}
