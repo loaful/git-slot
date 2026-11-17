@@ -650,3 +650,51 @@ echo "assign rc=$? left=$(ls -A "$TMPDIR" | wc -l | tr -d ' ')"
 		t.Skip("neither bash nor zsh is installed")
 	}
 }
+
+// TestReviewfixDryRunCreatesNoLockFiles: a preview writes nothing, not
+// even the lock files and their directory.
+func TestReviewfixDryRunCreatesNoLockFiles(t *testing.T) {
+	w := newRepoWorld(t)
+	locks := filepath.Join(w.repo, ".git", "git-slot")
+	data(t, w.do("assign", "feature", "--dry-run"))
+	if _, err := os.Stat(locks); !os.IsNotExist(err) {
+		t.Fatalf("assign --dry-run created %s: %v", locks, err)
+	}
+	data(t, w.do("assign", "feature"))
+	data(t, w.do("assign", "other"))
+	w.release(2, "other")
+	// Lock files are never removed while git-slot runs; with none running,
+	// deleting them by hand is safe and lets the next previews show theirs.
+	if err := os.RemoveAll(locks); err != nil {
+		t.Fatal(err)
+	}
+	data(t, w.do("assign", "third", "--dry-run"))
+	data(t, w.do("park", "feature", "--dry-run"))
+	data(t, w.do("remove", "2", "--dry-run"))
+	if _, err := os.Stat(locks); !os.IsNotExist(err) {
+		t.Fatalf("a dry run created %s: %v", locks, err)
+	}
+}
+
+// TestReviewfixAssignExit7HandsOffCd: assign that holds the branch but
+// could not clone a submodule (exit 7) still hands the slot's path to the
+// slot shell function.
+func TestReviewfixAssignExit7HandsOffCd(t *testing.T) {
+	w := newSubWorld(t)
+	gone := filepath.Join(w.root, "gone.git")
+	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.path", "libs/c")
+	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.url", gone)
+	link := w.git(filepath.Join(w.repo, "libs/b"), "rev-parse", "HEAD")
+	w.git(w.repo, "update-index", "--add", "--cacheinfo", "160000,"+link+",libs/c")
+	w.git(w.repo, "add", ".gitmodules")
+	w.git(w.repo, "commit", "-q", "-m", "add libs/c, which nobody can clone")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	w.git(w.repo, "config", "submodule.c.url", gone)
+	cd := filepath.Join(w.root, "cd-file")
+	w.write(cd, "")
+	w.env["GIT_SLOT_CD_FILE"] = cd
+	wantError(t, w.do("assign", "feature"), 7, envelope.CodeSubmodulesIncomplete)
+	if b, _ := os.ReadFile(cd); string(b) != w.slot(1) {
+		t.Fatalf("exit 7 assign must hand off %s, cd file holds %q", w.slot(1), b)
+	}
+}

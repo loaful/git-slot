@@ -587,3 +587,34 @@ func TestLockHeldListsOnlyHeldSlots(t *testing.T) {
 	_ = s3.Release()
 	_ = s12.Release()
 }
+
+// TestReadOnlyPoolCreatesNothingAndStillExcludes: a dry run's pool takes a
+// lock without creating its file or directory, yet waits for a real holder
+// of an existing lock like any other process.
+func TestReadOnlyPoolCreatesNothingAndStillExcludes(t *testing.T) {
+	common := t.TempDir()
+	ro := OpenReadOnly(common)
+	s, err := ro.Slot(context.Background(), 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Release(); err != nil {
+		t.Fatal(err)
+	}
+	sel, err := ro.Select(context.Background(), 0, func(c *Claimer) (*Slot, error) { return c.TryClaim(4) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sel.Release()
+	if _, err := os.Stat(filepath.Join(common, "git-slot")); !os.IsNotExist(err) {
+		t.Fatalf("a read-only pool created %v", err)
+	}
+	held, err := Open(common).Slot(context.Background(), 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if _, err := ro.Slot(context.Background(), 3, 30*time.Millisecond); err == nil {
+		t.Fatal("a read-only pool took a lock another holder has")
+	}
+}

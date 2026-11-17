@@ -143,7 +143,7 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	if loc.Slot == 0 {
 		return ParkResult{}, nil, mainWorktree(r.Main)
 	}
-	held, err := r.locks.Slot(ctx, loc.Slot, req.Wait)
+	held, err := r.lockPool(req.DryRun).Slot(ctx, loc.Slot, req.Wait)
 	if err != nil {
 		return ParkResult{}, nil, err
 	}

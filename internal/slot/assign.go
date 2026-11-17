@@ -101,9 +101,10 @@ func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []s
 		return AssignResult{}, nil, mainWorktree(r.Main)
 	}
 	deadline := time.Now().Add(req.Wait)
+	locks := r.lockPool(req.DryRun)
 	for {
 		var c choice
-		held, err := r.locks.Select(ctx, until(deadline), func(cl *lock.Claimer) (*lock.Slot, error) {
+		held, err := locks.Select(ctx, until(deadline), func(cl *lock.Claimer) (*lock.Slot, error) {
 			var err error
 			var s *lock.Slot
 			s, c, err = r.choose(ctx, cl, req)
@@ -113,7 +114,7 @@ func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []s
 		if errors.As(err, &busy) {
 			// Wait for that slot without holding pool.lock, then choose
 			// again: what it holds may have changed meanwhile.
-			s, err := r.locks.Slot(ctx, busy.n, until(deadline))
+			s, err := locks.Slot(ctx, busy.n, until(deadline))
 			if err != nil {
 				return AssignResult{}, nil, err
 			}

@@ -64,7 +64,7 @@ func (r *Repo) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, err
 	if _, ok := p.find(n); !ok {
 		return RemoveResult{}, slotNotFound(n)
 	}
-	held, err := r.locks.Slot(ctx, n, wait)
+	held, err := r.lockPool(dryRun).Slot(ctx, n, wait)
 	if err != nil {
 		return RemoveResult{}, err
 	}

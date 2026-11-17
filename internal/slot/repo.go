@@ -33,6 +33,8 @@ type Repo struct {
 
 	git   gitx.Runner
 	locks *lock.Pool
+	// peek are the same locks for a dry run, which creates no lock file.
+	peek *lock.Pool
 	// fault is the test seam on each member's apply and rollback step
 	// (internal tests set it); nil runs every step.
 	fault func(ctx context.Context, phase, member string) error
@@ -66,7 +68,17 @@ func Open(ctx context.Context, dir string, environ []string) (*Repo, error) {
 		PoolDir:   filepath.Join(parent, name+".slots"),
 		git:       g.In(main.Path),
 		locks:     lock.Open(common),
+		peek:      lock.OpenReadOnly(common),
 	}, nil
+}
+
+// lockPool is the lock pool a command uses: a dry run takes the same locks
+// without creating a lock file.
+func (r *Repo) lockPool(dry bool) *lock.Pool {
+	if dry {
+		return r.peek
+	}
+	return r.locks
 }
 
 // ID is a slot's directory name: slot-01, slot-1000.
