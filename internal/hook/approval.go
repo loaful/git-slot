@@ -77,7 +77,6 @@ type approvalsFile struct {
 // ApprovalsFile is where approvals live: <state-dir>/approvals.json, 0600.
 func ApprovalsFile(stateDir string) string { return filepath.Join(stateDir, "approvals.json") }
 
-
 // loadApprovals reads the approvals file; a missing one is empty and is
 // not created.
 func loadApprovals(stateDir string) (approvalsFile, error) {
