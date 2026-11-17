@@ -836,6 +836,28 @@ func TestReviewfixAttachedProblemsErrorNoPanic(t *testing.T) {
 	}
 }
 
+func TestReviewfixDiscardAfterSubmoduleAmend(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat-amend"))
+	s := w.slot(1)
+	b := filepath.Join(s, "libs/b")
+	w.write(filepath.Join(b, "s2.txt"), "s2\n")
+	w.git(b, "add", "s2.txt")
+	w.commit(b, "s2")
+	w.git(s, "add", "libs/b")
+	w.commit(s, "record s2")
+	w.git(b, "commit", "-q", "--amend", "-m", "s2 amended")
+	ls := rows(t, w.do("ls"))[0]
+	if !hasProblem(ls, "gitlink_not_in_branch", "libs/b") {
+		t.Fatalf("fixture: %v", ls)
+	}
+	wantError(t, w.do("park", "1"), 5, envelope.CodeSlotNotFree)
+	wantOK(t, w.do("park", "1", "--discard", "--confirm", "1"))
+	if ls := rows(t, w.do("ls"))[0]; ls["state"] != "free" {
+		t.Fatalf("abandon must release the slot: %v", ls)
+	}
+}
+
 // tagOnlyCommit makes a commit in libs/b's origin that only tag v2.0
 // reaches (no branch), pins origin's main to it, and returns it.
 func (w *subWorld) tagOnlyCommit() string {

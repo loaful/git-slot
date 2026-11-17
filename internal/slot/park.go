@@ -56,7 +56,8 @@ type ParkPlan struct {
 	Slot   int    `json:"slot"`
 	SlotID string `json:"slot_id"`
 	Path   string `json:"path"`
-	// State is the state park found: free (nothing to do) or attached.
+	// State is the state park found: free (nothing to do), attached, or
+	// broken (an abandon of a slot whose only problems are anchor rules).
 	State Kind `json:"state"`
 	// Branch is the parent's branch; "" when the user detached HEAD.
 	Branch         string  `json:"branch"`
@@ -175,6 +176,16 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		return ParkResult{ParkPlan: plan, DryRun: req.DryRun, Head: v.Head}, nil, nil
 	case Attached:
 		attached = v
+	case Broken:
+		// An abandon stays the way out of a slot that holds its branch but
+		// breaks only the anchor rules (a submodule commit amended after the
+		// parent recorded it, a default-branch upstream): it drops that work
+		// anyway. A deliver still refuses.
+		if !req.Discard || v.Branch == "" || !onlyAnchorProblems(v.Problems) {
+			return ParkResult{}, nil, notFree(s, st)
+		}
+		op, _ := operation(s.adminDir)
+		attached = Attached{Branch: v.Branch, Head: v.Head, Op: op}
 	default:
 		return ParkResult{}, nil, notFree(s, st)
 	}
@@ -215,6 +226,17 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		warnings = append(warnings, "kept "+strings.Join(kept, ", ")+": ignored before the abandon restored the tracked ignore rules, which do not ignore them; ls shows them as changes until you move or delete them")
 	}
 	return res, warnings, err
+}
+
+// onlyAnchorProblems: every problem breaks only the anchor rules of an
+// attached slot, none says a member is missing, elsewhere, or mid-clone.
+func onlyAnchorProblems(ps []Problem) bool {
+	for _, p := range ps {
+		if p.Code != ProblemGitlinkNotInBranch && p.Code != ProblemUpstreamDefault {
+			return false
+		}
+	}
+	return len(ps) > 0
 }
 
 func gate(req ParkRequest, plan ParkPlan, refusal error) error {
