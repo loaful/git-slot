@@ -1,0 +1,560 @@
+package slot
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/gitx"
+	"github.com/est7/git-slot/internal/sanitize"
+)
+
+// Outcome is how park disposes of a slot's work, a closed set.
+type Outcome string
+
+const (
+	// OutcomeDeliver (the default) releases a slot whose work every
+	// origin already has; anything else refuses the whole slot.
+	OutcomeDeliver Outcome = "deliver"
+	// OutcomeAbandon (--discard --confirm) drops the slot's changes and
+	// unpushed commits, then releases it the same way.
+	OutcomeAbandon Outcome = "abandon"
+)
+
+// How a member's work reached origin, in ParkMember.Delivered.
+const (
+	// DeliveredReachable: every commit of the member's tip is on an
+	// origin remote-tracking ref or in its release target.
+	DeliveredReachable = "reachable"
+	// DeliveredSquash: the tip's net change since the target's history
+	// forked has the patch-id of a commit the target holds (an offline
+	// proof of a squash merge).
+	DeliveredSquash = "squash"
+)
+
+// ParkRequest is one `git-slot park`.
+type ParkRequest struct {
+	// Target is a slot (3, slot-03) or the branch a slot holds.
+	Target  string
+	Discard bool
+	DryRun  bool
+	// Wait bounds the wait for the slot's lock.
+	Wait time.Duration
+	// Gate runs on the plan under the slot lock, before the first write
+	// and before a refusal is reported; it is skipped in a dry run. An
+	// error stops park with nothing changed. The CLI checks --confirm here.
+	Gate func(ParkPlan) error
+}
+
+// ParkPlan is everything park will do, computed before any write. It is
+// what a pre-park hook receives.
+type ParkPlan struct {
+	Slot   int    `json:"slot"`
+	SlotID string `json:"slot_id"`
+	Path   string `json:"path"`
+	// State is the state park found: free (nothing to do) or attached.
+	State Kind `json:"state"`
+	// Branch is the parent's branch; "" when the user detached HEAD.
+	Branch         string  `json:"branch"`
+	DetachedByUser bool    `json:"detached_by_user"`
+	Outcome        Outcome `json:"outcome"`
+	// StartPoint is R', origin's default branch, where the parent is
+	// released (zero for a free slot).
+	StartPoint StartEcho    `json:"start_point"`
+	Members    []ParkMember `json:"members"`
+	// Discard lists, relative to the slot, every path an abandon discards:
+	// changed tracked files and untracked files, never ignored ones.
+	Discard []string `json:"discard"`
+	// OrphanDirs are the directories of submodules R' no longer declares,
+	// which stay (relative to the slot).
+	OrphanDirs []string `json:"orphan_dirs"`
+}
+
+// ParkMember is one member's part of a park: the parent (".") or an
+// initialized submodule.
+type ParkMember struct {
+	Path string `json:"path"`
+	// Branch is the branch it is on and park deletes; "" when detached.
+	Branch string `json:"branch"`
+	Tip    string `json:"tip"`
+	// Target is where it is released: R' for the parent, the commit
+	// R' records for a submodule, its own tip when R' drops it (Orphan).
+	Target string `json:"target"`
+	Orphan bool   `json:"orphan"`
+	// Delivered is how its work reached origin (reachable or squash); ""
+	// when it did not.
+	Delivered string `json:"delivered"`
+	// Unpushed are its commits on neither an origin ref nor its target (for
+	// an orphan: the commit the parent's tip records for it),
+	// newest first, at most gitx.UnpushedLimit (Truncated: there are
+	// more). An abandon drops them.
+	Unpushed  []string `json:"unpushed"`
+	Truncated bool     `json:"truncated"`
+}
+
+// ParkResult is park's data: the plan and what came of it.
+type ParkResult struct {
+	ParkPlan
+	Changed bool `json:"changed"`
+	DryRun  bool `json:"dry_run"`
+	// Head is the parent's commit afterwards (R' once parked).
+	Head string `json:"head"`
+}
+
+// parkMember is a member as park works on it.
+type parkMember struct {
+	rel, dir string
+	// gitDir is its git dir; its modules/ holds its own submodule stores.
+	gitDir string
+	git    gitx.Runner
+	// sub is the submodule, nil for the parent.
+	sub         *sub
+	branch, tip string
+	target      string
+	// base is the history counted as delivered (B): target, or for an
+	// orphan the commit its container's current HEAD records for it, which
+	// the container's own delivery covers.
+	base   string
+	orphan bool
+	// unresolved says why target's history is not in the member's store
+	// (a dry run fetches nothing); delivery is then judged without it.
+	unresolved string
+	// keep are its orphan dirs (member-relative), which a discard keeps.
+	keep []string
+}
+
+// Park releases the slot req.Target names back to Free. It takes only the
+// slot's lock (never pool.lock), resolves origin's default tip R', plans
+// the whole slot, and only then writes: discard (abandon), detach every
+// submodule at the commit R' records and the parent at R', delete each
+// member's branch by compare-and-swap, mark the slot free.
+func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string, error) {
+	loc, err := r.Locate(ctx, req.Target)
+	if err != nil {
+		return ParkResult{}, nil, err
+	}
+	if loc.Slot == 0 {
+		return ParkResult{}, nil, mainWorktree(r.Main)
+	}
+	held, err := r.locks.Slot(ctx, loc.Slot, req.Wait)
+	if err != nil {
+		return ParkResult{}, nil, err
+	}
+	defer held.Release()
+	// Read again under the lock: the slot may have changed while we waited.
+	s, st, err := r.claimed(ctx, loc.Slot)
+	if err != nil {
+		return ParkResult{}, nil, err
+	}
+	if loc.Branch != "" && branchOf(st) != loc.Branch {
+		return ParkResult{}, nil, envelope.New(envelope.CodeNotFound, "no slot holds branch %s any more; %s let it go while park waited", loc.Branch, ID(s.N)).
+			WithDetails(map[string]any{"branch": loc.Branch, "slot": s.N})
+	}
+	outcome := OutcomeDeliver
+	if req.Discard {
+		outcome = OutcomeAbandon
+	}
+	plan := ParkPlan{Slot: s.N, SlotID: ID(s.N), Path: s.Path, State: st.Kind(), Outcome: outcome,
+		Members: []ParkMember{}, Discard: []string{}, OrphanDirs: []string{}}
+	var attached Attached
+	switch v := st.(type) {
+	case Free:
+		for _, o := range v.Orphans {
+			plan.OrphanDirs = append(plan.OrphanDirs, o.Member)
+		}
+		if err := gate(req, plan); err != nil {
+			return ParkResult{}, nil, err
+		}
+		return ParkResult{ParkPlan: plan, DryRun: req.DryRun, Head: v.Head}, nil, nil
+	case Attached:
+		attached = v
+	default:
+		return ParkResult{}, nil, notFree(s, st)
+	}
+	plan.Branch, plan.DetachedByUser = attached.Branch, attached.DetachedByUser
+
+	start, warnings, err := r.releaseTarget(ctx, req.DryRun)
+	if err != nil {
+		return ParkResult{}, nil, err
+	}
+	plan.StartPoint = start
+	members, err := r.parkMembers(ctx, s, start.SHA, !req.DryRun)
+	if err != nil {
+		return ParkResult{}, nil, err
+	}
+	plan, refusal, err := r.planPark(ctx, plan, attached, members)
+	if err != nil {
+		return ParkResult{}, nil, err
+	}
+	if !req.DryRun {
+		if err := gate(req, plan); err != nil {
+			return ParkResult{}, nil, err
+		}
+	}
+	if refusal != nil {
+		return ParkResult{}, nil, refusal
+	}
+	res := ParkResult{ParkPlan: plan, Changed: true, DryRun: req.DryRun, Head: attached.Head}
+	if req.DryRun {
+		return res, warnings, nil
+	}
+	if err := r.applyPark(ctx, s, plan, members); err != nil {
+		return ParkResult{}, nil, err
+	}
+	res.Head = start.SHA
+	return res, warnings, nil
+}
+
+func gate(req ParkRequest, plan ParkPlan) error {
+	if req.DryRun || req.Gate == nil {
+		return nil
+	}
+	return req.Gate(plan)
+}
+
+// branchOf is the branch a state says the slot holds, "" for none.
+func branchOf(st State) string {
+	switch v := st.(type) {
+	case Attached:
+		return v.Branch
+	case Broken:
+		return v.Branch
+	}
+	return ""
+}
+
+// releaseTarget is R': origin's default branch, asked of origin and
+// fetched (offline: the local origin/HEAD, warning stale_base_source). A
+// dry run fetches nothing; when R' is not local yet it plans against the
+// local origin/HEAD and says so.
+func (r *Repo) releaseTarget(ctx context.Context, dry bool) (StartEcho, []string, error) {
+	start, warnings, err := r.resolveStart(ctx, "", !dry)
+	if err != nil {
+		return StartEcho{}, nil, err
+	}
+	echo := start.Echo()
+	if !dry {
+		return echo, warnings, nil
+	}
+	if _, found, err := r.git.Commit(ctx, echo.SHA); err != nil || found {
+		return echo, warnings, err
+	}
+	branch, sha, found, err := r.git.LocalRemoteHead(ctx)
+	if err != nil {
+		return StartEcho{}, nil, err
+	}
+	if !found {
+		return StartEcho{}, nil, envelope.New(envelope.CodeBaseUnset, "a dry run cannot fetch origin's default tip %s, and refs/remotes/origin/HEAD is not set", short(echo.SHA)).
+			WithNextAction(sanitize.Command("git", "-C", r.Main, "fetch", "origin"))
+	}
+	local := RemoteDefault{Branch: branch, SHA: sha}.Echo()
+	return local, append(warnings, "dry run: origin's "+branch+" is at "+short(echo.SHA)+", which is not fetched; the plan uses the local origin/"+branch+" at "+short(sha)), nil
+}
+
+// parkMembers lists the slot's members, parent first and every submodule
+// before its own, each with its release target: R' for the parent, and
+// for a submodule the commit its container's target records (fetched into
+// its store when missing and fetch is set). A submodule the container's
+// target no longer declares is an orphan, released at its own tip.
+func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch bool) ([]*parkMember, error) {
+	pg := r.git.In(s.Path)
+	on, head, err := pg.HeadBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	root, err := r.rootFrame(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	parentM := &parkMember{rel: ".", dir: s.Path, gitDir: s.adminDir, git: pg, branch: on, tip: head, target: rPrime, base: rPrime}
+	members := []*parkMember{parentM}
+	subs, _, err := r.walk(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	// links caches, per container, the gitlinks its target declares.
+	links := map[*parkMember]map[string]string{}
+	frames := map[*parkMember]frame{parentM: root}
+	for _, sm := range subs {
+		cont := containerOf(members, sm.rel)
+		gitDir, _ := gitDirOf(sm.dir)
+		on, head, err := sm.git.HeadBranch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		m := &parkMember{rel: sm.rel, dir: sm.dir, gitDir: gitDir, git: sm.git, sub: sm, branch: on, tip: head}
+		members = append(members, m)
+		frames[m] = sm.frameOf()
+		switch {
+		case cont.orphan:
+			m.orphan, m.target, m.base = true, head, sm.gitlink
+			continue
+		case cont.unresolved != "":
+			m.unresolved = cont.unresolved
+			continue
+		}
+		decl, ok := links[cont]
+		if !ok {
+			ds, err := r.declaredAt(ctx, frames[cont], cont.target)
+			if err != nil {
+				return nil, err
+			}
+			decl = map[string]string{}
+			for _, d := range ds {
+				decl[d.path] = d.gitlink
+			}
+			links[cont] = decl
+		}
+		g, declared := decl[relIn(frames[cont], sm)]
+		if !declared {
+			m.orphan, m.target, m.base = true, head, sm.gitlink
+			continue
+		}
+		m.target, m.base = g, g
+		if !fetch {
+			if _, found, err := sm.git.Commit(ctx, g); err != nil || !found {
+				m.unresolved = "a dry run does not fetch " + short(g) + ", the commit R' records for " + sm.rel
+				if err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if err := sm.ensureCommit(ctx, g, nil); err != nil {
+			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: origin's default branch records %s, which neither this slot, slot 0, nor its origin has", sm.rel, short(g)).
+				WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
+		}
+	}
+	return members, nil
+}
+
+// containerOf is the member whose directory most closely contains rel.
+func containerOf(members []*parkMember, rel string) *parkMember {
+	best := members[0]
+	for _, m := range members[1:] {
+		if strings.HasPrefix(rel, m.rel+"/") && len(m.rel) > len(best.rel) {
+			best = m
+		}
+	}
+	return best
+}
+
+// planPark fills plan from the members, reading only: what each member
+// would lose (changes, unpushed commits), how its work was delivered, and
+// the orphan dirs. refusal is the error that stops this outcome (the plan
+// is still complete): an operation in progress (dirty), a change or an
+// undelivered commit under deliver (dirty, unpushed_commits), or a
+// repository git clean cannot remove under abandon.
+func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members []*parkMember) (ParkPlan, error, error) {
+	var busy, dirty, undelivered []map[string]any
+	var nested []string
+	for _, m := range members {
+		pm := ParkMember{Path: m.rel, Branch: m.branch, Tip: m.tip, Target: m.target, Orphan: m.orphan, Unpushed: []string{}}
+		if m.orphan {
+			plan.OrphanDirs = append(plan.OrphanDirs, m.rel)
+		}
+		if op := m.operation(st); op != OpNone {
+			busy = append(busy, map[string]any{"member": m.rel, "op": op})
+		}
+		changes, orphans, err := memberChanges(ctx, m.git, m.gitDir)
+		if err != nil {
+			return plan, nil, err
+		}
+		m.keep = orphans
+		for _, o := range orphans {
+			plan.OrphanDirs = append(plan.OrphanDirs, slotRel(m.rel, o))
+		}
+		var paths []string
+		for _, c := range changes {
+			paths = append(paths, slotRel(m.rel, c))
+			if strings.HasSuffix(c, "/") {
+				nested = append(nested, slotRel(m.rel, c))
+			}
+		}
+		if len(paths) > 0 {
+			dirty = append(dirty, map[string]any{"member": m.rel, "paths": paths})
+		}
+		plan.Discard = append(plan.Discard, paths...)
+		also := m.base
+		if m.unresolved != "" {
+			also = ""
+		}
+		commits, truncated, err := m.git.Unpushed(ctx, m.tip, also)
+		if err != nil {
+			return plan, nil, err
+		}
+		pm.Unpushed, pm.Truncated = append(pm.Unpushed, commits...), truncated
+		switch {
+		case len(commits) == 0:
+			pm.Delivered = DeliveredReachable
+		case also != "":
+			squashed, err := squashDelivered(ctx, m.git, also, m.tip)
+			if err != nil {
+				return plan, nil, err
+			}
+			if squashed {
+				pm.Delivered = DeliveredSquash
+			}
+		}
+		if pm.Delivered == "" {
+			u := map[string]any{"member": m.rel, "branch": m.branch, "tip": m.tip, "unpushed": pm.Unpushed, "truncated": truncated}
+			if m.unresolved != "" {
+				u["reason"] = m.unresolved
+			}
+			undelivered = append(undelivered, u)
+		}
+		plan.Members = append(plan.Members, pm)
+	}
+	sort.Strings(plan.Discard)
+	sort.Strings(plan.OrphanDirs)
+	if len(busy) > 0 {
+		return plan, envelope.New(envelope.CodeDirty, "%s has an operation in progress; finish or abort it first", plan.SlotID).
+			WithNextAction(sanitize.Command("git", "-C", plan.Path, "status")).
+			WithDetails(map[string]any{"members": busy}), nil
+	}
+	if plan.Outcome == OutcomeAbandon {
+		if len(nested) > 0 {
+			return plan, envelope.New(envelope.CodePreconditionFailed, "%s holds repositories git clean does not remove: %s; an abandon could not discard them", plan.SlotID, strings.Join(nested, ", ")).
+				WithHint("move them out of the slot, then park again").
+				WithDetails(map[string]any{"paths": nested}), nil
+		}
+		return plan, nil, nil
+	}
+	if len(dirty) > 0 {
+		return plan, envelope.New(envelope.CodeDirty, "%s has uncommitted or untracked changes; commit and push them, or abandon them with --discard", plan.SlotID).
+			WithNextAction(sanitize.Command("git-slot", "park", plan.SlotID, "--discard", "--dry-run")).
+			WithDetails(map[string]any{"members": dirty}), nil
+	}
+	if len(undelivered) > 0 {
+		return plan, envelope.New(envelope.CodeUnpushedCommits, "%s has commits no origin has: push them (and merge), or abandon them with --discard", plan.SlotID).
+			WithNextAction(sanitize.Command("git-slot", "park", plan.SlotID, "--discard", "--dry-run")).
+			WithDetails(map[string]any{"members": undelivered}), nil
+	}
+	return plan, nil, nil
+}
+
+// operation is the git operation in progress in the member.
+func (m *parkMember) operation(st Attached) Op {
+	if m.sub == nil {
+		return st.Op
+	}
+	op, _ := operation(m.gitDir)
+	return op
+}
+
+// squashDelivered reports whether tip's net change since it forked from
+// base is, by stable patch-id, one of base's commits since that fork: a
+// squash merge. An empty net change proves nothing.
+func squashDelivered(ctx context.Context, g gitx.Runner, base, tip string) (bool, error) {
+	fork, found, err := g.MergeBase(ctx, base, tip)
+	if err != nil || !found {
+		return false, err
+	}
+	id, err := g.PatchID(ctx, fork, tip)
+	if err != nil || id == "" {
+		return false, err
+	}
+	ids, err := g.PatchIDs(ctx, fork, base)
+	return ids[id], err
+}
+
+func slotRel(memberRel, p string) string {
+	if memberRel == "." {
+		return p
+	}
+	return memberRel + "/" + p
+}
+
+// applyPark writes the plan. An abandon first discards every member's
+// changes (deepest first; nothing undoes that). Then every submodule is
+// detached at its target, deepest first, and the parent at R', switching
+// back what moved when one fails. Then each member's branch is deleted
+// while it still points at the planned tip, and the slot is marked free
+// last. A process that dies midway (no rollback runs) leaves: before the
+// parent moved, Broken (submodule_detached), whose fix is `assign <b>`
+// then park again; after it moved, Attached{DetachedByUser}, which a rerun
+// releases but whose branches it no longer knows, so they stay (nothing is
+// lost either way).
+func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) error {
+	discarded := plan.Outcome == OutcomeAbandon
+	if discarded {
+		for i := len(members) - 1; i >= 0; i-- {
+			if err := members[i].discard(ctx); err != nil {
+				// Some of the discard may have run; say so.
+				return changed(err)
+			}
+		}
+	}
+	var steps []*step
+	for _, m := range members[1:] {
+		steps = append(steps, &step{rel: m.rel, dir: m.dir, git: m.git, action: ActionDetached, branch: m.branch, at: m.target, prevBranch: m.branch, prevHead: m.tip})
+	}
+	parentM := members[0]
+	err := r.apply(ctx, steps, func() error {
+		if err := r.inject(ctx, "apply", "."); err != nil {
+			return err
+		}
+		return parentM.git.DetachKeepIgnored(ctx, parentM.target)
+	})
+	if err != nil {
+		if discarded {
+			err = changed(err)
+		}
+		return err
+	}
+	var failed []any
+	var first error
+	for i := len(members) - 1; i >= 0; i-- {
+		m := members[i]
+		if m.branch == "" {
+			continue
+		}
+		if err := m.git.DeleteBranch(ctx, m.branch, m.tip); err != nil {
+			first = firstErr(first, err)
+			failed = append(failed, map[string]any{"member": m.rel, "branch": m.branch, "planned_tip": m.tip, "error": envelope.As(err)})
+		}
+	}
+	if err := writeMark(s.adminDir, MarkFree); err != nil {
+		return changed(err)
+	}
+	if first != nil {
+		return envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
+			WithDetails(map[string]any{"kept": failed}).MarkChanged()
+	}
+	return nil
+}
+
+// discard drops the member's changes: tracked paths back to HEAD (index
+// and worktree), untracked files and directories removed, ignored files
+// and its orphan dirs kept.
+func (m *parkMember) discard(ctx context.Context) error {
+	tracked, err := m.tracksAnything(ctx)
+	if err != nil {
+		return err
+	}
+	// restore's "." matches nothing (and fails) when neither HEAD nor the
+	// index lists a path; there is nothing tracked to restore then.
+	if tracked {
+		if _, err := m.git.Run(ctx, gitx.RestoreTracked().With(gitx.AllowDiscard)); err != nil {
+			return err
+		}
+	}
+	clean, err := gitx.CleanUntracked(m.keep...)
+	if err != nil {
+		return err
+	}
+	_, err = m.git.Run(ctx, clean.With(gitx.AllowDiscard))
+	return err
+}
+
+// tracksAnything: HEAD's tree or the index lists a path.
+func (m *parkMember) tracksAnything(ctx context.Context) (bool, error) {
+	empty, err := m.git.IndexEmpty(ctx)
+	if err != nil || !empty {
+		return true, err
+	}
+	noTree, err := m.git.EmptyTree(ctx)
+	return !noTree, err
+}

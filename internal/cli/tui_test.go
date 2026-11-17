@@ -218,7 +218,7 @@ func TestTuiBackendDrivesTheRegisteredVerbs(t *testing.T) {
 
 func TestTuiBackendParkMapsToTheParkVerb(t *testing.T) {
 	var got []string
-	r := Build()
+	r := withoutVerb("park")
 	r.Verbs = append(r.Verbs, &registry.Verb{
 		Path: []string{"park"}, Summary: "park", Mutating: true,
 		Args: []registry.Arg{{Name: "slot", Kind: "target", Required: true}},

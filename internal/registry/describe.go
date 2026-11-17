@@ -135,7 +135,10 @@ func (v *Verb) HelpVerb() string {
 	}
 	if c := v.Confirm; c != nil {
 		target := "the value it acts on"
-		if c.Target != "" {
+		switch {
+		case c.Resolved != "":
+			target = c.Resolved
+		case c.Target != "":
 			target = "<" + c.Target + ">"
 		}
 		when := ""

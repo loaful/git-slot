@@ -84,7 +84,18 @@ func (r Runner) Commit(ctx context.Context, rev string) (sha string, found bool,
 // Changes lists the paths `git status` reports in this worktree: modified,
 // staged, and untracked, never ignored ones (warm caches stay invisible).
 func (r Runner) Changes(ctx context.Context) ([]string, error) {
-	out, err := r.Run(ctx, newCmd("status", "--porcelain=v1", "-z", "--untracked-files=normal"))
+	return r.changes(ctx, "normal")
+}
+
+// ChangesAll is Changes with every untracked file listed on its own
+// (--untracked-files=all). A path ending in "/" is then always a nested
+// repository git does not descend into, never a directory of plain files.
+func (r Runner) ChangesAll(ctx context.Context) ([]string, error) {
+	return r.changes(ctx, "all")
+}
+
+func (r Runner) changes(ctx context.Context, untracked string) ([]string, error) {
+	out, err := r.Run(ctx, newCmd("status", "--porcelain=v1", "-z", "--untracked-files="+untracked))
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +123,81 @@ func (r Runner) Stranded(ctx context.Context, sha string) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// UnpushedLimit bounds the commits Unpushed lists.
+const UnpushedLimit = 20
+
+// unpushedCount asks rev-list for one commit more than UnpushedLimit, so
+// Unpushed can say the list is truncated.
+const unpushedCount = "--max-count=21"
+
+// Unpushed lists, newest first and at most UnpushedLimit, the commits of
+// tip that no origin remote-tracking ref reaches, nor also when it is set
+// (a commit that history the caller counts as delivered). truncated says
+// there are more.
+func (r Runner) Unpushed(ctx context.Context, tip, also string) (commits []string, truncated bool, err error) {
+	args := []string{unpushedCount, tip, "--not", "--remotes=origin"}
+	if also != "" {
+		args = append(args, also)
+	}
+	out, err := r.Run(ctx, newCmd("rev-list", args...))
+	if err != nil {
+		return nil, false, err
+	}
+	commits = strings.Fields(string(out))
+	if len(commits) > UnpushedLimit {
+		return commits[:UnpushedLimit], true, nil
+	}
+	return commits, false, nil
+}
+
+// MergeBase is the best common ancestor of commits a and b; found is false
+// when they share no history (merge-base exits 1).
+func (r Runner) MergeBase(ctx context.Context, a, b string) (base string, found bool, err error) {
+	out, status, err := r.exec(ctx, newCmd("merge-base", a, b))
+	if status == 1 {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(string(out)), true, nil
+}
+
+// The patch-id pipelines use plumbing (diff-tree), which reads no diff
+// config (color, external drivers, textconv), and --full-index, so a binary
+// change is told apart by its full blob ids. Both sides of a comparison go
+// through the same generator.
+
+// PatchID is the stable patch-id of the diff from commit from to commit
+// to, "" when that diff is empty.
+func (r Runner) PatchID(ctx context.Context, from, to string) (string, error) {
+	out, err := r.pipe(ctx, newCmd("diff-tree", "-p", "--full-index", from, to), newCmd("patch-id", "--stable"))
+	if err != nil {
+		return "", err
+	}
+	id, _, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	return id, nil
+}
+
+// PatchIDs is the set of stable patch-ids of the commits from..to (each
+// non-merge commit's diff against its parent).
+func (r Runner) PatchIDs(ctx context.Context, from, to string) (map[string]bool, error) {
+	out, err := r.pipe(ctx,
+		newCmd("rev-list", to, "--not", from),
+		newCmd("diff-tree", "--stdin", "-p", "--full-index"),
+		newCmd("patch-id", "--stable"))
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if id, _, ok := strings.Cut(line, " "); ok {
+			ids[id] = true
+		}
+	}
+	return ids, nil
 }
 
 // RemoteHead asks origin for its default branch and tip (read-only).
@@ -208,6 +294,19 @@ func (r Runner) Detach(ctx context.Context, sha string) error {
 	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--detach", sha))
 	return err
 }
+
+// DetachKeepIgnored is Detach that refuses, changing nothing, when the
+// commit tracks a path where the worktree holds an ignored file, instead of
+// overwriting the file (invariant I3: ignored files are warm caches).
+func (r Runner) DetachKeepIgnored(ctx context.Context, sha string) error {
+	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", sha))
+	return err
+}
+
+// RestoreTracked builds `git restore --source=HEAD --staged --worktree -- .`:
+// every tracked path, staged and in the worktree, back to HEAD. It discards
+// work, so it runs only With(AllowDiscard).
+func RestoreTracked() Cmd { return newCmd("restore", discardRestore...) }
 
 // LockWorktree locks the worktree at path with reason.
 func (r Runner) LockWorktree(ctx context.Context, path, reason string) error {

@@ -14,7 +14,8 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 - `git-slot assign <branch>` is the way to get a worktree for a branch. It is idempotent: it returns the slot already holding the branch with `changed: false`. The slot takes the local branch when it exists, else a new local branch at `origin/<branch>` when only origin has it, else a new one at `--from <rev>` or origin's default branch; a new branch never tracks an upstream. `data.start_point` says which (`source`: `branch`, `origin_branch`, `explicit`, `remote`, or `local` with the warning `stale_base_source` when origin was unreachable; a refused login is `remote_auth`, exit 3).
 - Submodules: the ones slot 0's config activates are cloned into the slot (a hardlink copy of slot 0's, else from origin) and each is put on the same branch, never tracking an upstream: created at the commit the parent records, kept when the branch already contains it, fast-forwarded when behind. `data.submodules[]` lists each with `state`, `action`, and `materialize`; `--dry-run` returns the same list as a plan. A submodule branch that diverged from the recorded commit stops assign with `anchor_conflict` (exit 5) and nothing changed; a submodule with changes stops it with `dirty`. A submodule that could not be cloned leaves the slot attached and exits 7 `submodules_incomplete` with `data.submodules_uninitialized`; run assign again to retry.
 - Every slot is locked with git's own worktree lock, so `git worktree remove` and other tools refuse to delete it. Use `git-slot remove <slot> --confirm <slot>`, which deletes only a `free` slot (submodules included, unless their stores hold local branches).
-- Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), `start_point_conflict`, `anchor_conflict`, or `dirty`.
+- `git-slot park <slot|branch>` releases a slot when its work is done: every member (the parent and each submodule) is detached at origin's freshly fetched default tip (a submodule at the commit that tip records), each member's branch is deleted, and the slot is `free` again. By default it delivers: it refuses the whole slot, changing nothing, unless every member is clean and each commit is on an origin ref, inside the commit the member is released at, or squash-merged there (`data.members[].delivered`: `reachable` or `squash`); otherwise `dirty` or `unpushed_commits` (exit 5) names each member and its commits. To throw the work away, `park <slot|branch> --discard --confirm <slot>` (the slot number, even when you named the branch) drops changes and unpushed commits; ignored files such as build caches stay. Without `--confirm` it exits 2 and `error.details.paths` lists what it would discard; `--dry-run` shows the plan. A submodule origin's default branch no longer has keeps its directory and shows in `ls` as an `orphan_dir` problem on a still-`free` slot.
+- Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), `start_point_conflict`, `anchor_conflict`, `dirty`, or `unpushed_commits`.
 
 ## Calling it
 
@@ -37,6 +38,13 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
   - `--no-cd`: do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)
+- `git-slot park <target> [--discard] [--confirm <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>]` — release a slot back to free: deliver its work (the default) or abandon it with --discard (mutating, --dry-run, needs --confirm)
+  - `<target>` (target): a slot (3, slot-03) or the branch a slot holds
+  - `--discard`: abandon: drop the slot's changes and unpushed commits (ignored files stay); needs --confirm
+  - `--confirm`: with --discard, repeat the slot the target resolves to (3, slot-03); -y/--yes does not
+  - `--dry-run`: report the plan (members, release targets, delivery, paths an abandon discards) or the refusal; change nothing and fetch nothing
+  - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
+  - `--timeout`: give up when the whole command (network included) takes longer
 - `git-slot ls [--changes] [--fields <fields>] [--limit <n>]` — list the pool's slots with their derived state, branch, head, path, and problems (read-only)
   - `--changes`: add each slot's changed paths (at most 20, with count and truncated)
   - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,op,path,problems,slot,state
@@ -108,5 +116,6 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
 | `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
 | `start_point_conflict` | 5 | false | --from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it |
+| `unpushed_commits` | 5 | false | park would drop commits that reached no origin (details.members names each member and its commits); nothing was changed. Push them, or abandon them with --discard --confirm <slot> |
 | `submodules_incomplete` | 7 | false | the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries |
 <!-- END GENERATED: exit-codes -->

@@ -5,8 +5,14 @@ import (
 	"testing"
 )
 
+// argv splits s into a Cmd; the word O stands for a full object id.
 func argv(s string) Cmd {
 	f := strings.Fields(s)
+	for i, w := range f {
+		if w == "O" {
+			f[i] = "0123456789abcdef0123456789abcdef01234567"
+		}
+	}
 	return newCmd(f[0], f[1:]...)
 }
 
@@ -56,13 +62,23 @@ var forbidden = []string{
 	"ls-tree HEAD", "ls-tree -z --full-tree HEAD a", "ls-tree -z --full-tree -r 0123456789abcdef0123456789abcdef01234567", "ls-tree --full-tree -z 0123456789abcdef0123456789abcdef01234567 a",
 	"ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 ../x", "ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 /abs", "ls-tree -z --full-tree 0123456789abcdef0123456789abcdef01234567 a//b",
 	"ls-files", "ls-files -z --others", "ls-files -z -s",
-	"merge-base 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567", "merge-base --is-ancestor HEAD main", "merge-base --is-ancestor 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567",
+	"merge-base --is-ancestor HEAD main", "merge-base --is-ancestor 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567",
 	"reset", "reset --quiet HEAD", "reset --quiet --soft", "reset -q",
 	"checkout-index --all", "checkout-index --all --quiet --force", "checkout-index -f -a", "checkout-index --all --quiet x",
 	"remote remove origin", "remote rm git-slot-seed", "remote add upstream x", "remote add origin -x", "remote set-url origin x", "remote -v",
 	"remote add origin x y",
 	"fetch --quiet relative/path 0123456789abcdef0123456789abcdef01234567", "fetch --quiet /abs/../x 0123456789abcdef0123456789abcdef01234567", "fetch --quiet /abs main", "fetch --quiet origin 0123456789abcdef0123456789abcdef01234567 extra",
 	"switch --no-recurse-submodules -f 0123456789abcdef0123456789abcdef01234567", "clone --recurse-submodules a b",
+	// s4: park's delivery oracle. Each near-miss of an exact form is refused.
+	"merge-base --all O O", "merge-base HEAD main", "merge-base O O O", "merge-base --octopus O O",
+	"rev-list --max-count=21 O --not --remotes", "rev-list --max-count=21 O --not --remotes=upstream", "rev-list --max-count=21 O --not --remotes=*",
+	"rev-list --max-count=22 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin --all", "rev-list --max-count=21 O --not --remotes=origin HEAD",
+	"rev-list --max-count=21 O --remotes=origin", "rev-list O --not O O", "rev-list O O", "rev-list HEAD --not O", "rev-list O --not --remotes origin",
+	"rev-list --max-count=1 O --not --branches --tags --remotes=origin",
+	"diff-tree -p O O", "diff-tree -p --full-index HEAD main", "diff-tree -p --full-index --output=/tmp/x O O", "diff-tree -p --full-index --ext-diff O O",
+	"diff-tree -p --full-index --textconv O O", "diff-tree --stdin -p", "diff-tree --stdin -p --full-index --binary", "diff-tree --stdin -p --full-index O",
+	"patch-id", "patch-id --unstable", "patch-id --stable --verbose", "patch-id --stable x",
+	"switch --overwrite-ignore --detach O", "status --porcelain=v1 -z --untracked-files=all --ignored", "status --porcelain=v1 -z --untracked-files=no",
 }
 
 func TestForbiddenArgvRefused(t *testing.T) {
@@ -140,6 +156,12 @@ var safeNeighbours = []string{
 	"switch --quiet --no-recurse-submodules --detach 0123456789abcdef0123456789abcdef01234567", "switch --quiet --no-recurse-submodules --no-guess b",
 	"clone --quiet --no-checkout --origin=git-slot-seed --separate-git-dir=/x/modules/a /src/a p",
 	"clone --quiet --no-checkout --separate-git-dir=/x/modules/a git@host:a/b.git p",
+	// s4: park.
+	"merge-base O O",
+	"rev-list --max-count=21 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin O", "rev-list O --not O",
+	"diff-tree -p --full-index O O", "diff-tree --stdin -p --full-index", "patch-id --stable",
+	"switch --quiet --no-recurse-submodules --no-overwrite-ignore --detach O",
+	"status --porcelain=v1 -z --untracked-files=all",
 }
 
 func TestForbiddenArgvSafeNeighboursPass(t *testing.T) {

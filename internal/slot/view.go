@@ -50,6 +50,7 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 		switch v := st.(type) {
 		case Free:
 			row.Head = v.Head
+			row.Problems = append(row.Problems, v.Orphans...)
 		case Attached:
 			row.Branch, row.Head, row.Op, row.DetachedByUser = v.Branch, v.Head, v.Op, v.DetachedByUser
 		case Broken:

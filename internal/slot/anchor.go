@@ -39,6 +39,8 @@ const (
 	ActionSwitched      = "switched"
 	ActionFastForwarded = "fast_forwarded"
 	ActionNone          = "none"
+	// ActionDetached: park detaches the member at at (its release target).
+	ActionDetached = "detached"
 )
 
 // step is one member's part of anchoring: how its branch b comes to be
@@ -320,7 +322,7 @@ func (sm *sub) preflightClean(ctx context.Context) error {
 			WithNextAction(sanitize.Command("git", "-C", sm.dir, "status")).
 			WithDetails(map[string]any{"member": sm.rel, "op": op})
 	}
-	changes, err := sm.git.Changes(ctx)
+	changes, _, err := memberChanges(ctx, sm.git, gitDir)
 	if err != nil {
 		return err
 	}
@@ -375,6 +377,11 @@ func (r *Repo) applyStep(ctx context.Context, st *step) error {
 			return err
 		}
 		st.switched = true
+	case ActionDetached:
+		if err := st.git.DetachKeepIgnored(ctx, st.at); err != nil {
+			return err
+		}
+		st.switched = true
 	}
 	if st.stripUpstream {
 		return st.git.UnsetUpstream(ctx, st.branch)
@@ -421,7 +428,7 @@ func (r *Repo) rollback(ctx context.Context, done []*step, cause error) error {
 	for _, c := range recover[1:] {
 		next += " && " + c
 	}
-	return envelope.New(envelope.CodeRollbackIncomplete, "assign failed (%s) and undoing its submodule changes failed too", envelope.As(cause).Message).
+	return envelope.New(envelope.CodeRollbackIncomplete, "the change failed (%s) and undoing its submodule changes failed too", envelope.As(cause).Message).
 		WithNextAction(next).
 		WithDetails(map[string]any{"cause": envelope.As(cause), "failed": failures, "recover": recover}).
 		MarkChanged()

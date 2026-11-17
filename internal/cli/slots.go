@@ -45,6 +45,29 @@ func slotVerbs() []*registry.Verb {
 			CdTarget: func(d any) string { return d.(slot.AssignResult).Path },
 		},
 		{
+			Path: []string{"park"}, Summary: "release a slot back to free: deliver its work (the default) or abandon it with --discard",
+			Mutating: true, Idempotent: true,
+			Args: []registry.Arg{{Name: "target", Kind: sanitize.Target, Required: true, Help: "a slot (3, slot-03) or the branch a slot holds"}},
+			Flags: []registry.Flag{
+				{Name: "discard", Kind: registry.FlagBool, Help: "abandon: drop the slot's changes and unpushed commits (ignored files stay); needs --confirm"},
+				{Name: "confirm", Kind: registry.FlagString, Input: sanitize.Slot, Help: "with --discard, repeat the slot the target resolves to (3, slot-03); -y/--yes does not"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the plan (members, release targets, delivery, paths an abandon discards) or the refusal; change nothing and fetch nothing"},
+				wait,
+				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
+			},
+			Confirm: &registry.Confirm{Flag: "confirm", Target: "target", When: "discard", Resolved: "the slot <target> resolves to (a branch confirms by its slot)"},
+			Guardrails: []string{
+				"parking a free slot reports changed: false; slot 0, a broken slot (slot_not_free), and a busy one (resource_locked after --wait) are refused",
+				"before touching any worktree or branch, it fetches origin's default tip R' (and the commits R' records for submodules) and checks the whole slot: every member (parent and initialized submodule) clean with no operation in progress, and each member's commits on an origin ref, inside the commit it is released at, or squash-merged there (same stable patch-id); otherwise dirty or unpushed_commits (exit 5) names each member and its commits, and no worktree, branch, or mark changes",
+				"then it detaches every submodule at the commit R' records and the parent at R', deletes each member's branch only while it is still at the checked tip, and marks the slot free",
+				"--discard --confirm <slot> first drops tracked changes and untracked files in every member (git restore and git clean -fd, never -x: ignored files such as build caches stay), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
+				"a submodule R' no longer declares keeps its directory, reported as orphan_dir in ls; cleanliness checks skip it",
+				"a switch that would overwrite an ignored file refuses (git_failed) and switches back what moved",
+			},
+			Examples: []string{"git-slot park feat/login", "git-slot park 3 --dry-run", "git-slot park feat/login --discard --confirm 3"},
+			Run:      runPark, Text: textPark,
+		},
+		{
 			Path: []string{"ls"}, Summary: "list the pool's slots with their derived state, branch, head, path, and problems",
 			Flags: []registry.Flag{
 				{Name: "changes", Kind: registry.FlagBool, Help: "add each slot's changed paths (at most 20, with count and truncated)"},
@@ -297,6 +320,83 @@ func runPath(env *registry.Env, in registry.Input) (registry.Result, error) {
 }
 
 func textPath(d any) string { return d.(slot.Location).Path }
+
+func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
+	ctx, cancel := withTimeout(in)
+	defer cancel()
+	repo, err := openRepo(ctx, env)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	verb := env.Registry.Find("park")
+	res, warnings, err := repo.Park(ctx, slot.ParkRequest{
+		Target: in.Arg("target"), Discard: in.Bool("discard"), DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"),
+		Gate: func(p slot.ParkPlan) error {
+			if e := verb.Confirmation(in, env.Dir, slot.ID(p.Slot)); e != nil {
+				// Say everything an abandon loses: the paths it discards and
+				// the commits that no origin has once the branches go.
+				dropped := []map[string]any{}
+				for _, m := range p.Members {
+					if m.Delivered == "" && len(m.Unpushed) > 0 {
+						dropped = append(dropped, map[string]any{"member": m.Path, "branch": m.Branch, "unpushed": m.Unpushed, "truncated": m.Truncated})
+					}
+				}
+				d := e.Details.(map[string]any)
+				d["paths"], d["commits"] = p.Discard, dropped
+				return e
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		return registry.Result{}, err
+	}
+	return registry.Result{Data: res, Warnings: warnings}, nil
+}
+
+func textPark(d any) string {
+	r := d.(slot.ParkResult)
+	var b strings.Builder
+	switch {
+	case !r.Changed:
+		fmt.Fprintf(&b, "%s is already free\n", r.SlotID)
+	case r.DryRun:
+		fmt.Fprintf(&b, "would %s %s and release it at %s\n", r.Outcome, r.SlotID, short(r.StartPoint.SHA))
+	default:
+		fmt.Fprintf(&b, "%s: %s, released at %s\n", r.SlotID, r.Outcome, short(r.Head))
+	}
+	for _, m := range r.Members {
+		line := "  " + m.Path
+		if m.Branch != "" {
+			line += " (" + m.Branch + ")"
+		}
+		line += " -> " + short(m.Target)
+		if m.Delivered != "" {
+			line += ", delivered: " + m.Delivered
+		} else if len(m.Unpushed) > 0 {
+			line += fmt.Sprintf(", %d unpushed commit(s) dropped", len(m.Unpushed))
+		}
+		if m.Orphan {
+			line += ", orphan dir kept"
+		}
+		b.WriteString(line + "\n")
+	}
+	if len(r.Discard) > 0 {
+		verb := "discarded"
+		if r.DryRun {
+			verb = "would discard"
+		}
+		fmt.Fprintf(&b, "%s: %s\n", verb, strings.Join(r.Discard, ", "))
+	}
+	return b.String()
+}
+
+func short(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
 
 func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
