@@ -22,19 +22,28 @@ type AssignRequest struct {
 	Wait time.Duration
 	// MaxSlots caps the pool; 0 means no cap.
 	MaxSlots int
+	// Gate runs on the plan under the slot lock, after the start point is
+	// fetched and before the first write; it is skipped in a dry run. An
+	// error stops assign with nothing changed. The CLI compares the plan
+	// with the one its pre-* hooks saw here.
+	Gate func(AssignPlan) error
+	// Created runs when assign has created a new slot and materialized its
+	// submodules, under the slot lock and before the branch is checked
+	// out (the slot is still Free). An error stops assign there: the new
+	// slot stays Free. The CLI runs post-create hooks here.
+	Created func(CreateResult) error
 }
 
-// AssignResult is assign's data.
-type AssignResult struct {
+// AssignPlan is what assign will do, as a dry run reports it. It is what
+// pre-create and pre-assign hooks receive.
+type AssignPlan struct {
 	Slot          int    `json:"slot"`
 	SlotID        string `json:"slot_id"`
 	Path          string `json:"path"`
 	Branch        string `json:"branch"`
 	Head          string `json:"head"`
-	Changed       bool   `json:"changed"`
 	CreatedSlot   bool   `json:"created_slot"`
 	CreatedBranch bool   `json:"created_branch"`
-	DryRun        bool   `json:"dry_run"`
 	// StartPoint is where the branch the slot holds came from: --from,
 	// origin's default branch, origin/<branch>, or the existing branch.
 	StartPoint StartEcho `json:"start_point"`
@@ -47,8 +56,28 @@ type AssignResult struct {
 	// GIT_SLOT_SUBMODULES_UNINITIALIZED.
 	SubmodulesInitialized   []string `json:"submodules_initialized"`
 	SubmodulesUninitialized []string `json:"submodules_uninitialized"`
+}
+
+// AssignResult is assign's data: the plan and what came of it.
+type AssignResult struct {
+	AssignPlan
+	Changed bool `json:"changed"`
+	DryRun  bool `json:"dry_run"`
 	// NextAction accompanies the no_active_submodules warning.
 	NextAction string `json:"next_action,omitempty"`
+}
+
+// CreateResult is a slot assign has just created, Free at Head with its
+// active submodules materialized: what post-create hooks receive. Branch
+// is the branch the slot is being created for.
+type CreateResult struct {
+	Slot                    int      `json:"slot"`
+	SlotID                  string   `json:"slot_id"`
+	Path                    string   `json:"path"`
+	Head                    string   `json:"head"`
+	Branch                  string   `json:"branch"`
+	SubmodulesInitialized   []string `json:"submodules_initialized"`
+	SubmodulesUninitialized []string `json:"submodules_uninitialized"`
 }
 
 // choice is what selection settled on, under the slot lock it returns.
@@ -273,9 +302,14 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	}
 	res := newResult(c.slot, b, t)
 	res.Changed, res.CreatedSlot, res.CreatedBranch, res.DryRun, res.Head = true, c.fresh, !t.local, req.DryRun, t.sha
-	if req.DryRun {
+	if req.DryRun || req.Gate != nil {
 		w, err := r.preview(ctx, &res, c.slot, t.sha)
-		return res, append(warnings, w...), err
+		if req.DryRun || err != nil {
+			return res, append(warnings, w...), err
+		}
+		if err := req.Gate(res.AssignPlan); err != nil {
+			return AssignResult{}, nil, err
+		}
 	}
 
 	s := c.slot
@@ -304,6 +338,15 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	}
 	if err != nil {
 		return fail(err)
+	}
+	if c.fresh && req.Created != nil {
+		cr, err := r.created(ctx, s, b, res.Head)
+		if err == nil {
+			err = req.Created(cr)
+		}
+		if err != nil {
+			return fail(err)
+		}
 	}
 	p, err := r.planAnchor(ctx, s, t.sha, b, false)
 	if err != nil {
@@ -356,9 +399,14 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 	}
 	res := newResult(s, req.Branch, t)
 	res.Head, res.DryRun = s.wt.Head, req.DryRun
-	if req.DryRun {
+	if req.DryRun || req.Gate != nil {
 		w, err := r.preview(ctx, &res, s, s.wt.Head)
-		return res, w, err
+		if req.DryRun || err != nil {
+			return res, w, err
+		}
+		if err := req.Gate(res.AssignPlan); err != nil {
+			return AssignResult{}, nil, err
+		}
 	}
 	var warnings []string
 	mark, locked, err := readMark(s.adminDir)
@@ -499,8 +547,18 @@ func (r *Repo) report(res *AssignResult, rows, earlier []SubmoduleResult, rep *m
 }
 
 func newResult(s Slot, branch string, t target) AssignResult {
-	return AssignResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: branch, StartPoint: t.echo,
-		Submodules: []SubmoduleResult{}, SubmodulesInitialized: []string{}, SubmodulesUninitialized: []string{}}
+	return AssignResult{AssignPlan: AssignPlan{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: branch, StartPoint: t.echo,
+		Submodules: []SubmoduleResult{}, SubmodulesInitialized: []string{}, SubmodulesUninitialized: []string{}}}
+}
+
+// created describes slot s as assign has just created it.
+func (r *Repo) created(ctx context.Context, s Slot, branch, head string) (CreateResult, error) {
+	init, uninit, err := r.submodulePaths(ctx, s)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	return CreateResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Head: head, Branch: branch,
+		SubmodulesInitialized: init, SubmodulesUninitialized: uninit}, nil
 }
 
 // target is where the parent's branch b will point and where that came

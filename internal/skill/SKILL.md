@@ -17,6 +17,14 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 - `git-slot park <slot|branch>` releases a slot when its work is done: every member (the parent and each submodule) is detached at origin's freshly fetched default tip (a submodule at the commit that tip records), each member's branch is deleted, and the slot is `free` again. By default it delivers: it refuses the whole slot, changing nothing, unless every member is clean and each commit is on an origin ref, inside the commit the member is released at, or squash-merged there (`data.members[].delivered`: `reachable` or `squash`); otherwise `dirty` or `unpushed_commits` (exit 5) names each member and its commits. To throw the work away, `park <slot|branch> --discard --confirm <slot>` (the slot number, even when you named the branch) drops changes and unpushed commits; ignored files such as build caches stay. Without `--confirm` it exits 2 and `error.details.paths` lists what it would discard; `--dry-run` shows the plan. A submodule origin's default branch no longer has keeps its directory and shows in `ls` as an `orphan_dir` problem on a still-`free` slot.
 - Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), `start_point_conflict`, `anchor_conflict`, `dirty`, or `unpushed_commits`.
 
+## Hooks
+
+- Hooks are shell commands run around four events: `pre-create`/`post-create` (assign makes a new slot), `pre-assign`/`post-assign`, `pre-park`/`post-park`, `pre-remove`/`post-remove`. User hooks (`<state-dir>/config.toml`) run before project hooks (`<repo>/.config/git-slot.toml`).
+- A project hook runs only once approved. Before it writes anything, a command checks every project hook of every phase it could run; one unapproved is `hook_unapproved` (exit 6, nothing changed) with `details.unapproved[]` (phase, name, command, digest). Read the command with `git-slot hook ls`, then `git-slot hook approve --confirm <digest>`; `-y` never approves. Editing a command changes its digest, so it needs approving again.
+- `pre-*` hooks get the plan as JSON on stdin (what `--dry-run` reports, without `changed`); a non-zero exit is `hook_rejected` (exit 5, nothing changed). If the slot changed between the hooks and the lock, the command stops with `plan_changed` (exit 5, retryable): run it again.
+- `post-*` hooks get the result. A failure after the command succeeded is `hook_failed` (exit 7, the result is in `data`); a failing `post-create` inside assign leaves the new slot `free` and exits 5, with `next_action: git-slot hook run post-create <slot>`.
+- Hook output never reaches your stdout or stderr: it goes to the file in `meta.log_path`. `--no-hooks` (assign, park, remove) runs none and skips approval; `--dry-run` runs none. `git-slot hook run <phase> <slot>` runs one phase against a slot to test it.
+
 ## Calling it
 
 - Off a terminal, or with `--json`, every command prints exactly one JSON envelope on stdout and nothing on stderr: `{"ok": true, "v": 1, "data": ..., "meta": ..., "warnings": []}`. A failure is `{"ok": false, "v": 1, "error": {"code", "message", "retryable", "hint", "next_action", "details"}, "changed": false, "exit": N, ...}`. Branch on `error.code` and the exit status, never on `message`. The one exception is a command whose schema says `"output": "text"` (output meant for `eval`): it prints raw text, and on failure leaves stdout empty and writes the diagnostic to stderr, unless you pass `--json`.
@@ -30,7 +38,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 ## Commands
 
 <!-- BEGIN GENERATED: commands -->
-- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
+- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd] [--no-hooks]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
   - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
   - `--from`: start a new branch here instead of origin's default branch
   - `--slot`: use this free slot instead of the lowest one
@@ -38,29 +46,38 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
   - `--no-cd`: do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)
-- `git-slot park <target> [--discard] [--confirm <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>]` — release a slot back to free: deliver its work (the default) or abandon it with --discard (mutating, --dry-run, needs --confirm)
+  - `--no-hooks`: run no hook (user or project) and skip their approval check
+- `git-slot park <target> [--discard] [--confirm <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-hooks]` — release a slot back to free: deliver its work (the default) or abandon it with --discard (mutating, --dry-run, needs --confirm)
   - `<target>` (target): a slot (3, slot-03) or the branch a slot holds
   - `--discard`: abandon: drop the slot's changes and unpushed commits (ignored files stay); needs --confirm
   - `--confirm`: with --discard, repeat the slot the target resolves to (3, slot-03); -y/--yes does not
   - `--dry-run`: report the plan (members, release targets, delivery, paths an abandon discards) or the refusal; change nothing and fetch nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
+  - `--no-hooks`: run no hook (user or project) and skip their approval check
 - `git-slot ls [--changes] [--fields <fields>] [--limit <n>]` — list the pool's slots with their derived state, branch, head, path, and problems (read-only)
   - `--changes`: add each slot's changed paths (at most 20, with count and truncated)
   - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,op,path,problems,slot,state
   - `--limit`: list at most this many slots; total and truncated say how many exist
 - `git-slot path <target>` — print the directory of a slot, of the slot holding a branch, or of slot 0 (the main worktree) (read-only)
   - `<target>` (target): 0, a slot (3, slot-03), or a branch name
-- `git-slot remove <slot> [--confirm <slot>] [--dry-run]` — delete a free slot's worktree; slot 0 and slots that are not free are refused (mutating, --dry-run, needs --confirm)
+- `git-slot remove <slot> [--confirm <slot>] [--dry-run] [--no-hooks]` — delete a free slot's worktree; slot 0 and slots that are not free are refused (mutating, --dry-run, needs --confirm)
   - `<slot>` (slot): the slot to delete (3, 03, or slot-03)
   - `--confirm`: repeat the slot to confirm; -y/--yes does not
   - `--dry-run`: check that the slot could be removed; change nothing
+  - `--no-hooks`: run no hook (user or project) and skip their approval check
 - `git-slot version` — print the build version (read-only)
 - `git-slot schema [target]` — describe every command, flag, input kind, and exit code as JSON (read-only)
   - `<target>` (name): a command id such as skill.install, a group name, or errors
 - `git-slot skill show` — print the embedded SKILL.md (read-only)
 - `git-slot skill install [--dry-run]` — write SKILL.md to ~/.agents/skills/git-slot and, when ~/.claude/skills exists, ~/.claude/skills/git-slot (mutating, --dry-run)
   - `--dry-run`: list the targets and whether each would change; write nothing
+- `git-slot hook ls` — list every configured hook with its phase, source (user or project), command, digest, and whether it is approved (read-only)
+- `git-slot hook run <phase> <slot>` — run one phase's hooks against a slot, fed what that phase's dry run reports for it (mutating)
+  - `<phase>` (name): one of pre-create, post-create, pre-assign, post-assign, pre-park, post-park, pre-remove, post-remove
+  - `<slot>` (slot): the slot (3, 03, or slot-03)
+- `git-slot hook approve [--confirm <digest>]` — approve one project hook by the digest `hook ls` shows (mutating, needs --confirm)
+  - `--confirm`: the digest to approve (64 hex characters from `hook ls`); -y/--yes does not approve
 - `git-slot tui` — browse the pool on the terminal; cd into, assign, park, or remove a slot (mutating)
 - `git-slot shell-init <shell>` — print the `slot` shell function: run git-slot, then cd where it points (read-only)
   - `<shell>` (name): bash, zsh, or fish
@@ -110,12 +127,16 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
 | `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
 | `dirty` | 5 | false | a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed |
+| `hook_rejected` | 5 | false | a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output |
 | `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned or removed |
+| `plan_changed` | 5 | true | between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry |
 | `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
 | `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository) |
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
 | `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
 | `start_point_conflict` | 5 | false | --from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it |
 | `unpushed_commits` | 5 | false | park would drop commits that reached no origin (details.members names each member and its commits); nothing was changed. Push them, or abandon them with --discard --confirm <slot> |
+| `hook_unapproved` | 6 | false | a project hook the command could run has not been approved; details.unapproved lists each (phase, name, command, digest) and next_action approves one. Nothing was changed |
+| `hook_failed` | 7 | false | a post-* hook failed after the command reached its target (exit 7, changed: true); a post-create hook inside assign exits 5 instead, leaving the new slot free. details name the hook and meta.log_path holds its output |
 | `submodules_incomplete` | 7 | false | the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries |
 <!-- END GENERATED: exit-codes -->

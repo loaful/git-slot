@@ -161,6 +161,9 @@ type Result struct {
 	Warnings []string
 	// Incomplete marks data known to be partial (meta.complete=false).
 	Incomplete bool
+	// LogPath is the hook output log (meta.log_path); a verb sets it, with
+	// or without an error, whenever it ran a hook.
+	LogPath string
 }
 
 // Env is what a verb may touch outside its input. Every resolution is lazy,

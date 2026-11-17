@@ -49,6 +49,10 @@ const (
 	CodeAnchorConflict       Code = "anchor_conflict"
 	CodeSubmodulesIncomplete Code = "submodules_incomplete"
 	CodeUnpushedCommits      Code = "unpushed_commits"
+	CodeHookUnapproved       Code = "hook_unapproved"
+	CodeHookRejected         Code = "hook_rejected"
+	CodeHookFailed           Code = "hook_failed"
+	CodePlanChanged          Code = "plan_changed"
 )
 
 // CodeInfo is one row of `git-slot schema errors`.
@@ -84,6 +88,10 @@ var codeTable = []CodeInfo{
 	{CodeDirty, 5, false, "a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed"},
 	{CodeAnchorConflict, 5, false, "a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed"},
 	{CodeUnpushedCommits, 5, false, "park would drop commits that reached no origin (details.members names each member and its commits); nothing was changed. Push them, or abandon them with --discard --confirm <slot>"},
+	{CodeHookUnapproved, 6, false, "a project hook the command could run has not been approved; details.unapproved lists each (phase, name, command, digest) and next_action approves one. Nothing was changed"},
+	{CodeHookRejected, 5, false, "a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output"},
+	{CodePlanChanged, 5, true, "between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry"},
+	{CodeHookFailed, 7, false, "a post-* hook failed after the command reached its target (exit 7, changed: true); a post-create hook inside assign exits 5 instead, leaving the new slot free. details name the hook and meta.log_path holds its output"},
 	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries"},
 }
 
@@ -152,6 +160,18 @@ type Error struct {
 	// Changed says the command changed state before it failed; it is
 	// written at the envelope's top level.
 	Changed bool `json:"-"`
+	// Exit overrides the code's exit status when set (WithExit): one code
+	// can mean two outcomes, as hook_failed does (7 after the target was
+	// reached, 5 when assign's post-create hook leaves the slot free).
+	Exit int `json:"-"`
+}
+
+// ExitStatus is the process exit status this error reports.
+func (e *Error) ExitStatus() int {
+	if e.Exit != 0 {
+		return e.Exit
+	}
+	return ExitCode(e.Code)
 }
 
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
@@ -170,6 +190,16 @@ func (e *Error) WithNextAction(cmd string) *Error { e.NextAction = cmd; return e
 
 // WithDetails sets details and returns the same error.
 func (e *Error) WithDetails(d any) *Error { e.Details = d; return e }
+
+// WithExit overrides the code's exit status. Only the failure classes 1..7
+// exist; any other value is a bug at the call site, so it panics.
+func (e *Error) WithExit(exit int) *Error {
+	if exit < 1 || exit > 7 {
+		panic(fmt.Sprintf("envelope: exit %d is not a failure class (1..7)", exit))
+	}
+	e.Exit = exit
+	return e
+}
 
 // MarkChanged records that state changed before the failure.
 func (e *Error) MarkChanged() *Error { e.Changed = true; return e }
@@ -190,6 +220,9 @@ type Meta struct {
 	AsOf     string `json:"as_of"`
 	Complete bool   `json:"complete"`
 	TraceID  string `json:"trace_id,omitempty"`
+	// LogPath is the file that holds the output of the hooks this
+	// invocation ran; "" when none ran.
+	LogPath string `json:"log_path,omitempty"`
 }
 
 // MetaFor stamps the command id and time.
@@ -255,7 +288,7 @@ func Write(s Streams, f Format, r Response, render Renderer) int {
 		enc := json.NewEncoder(s.Out)
 		enc.SetEscapeHTML(false)
 		if r.Err != nil {
-			exit := ExitCode(r.Err.Code)
+			exit := r.Err.ExitStatus()
 			_ = enc.Encode(failure{V: Version, Error: r.Err, Changed: r.Err.Changed, Exit: exit, Data: r.Data, Meta: r.Meta, Warnings: warnings})
 			return exit
 		}
@@ -279,7 +312,7 @@ func Write(s Streams, f Format, r Response, render Renderer) int {
 		for _, w := range warnings {
 			fmt.Fprintf(s.Err, "warning: %s\n", w)
 		}
-		return ExitCode(r.Err.Code)
+		return r.Err.ExitStatus()
 	}
 	fmt.Fprint(s.Out, ensureNL(safe(render, r.Data)))
 	for _, w := range warnings {

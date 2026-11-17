@@ -24,6 +24,7 @@ func Build() *registry.Registry {
 	r := &registry.Registry{
 		Groups: []registry.Group{
 			{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"},
+			{Name: "hook", Summary: "the pre-/post- hooks of create, assign, park, and remove: list, run, and approve them"},
 		},
 		Verbs: append(slotVerbs(), []*registry.Verb{
 			{
@@ -59,6 +60,7 @@ func Build() *registry.Registry {
 			},
 		}...),
 	}
+	r.Verbs = append(r.Verbs, hookVerbs()...)
 	r.Verbs = append(r.Verbs, tuiVerb(), shellInitVerb())
 	if err := r.Validate(); err != nil {
 		panic("registry: " + err.Error())
