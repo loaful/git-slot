@@ -135,9 +135,10 @@ func (r Runner) Unpublished(ctx context.Context, sha string) (bool, error) {
 	return strings.TrimSpace(string(out)) != "", nil
 }
 
-// StoredRef is one ref of a repository: its name and the commit it peels
-// to ("" when it names no commit: a tag of a tree or a blob).
-type StoredRef struct{ Name, Commit string }
+// StoredRef is one ref of a repository: its name, the object it names
+// (a tag object for an annotated tag), and the commit it peels to ("" when
+// it names no commit: a tag of a tree or a blob).
+type StoredRef struct{ Name, Object, Commit string }
 
 // refsFormat prints, NUL-separated, a ref's name, its object's type and id,
 // and for a tag the type and id of the object it peels to.
@@ -156,7 +157,7 @@ func (r Runner) Refs(ctx context.Context) ([]StoredRef, error) {
 		if len(f) != 5 {
 			continue
 		}
-		ref := StoredRef{Name: f[0]}
+		ref := StoredRef{Name: f[0], Object: f[2]}
 		switch {
 		case f[1] == "commit":
 			ref.Commit = f[2]
@@ -169,9 +170,11 @@ func (r Runner) Refs(ctx context.Context) ([]StoredRef, error) {
 }
 
 // IndexMatchesHead reports whether the index records exactly HEAD's tree:
-// nothing is staged (diff-index exits 1 when something is).
+// nothing is staged (diff-index exits 1 when something is). The "--" keeps
+// HEAD a revision where a file named HEAD sits in the worktree (a module
+// store read through InGitDir is its own worktree).
 func (r Runner) IndexMatchesHead(ctx context.Context) (bool, error) {
-	_, status, err := r.exec(ctx, newCmd("diff-index", "--cached", "--quiet", "HEAD"))
+	_, status, err := r.exec(ctx, newCmd("diff-index", "--cached", "--quiet", "HEAD", "--"))
 	if status == 1 {
 		return false, nil
 	}
@@ -301,12 +304,43 @@ func (r Runner) FetchBranch(ctx context.Context, branch string) error {
 	return err
 }
 
-// FetchOrigin fetches every branch of origin into its remote-tracking refs
-// (refs/remotes/origin/*, the configured refspec) and no tags: what proves
-// that origin has a commit.
+// The refspecs FetchOrigin fetches: every branch of origin into
+// refs/remotes/origin/*, and every tag into refs/remotes/origin-tags/*, a
+// remote-tracking namespace (never refs/tags, which would read as this
+// repository's own tags).
+const (
+	OriginBranches = "+refs/heads/*:refs/remotes/origin/*"
+	OriginTags     = "+refs/tags/*:refs/remotes/origin-tags/*"
+)
+
+// FetchOrigin fetches origin's branches and tags into remote-tracking refs:
+// what proves that origin has a commit (OriginHas).
 func (r Runner) FetchOrigin(ctx context.Context) error {
-	_, err := r.Run(ctx, newCmd("fetch", "--quiet", "--no-tags", "origin"))
+	_, err := r.Run(ctx, newCmd("fetch", "--quiet", "--no-tags", "origin", OriginBranches, OriginTags))
 	return err
+}
+
+// OriginHas reports whether a branch or a tag origin had at the last
+// FetchOrigin reaches commit sha.
+func (r Runner) OriginHas(ctx context.Context, sha string) (bool, error) {
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes=origin", "--remotes=origin-tags"))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "", nil
+}
+
+// ObjectID resolves a full ref name to the object it names, unpeeled (a tag
+// object for an annotated tag). found is false when the ref does not exist.
+func (r Runner) ObjectID(ctx context.Context, ref string) (oid string, found bool, err error) {
+	out, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", ref))
+	if status == 1 {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(string(out)), true, nil
 }
 
 // LocalRemoteHead reads the local refs/remotes/origin/HEAD without the

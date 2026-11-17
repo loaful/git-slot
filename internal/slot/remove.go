@@ -396,8 +396,15 @@ func (r *Repo) provenStore(ctx context.Context, s Slot, store, member string) er
 	}
 	seed := r.seedOf(s, store)
 	for _, tip := range tips {
+		upstream, err := r.upstreamTag(ctx, g, seed, tip)
+		if err != nil {
+			return err
+		}
+		if upstream {
+			continue
+		}
 		if tip.Commit == "" {
-			return refuse(envelope.CodePreconditionFailed, "has "+tip.Name+", which names no commit", map[string]any{"ref": tip.Name})
+			return refuse(envelope.CodePreconditionFailed, "has "+tip.Name+", which names no commit and which neither origin nor slot 0 has", map[string]any{"ref": tip.Name})
 		}
 		kept, err := r.published(ctx, g, seed, tip.Commit)
 		if err != nil {
@@ -409,6 +416,34 @@ func (r *Repo) provenStore(ctx context.Context, s Slot, store, member string) er
 		}
 	}
 	return nil
+}
+
+// upstreamTag: ref is a tag whose exact object (a tag of a blob or tree
+// included) origin has under the same name, as the store's last fetch of
+// origin recorded it (refs/remotes/origin-tags/<name>), or slot 0's store
+// has as refs/tags/<name>: deleting this copy loses nothing.
+func (r *Repo) upstreamTag(ctx context.Context, g gitx.Runner, seed string, ref gitx.StoredRef) (bool, error) {
+	name, ok := strings.CutPrefix(ref.Name, "refs/tags/")
+	if !ok || ref.Object == "" {
+		return false, nil
+	}
+	copies := []struct {
+		g   gitx.Runner
+		ref string
+	}{{g, "refs/remotes/origin-tags/" + name}}
+	if isGitDir(seed) {
+		copies = append(copies, struct {
+			g   gitx.Runner
+			ref string
+		}{r.git.InGitDir(seed), ref.Name})
+	}
+	for _, c := range copies {
+		oid, found, err := c.g.ObjectID(ctx, c.ref)
+		if err != nil || (found && oid == ref.Object) {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 // published: commit outlives the store g reads: a remote-tracking ref of

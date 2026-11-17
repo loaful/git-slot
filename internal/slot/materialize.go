@@ -290,10 +290,11 @@ func (sm *sub) fetchOrigin(ctx context.Context) (offline string, err error) {
 	return envelope.As(err).Message, nil
 }
 
-// onOrigin: an origin remote-tracking ref of sm's store, or of slot 0's
-// store of the same submodule, reaches commit, so origin has it. Nothing
-// else counts as delivered: a commit that only exists locally (in this
-// slot, or as an object fetched by id) does not.
+// onOrigin: an origin branch or tag, as recorded in sm's store
+// (refs/remotes/origin/*, refs/remotes/origin-tags/*) or in slot 0's store
+// of the same submodule, reaches commit, so origin has it. Nothing else
+// counts as delivered: a commit that only exists locally (in this slot, or
+// as an object fetched by id) does not.
 func (sm *sub) onOrigin(ctx context.Context, commit string) (bool, error) {
 	stores := []gitx.Runner{sm.git}
 	if isGitDir(sm.seed) {
@@ -306,9 +307,9 @@ func (sm *sub) onOrigin(ctx context.Context, commit string) (bool, error) {
 			}
 			continue
 		}
-		missing, _, err := g.Unpushed(ctx, commit, "")
-		if err != nil || len(missing) == 0 {
-			return err == nil, err
+		has, err := g.OriginHas(ctx, commit)
+		if err != nil || has {
+			return has, err
 		}
 	}
 	return false, nil

@@ -731,3 +731,86 @@ func TestReviewfixRemoveProvesHandClonedSubmodule(t *testing.T) {
 		})
 	}
 }
+
+// --- s8 review round 2 ---
+
+func TestReviewfixLegitimateCleanSubmoduleRemove(t *testing.T) {
+	w := parkedSubWorld(t)
+	d := wantOK(t, w.do("remove", "1", "--confirm", "1"))["data"].(map[string]any)
+	if d["changed"] != true {
+		t.Fatalf("remove: %v", d)
+	}
+	if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+		t.Fatalf("slot 1 survived: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.repo, ".git", "modules", "bee", "HEAD")); err != nil {
+		t.Fatalf("slot 0's store went with the slot: %v", err)
+	}
+}
+
+// tagOnlyCommit makes a commit in libs/b's origin that only tag v2.0
+// reaches (no branch), pins origin's main to it, and returns it.
+func (w *subWorld) tagOnlyCommit() string {
+	w.t.Helper()
+	work := filepath.Join(w.root, "b-tag-work")
+	w.git(w.root, "clone", "-q", w.b, work)
+	w.git(work, "switch", "-q", "--detach")
+	w.write(filepath.Join(work, "release.txt"), "2.0\n")
+	w.git(work, "add", "release.txt")
+	tagged := w.commit(work, "release 2.0, only tagged")
+	w.git(work, "tag", "v2.0")
+	w.git(work, "push", "-q", "origin", "v2.0")
+	w.git(filepath.Join(w.repo, "libs/b"), "fetch", "-q", "origin", "tag", "v2.0")
+	w.git(filepath.Join(w.repo, "libs/b"), "switch", "-q", "--detach", tagged)
+	w.git(w.repo, "add", "libs/b")
+	w.commit(w.repo, "pin libs/b to v2.0")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	return tagged
+}
+
+func TestReviewfixTagOnlyUpstreamNotUnpushed(t *testing.T) {
+	w := newSubWorld(t)
+	tagged := w.tagOnlyCommit()
+	data(t, w.do("assign", "fix-doc"))
+	s := w.slot(1)
+	if _, head := w.head(filepath.Join(s, "libs/b")); head != tagged {
+		t.Fatalf("fixture: libs/b at %s, want %s", head, tagged)
+	}
+	w.write(filepath.Join(s, "doc.txt"), "a parent-only change\n")
+	w.git(s, "add", "doc.txt")
+	w.commit(s, "doc")
+	w.git(s, "push", "-q", "origin", "fix-doc")
+	m := wantOK(t, w.do("park", "fix-doc"))
+	for _, mm := range m["data"].(map[string]any)["members"].([]any) {
+		if mm := mm.(map[string]any); mm["delivered"] == "" {
+			t.Fatalf("%v reads undelivered", mm)
+		}
+	}
+}
+
+func TestReviewfixRemoveAcceptsUpstreamTags(t *testing.T) {
+	w := newSubWorld(t)
+	w.tagOnlyCommit()
+	// A tag of a blob (like git's junio-gpg-pub) at libs/b's origin.
+	work := filepath.Join(w.root, "b-tag-work")
+	blob := w.git(work, "hash-object", "-w", "release.txt")
+	w.git(work, "tag", "gpg-pub", blob)
+	w.git(work, "push", "-q", "origin", "gpg-pub")
+	w.git(filepath.Join(w.repo, "libs/b"), "fetch", "-q", "origin", "tag", "gpg-pub")
+	data(t, w.do("assign", "t"))
+	sub := filepath.Join(w.slot(1), "libs/b")
+	w.git(sub, "fetch", "-q", "origin", "tag", "gpg-pub")
+	w.git(sub, "fetch", "-q", "origin", "tag", "v2.0")
+	data(t, w.do("park", "t"))
+	wantOK(t, w.do("remove", "1", "--confirm", "1"))
+
+	// A blob tag no other copy has is still refused.
+	w2 := newSubWorld(t)
+	data(t, w2.do("assign", "t"))
+	sub2 := filepath.Join(w2.slot(1), "libs/b")
+	w2.write(filepath.Join(w2.root, "only-here"), "only here\n")
+	blob2 := w2.git(sub2, "hash-object", "-w", filepath.Join(w2.root, "only-here"))
+	w2.git(sub2, "tag", "local-blob", blob2)
+	data(t, w2.do("park", "t"))
+	wantError(t, w2.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+}

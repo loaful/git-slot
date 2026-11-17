@@ -61,6 +61,9 @@ type rule struct {
 	subs map[string]rule
 	// maxPos bounds positionals (-1: unbounded).
 	maxPos int
+	// endOfRevs admits a trailing "--" with nothing after it: it keeps a
+	// revision such as HEAD from being read as a path, and names no path.
+	endOfRevs bool
 	// check validates the parsed command as a whole.
 	check func(p parsed) error
 }
@@ -182,6 +185,7 @@ var rules = map[string]rule{
 		check: oneOf(
 			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
 			exactly("--max-count=1", argOID, "--not", "--remotes"),
+			exactly("--max-count=1", argOID, "--not", "--remotes=origin", "--remotes=origin-tags"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
 			exactly(argOID, "--not", argOID),
@@ -192,8 +196,8 @@ var rules = map[string]rule{
 		check: oneOf(exactly("--symref", "origin", "HEAD"), exactly("origin", argHeadRef)),
 	},
 	"fetch": {
-		long: flags("quiet", "no-tags"), maxPos: 2,
-		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID), exactly("--quiet", "--no-tags", "origin")),
+		long: flags("quiet", "no-tags"), maxPos: 4,
+		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID), exactly("--quiet", "--no-tags", "origin", OriginBranches, OriginTags)),
 	},
 	"config": {
 		long: flags("null", "list", "blob="), maxPos: 0,
@@ -218,8 +222,8 @@ var rules = map[string]rule{
 		check: exactly(refsFormat),
 	},
 	"diff-index": {
-		long: flags("cached", "quiet"), maxPos: 1,
-		check: exactly("--cached", "--quiet", "HEAD"),
+		long: flags("cached", "quiet"), maxPos: 1, endOfRevs: true,
+		check: exactly("--cached", "--quiet", "HEAD", "--"),
 	},
 	"ls-files": {
 		short: shorts("z"), maxPos: 0,
@@ -470,6 +474,8 @@ func parse(c Cmd, r rule) (parsed, error) {
 	for i := 0; i < len(c.args); i++ {
 		a := c.args[i]
 		switch {
+		case a == "--" && r.endOfRevs && i == len(c.args)-1:
+			continue
 		case a == "--":
 			return refuse(`"--" pathspecs are not allowed for git %s`, c.sub)
 		case strings.HasPrefix(a, "--"):
