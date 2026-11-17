@@ -141,8 +141,11 @@ func TestExitCodeMap(t *testing.T) {
 		CodeInternal: 1, CodeGitFailed: 1, CodeCancelled: 1,
 		CodeUsage: 2, CodeInvalidInput: 2, CodeConfirmationRequired: 2, CodeConfirmationMismatch: 2,
 		CodeUnknownConfigKey: 2, CodeInvalidConfig: 2,
-		CodeNotFound:       4,
-		CodeResourceLocked: 5, CodePreconditionFailed: 5,
+		CodeRollbackIncomplete: 1,
+		CodeNotFound:           4,
+		CodeResourceLocked:     5, CodePreconditionFailed: 5,
+		CodePoolFull: 5, CodeBaseUnset: 5, CodeSlotNotFree: 5, CodeMainWorktree: 5,
+		CodeBranchCheckedOut: 5, CodeStartPointConflict: 5,
 	}
 	for c, exit := range want {
 		if got := ExitCode(c); got != exit {

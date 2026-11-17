@@ -57,6 +57,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `cancelled` | 1 | true | a deadline or cancellation stopped a git command before it finished; retry, or allow more time |
 | `git_failed` | 1 | false | a git command failed; details.argv and details.stderr say which and why |
 | `internal` | 1 | false | unexpected failure inside git-slot; details or a crash dump say where |
+| `rollback_incomplete` | 1 | false | an operation failed and undoing its partial change failed too; details.recover lists the commands that finish the repair |
 | `confirmation_mismatch` | 2 | false | --confirm named a different target than the command acts on |
 | `confirmation_required` | 2 | false | a destructive verb ran without its --confirm <target>; -y/--yes never counts |
 | `invalid_config` | 2 | false | a config file is not valid TOML or a value has the wrong type or range |
@@ -64,6 +65,12 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `unknown_config_key` | 2 | false | a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist |
 | `usage` | 2 | false | unknown command or flag, a missing argument, or a malformed value; next_action is the help page |
 | `not_found` | 4 | false | the named slot, branch, directory, or file does not exist |
-| `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset) |
+| `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
+| `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
+| `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned or removed |
+| `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
+| `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository) |
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
+| `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
+| `start_point_conflict` | 5 | false | --from names a different commit than the existing local branch; drop --from to reuse the branch |
 <!-- END GENERATED: exit-codes -->

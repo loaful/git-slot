@@ -556,3 +556,34 @@ func TestLockFailedAcquireUnwindsReservation(t *testing.T) {
 		t.Fatalf("Select after failed Slot: %v", err)
 	}
 }
+
+func TestLockHeldListsOnlyHeldSlots(t *testing.T) {
+	common := t.TempDir()
+	p := Open(common)
+	if held, err := p.Held(); err != nil || len(held) != 0 {
+		t.Fatalf("Held with no lock dir = %v, %v", held, err)
+	}
+	s3, err := p.Slot(context.Background(), 3, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := Open(common)
+	s12, err := other.Slot(context.Background(), 12, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s7, err := Open(common).Slot(context.Background(), 7, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s7.Release()
+	if err := os.WriteFile(filepath.Join(common, "git-slot", "locks", "slot-x.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	held, err := Open(common).Held()
+	if err != nil || fmt.Sprint(held) != "[3 12]" {
+		t.Fatalf("Held = %v, %v; want [3 12] (7 released, slot-x ignored)", held, err)
+	}
+	_ = s3.Release()
+	_ = s12.Release()
+}

@@ -198,7 +198,7 @@ var rules = map[string]rule{
 			// care" and resolves a symbolic one to the current tip, so only
 			// a full, non-zero object id makes it a compare-and-swap.
 			for _, v := range p.pos[1:] {
-				if !isFullOID(v) {
+				if !IsFullOID(v) {
 					return fmt.Errorf("git update-ref values must be full hex object ids, got %q", v)
 				}
 			}
@@ -231,7 +231,7 @@ func exactly(form ...string) func(parsed) error {
 			ok := a == f
 			switch f {
 			case argOID:
-				ok = isFullOID(a)
+				ok = IsFullOID(a)
 			case argBranch:
 				ok = sanitize.Check(sanitize.Branch, a) == ""
 			}
@@ -243,8 +243,8 @@ func exactly(form ...string) func(parsed) error {
 	}
 }
 
-// isFullOID reports a full SHA-1 or SHA-256 object id in lowercase hex.
-func isFullOID(v string) bool {
+// IsFullOID reports a full SHA-1 or SHA-256 object id in lowercase hex.
+func IsFullOID(v string) bool {
 	if len(v) != 40 && len(v) != 64 {
 		return false
 	}

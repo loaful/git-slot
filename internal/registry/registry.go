@@ -744,23 +744,23 @@ func sameTarget(k sanitize.Kind, got, target string) bool {
 func (v *Verb) rebuild(in Input, g Globals, flag, value string) string {
 	words := []string{Program}
 	if g.Dir != "" {
-		words = append(words, "-C", ShellWord(g.Dir))
+		words = append(words, "-C", sanitize.ShellWord(g.Dir))
 	}
 	words = append(words, v.Path...)
 	for _, a := range v.Args {
 		if s, ok := in.args[a.Name]; ok {
-			words = append(words, ShellWord(s))
+			words = append(words, sanitize.ShellWord(s))
 		}
 	}
 	for _, f := range v.Flags {
 		switch {
 		case f.Name == flag:
-			words = append(words, f.primary(), ShellWord(value))
+			words = append(words, f.primary(), sanitize.ShellWord(value))
 		case !in.given[f.Name]:
 		case f.Kind == FlagBool:
 			words = append(words, f.primary())
 		case f.Kind == FlagString:
-			words = append(words, f.primary(), ShellWord(in.strs[f.Name]))
+			words = append(words, f.primary(), sanitize.ShellWord(in.strs[f.Name]))
 		case f.Kind == FlagDuration:
 			words = append(words, f.primary(), in.durations[f.Name].String())
 		case f.Kind == FlagInt:
@@ -768,12 +768,4 @@ func (v *Verb) rebuild(in Input, g Globals, flag, value string) string {
 		}
 	}
 	return strings.Join(words, " ")
-}
-
-// ShellWord quotes w for a POSIX shell unless it is plainly safe.
-func ShellWord(w string) string {
-	if w != "" && strings.Trim(w, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@+,=-") == "" {
-		return w
-	}
-	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
 }

@@ -32,7 +32,7 @@ func TestRunnerOpsReadWorktreesRefsAndChanges(t *testing.T) {
 	env, root, repo := opsRepo(t)
 	r := Runner{Dir: repo, Environ: env}
 	head, found, err := r.Commit(ctx(t), "HEAD")
-	if err != nil || !found || !isFullOID(head) {
+	if err != nil || !found || !IsFullOID(head) {
 		t.Fatalf("Commit(HEAD) = %q, %v, %v", head, found, err)
 	}
 	if _, found, err := r.Commit(ctx(t), "nosuch"); found || err != nil {

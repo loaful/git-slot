@@ -127,7 +127,7 @@ func (r Runner) RemoteHead(ctx context.Context) (branch, sha string, err error) 
 		}
 		if ref, ok := strings.CutPrefix(left, "ref: "); ok {
 			branch = strings.TrimPrefix(ref, "refs/heads/")
-		} else if isFullOID(left) {
+		} else if IsFullOID(left) {
 			sha = left
 		}
 	}

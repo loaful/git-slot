@@ -234,3 +234,24 @@ func TestCleanUntrackedKeepsLiteralDirsInRealGit(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerTakesNoOptionalLocks(t *testing.T) {
+	r := Runner{
+		Dir:     t.TempDir(),
+		Environ: append(testEnv(t), "GIT_OPTIONAL_LOCKS=1"),
+		program: script(t, "env\n"),
+	}
+	out, err := r.Run(ctx(t), newCmd("rev-parse", "--show-toplevel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(l, "GIT_OPTIONAL_LOCKS=") {
+			got = append(got, l)
+		}
+	}
+	if len(got) != 1 || got[0] != "GIT_OPTIONAL_LOCKS=0" {
+		t.Fatalf("GIT_OPTIONAL_LOCKS lines = %q; want exactly GIT_OPTIONAL_LOCKS=0", got)
+	}
+}

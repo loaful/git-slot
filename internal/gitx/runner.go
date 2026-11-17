@@ -25,17 +25,19 @@ type Runner struct {
 
 // dropped are variables that would redirect git away from Dir or override
 // what the runner pins.
-var dropped = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_TERMINAL_PROMPT", "LC_ALL"}
+var dropped = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "LC_ALL"}
 
-// environ is the base environment minus redirection, plus the two pins:
-// git never prompts (an agent cannot answer) and speaks in the C locale (its
-// messages are parsed).
+// environ is the base environment minus redirection, plus three pins: git
+// never prompts (an agent cannot answer), speaks in the C locale (its
+// messages are parsed), and takes no optional locks, so a read such as
+// `git status` in a slot never holds index.lock against the git-slot process
+// that owns the slot.
 func (r Runner) environ() []string {
 	base := r.Environ
 	if base == nil {
 		base = os.Environ()
 	}
-	out := make([]string, 0, len(base)+2)
+	out := make([]string, 0, len(base)+3)
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
 		keep := true
@@ -49,7 +51,7 @@ func (r Runner) environ() []string {
 			out = append(out, kv)
 		}
 	}
-	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
 }
 
 const maxStderr = 4 << 10

@@ -36,6 +36,13 @@ const (
 	CodeNotFound             Code = "not_found"
 	CodeResourceLocked       Code = "resource_locked"
 	CodePreconditionFailed   Code = "precondition_failed"
+	CodeRollbackIncomplete   Code = "rollback_incomplete"
+	CodePoolFull             Code = "pool_full"
+	CodeBaseUnset            Code = "base_unset"
+	CodeSlotNotFree          Code = "slot_not_free"
+	CodeMainWorktree         Code = "main_worktree"
+	CodeBranchCheckedOut     Code = "branch_checked_out"
+	CodeStartPointConflict   Code = "start_point_conflict"
 )
 
 // CodeInfo is one row of `git-slot schema errors`.
@@ -58,7 +65,14 @@ var codeTable = []CodeInfo{
 	{CodeInvalidConfig, 2, false, "a config file is not valid TOML or a value has the wrong type or range"},
 	{CodeNotFound, 4, false, "the named slot, branch, directory, or file does not exist"},
 	{CodeResourceLocked, 5, true, "another git-slot process holds the lock; retry after details.retry_after_ms"},
-	{CodePreconditionFailed, 5, false, "the environment does not allow the operation (for example HOME is unset)"},
+	{CodePreconditionFailed, 5, false, "the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository)"},
+	{CodeRollbackIncomplete, 1, false, "an operation failed and undoing its partial change failed too; details.recover lists the commands that finish the repair"},
+	{CodePoolFull, 5, false, "every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots"},
+	{CodeBaseUnset, 5, false, "no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev>"},
+	{CodeSlotNotFree, 5, false, "the slot is busy, attached to a branch, or broken; details.state and details.problems say which"},
+	{CodeMainWorktree, 5, false, "slot 0 is the main worktree: it is never assigned or removed"},
+	{CodeBranchCheckedOut, 5, false, "the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot"},
+	{CodeStartPointConflict, 5, false, "--from names a different commit than the existing local branch; drop --from to reuse the branch"},
 }
 
 // ExitClass is one published exit status and what it means.
