@@ -277,6 +277,23 @@ func (r Runner) RemoteHead(ctx context.Context) (branch, sha string, err error) 
 	return branch, sha, nil
 }
 
+// RemoteBranch asks origin where its branch is (read-only). found is false
+// when origin answers without it.
+func (r Runner) RemoteBranch(ctx context.Context, branch string) (sha string, found bool, err error) {
+	ref := "refs/heads/" + branch
+	out, err := r.Run(ctx, newCmd("ls-remote", "origin", ref))
+	if err != nil {
+		return "", false, err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		oid, name, _ := strings.Cut(line, "\t")
+		if name == ref && IsFullOID(oid) {
+			return oid, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // FetchBranch fetches origin's branch, updating its remote-tracking ref
 // through the configured refspec.
 func (r Runner) FetchBranch(ctx context.Context, branch string) error {

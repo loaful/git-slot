@@ -188,7 +188,7 @@ var rules = map[string]rule{
 	},
 	"ls-remote": {
 		long: flags("symref"), maxPos: 2,
-		check: exactly("--symref", "origin", "HEAD"),
+		check: oneOf(exactly("--symref", "origin", "HEAD"), exactly("origin", argHeadRef)),
 	},
 	"fetch": {
 		long: flags("quiet", "no-tags"), maxPos: 2,
@@ -281,6 +281,8 @@ var rules = map[string]rule{
 const (
 	argOID    = "<oid>"
 	argBranch = "<branch>"
+	// argHeadRef is refs/heads/<branch>.
+	argHeadRef = "refs/heads/<branch>"
 	// argSource is origin or an absolute path to a local repository.
 	argSource = "<source>"
 	// argURL is a remote URL: no leading "-", no control characters.
@@ -348,6 +350,9 @@ func exactly(form ...string) func(parsed) error {
 				ok = IsFullOID(a)
 			case argBranch:
 				ok = sanitize.Check(sanitize.Branch, a) == ""
+			case argHeadRef:
+				b, isHead := strings.CutPrefix(a, "refs/heads/")
+				ok = isHead && sanitize.Check(sanitize.Branch, b) == ""
 			case argSource:
 				ok = a == "origin" || (filepath.IsAbs(a) && filepath.Clean(a) == a && relPath(a[1:]) == nil)
 			case argURL:

@@ -264,3 +264,76 @@ func TestReviewfixAbandonKeepsFilesIgnoredBeforeRestore(t *testing.T) {
 		t.Fatalf("ls must show the kept file as a change: %v", ls[0])
 	}
 }
+
+// originOnlyBranch makes branch exist only at origin (of the repository
+// whose bare origin is origin), at a new commit on top of from, and
+// returns that commit.
+func (w *repoWorld) originOnlyBranch(origin, from, branch string) string {
+	w.t.Helper()
+	work := filepath.Join(w.root, "work-"+filepath.Base(origin)+"-"+strings.ReplaceAll(branch, "/", "-"))
+	w.git(w.root, "clone", "-q", origin, work)
+	w.git(work, "switch", "-q", "-c", branch, from)
+	tip := w.commit(work, "only at origin: "+branch)
+	w.git(work, "push", "-q", "origin", branch)
+	return tip
+}
+
+func TestReviewfixAssignUsesRemoteBranch(t *testing.T) {
+	t.Run("parent", func(t *testing.T) {
+		w := newRepoWorld(t)
+		tip := w.originOnlyBranch(w.origin, "main", "feature")
+		if w.git(w.repo, "for-each-ref", "refs/remotes/origin/feature") != "" {
+			t.Fatal("fixture: slot 0 already knows origin/feature")
+		}
+		dry := data(t, w.do("assign", "feature", "--dry-run"))
+		if dry["head"] != tip || dry["start_point"].(map[string]any)["source"] != "origin_branch" {
+			t.Fatalf("dry run must plan origin/feature: %v", dry)
+		}
+		d := data(t, w.do("assign", "feature"))
+		sp := d["start_point"].(map[string]any)
+		if d["head"] != tip || sp["source"] != "origin_branch" || sp["ref"] != "refs/remotes/origin/feature" {
+			t.Fatalf("assign must start feature at origin/feature %s: %v", tip, d)
+		}
+		if got := w.git(w.slot(1), "rev-parse", "HEAD"); got != tip {
+			t.Fatalf("slot HEAD %s, want %s", got, tip)
+		}
+		if up := w.git(w.slot(1), "branch", "--list", "--format=%(upstream)", "feature"); up != "" {
+			t.Fatalf("feature must not track an upstream: %q", up)
+		}
+	})
+	t.Run("submodule contains gitlink", func(t *testing.T) {
+		w := newSubWorld(t)
+		g := w.gitlink(w.repo, "HEAD", "libs/b")
+		tip := w.originOnlyBranch(w.b, g, "feature")
+		d := data(t, w.do("assign", "feature"))
+		row := subRows(t, d)["libs/b"]
+		if row["head"] != tip || row["state"] != "anchored" {
+			t.Fatalf("libs/b must take origin/feature %s: %v", tip, row)
+		}
+		if _, head := w.head(filepath.Join(w.slot(1), "libs/b")); head != tip {
+			t.Fatalf("libs/b at %s, want %s", head, tip)
+		}
+	})
+	t.Run("submodule diverged", func(t *testing.T) {
+		w := newSubWorld(t)
+		g := w.gitlink(w.repo, "HEAD", "libs/b")
+		w.originOnlyBranch(w.b, g+"~1", "feature")
+		dry := data(t, w.do("assign", "feature", "--dry-run"))
+		row := subRows(t, dry)["libs/b"]
+		if row["head"] == g && row["reason"] == nil {
+			t.Fatalf("dry run planned libs/b at its gitlink as if origin had no feature: %v", row)
+		}
+		e := wantError(t, w.do("assign", "feature"), 5, envelope.CodeAnchorConflict)
+		if e["details"].(map[string]any)["member"] != "libs/b" {
+			t.Fatalf("anchor_conflict must name libs/b: %v", e)
+		}
+		if _, err := os.Stat(filepath.Join(w.slot(1), "libs/b", ".git")); err == nil {
+			if br, _ := w.head(filepath.Join(w.slot(1), "libs/b")); br == "feature" {
+				t.Fatalf("libs/b was anchored despite the conflict")
+			}
+		}
+		if br := w.git(w.slot(1), "branch", "--show-current"); br == "feature" {
+			t.Fatalf("the parent switched despite the conflict")
+		}
+	})
+}

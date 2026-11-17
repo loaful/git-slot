@@ -220,21 +220,23 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		}
 	}
 	if fresh {
-		// A new clone has no local branch; origin/b, when origin has it,
-		// is known only after a clone of origin.
+		// A new clone has no local branch: it is created at G unless
+		// origin has b, which only the clone can weigh against G.
 		st.action, st.at = ActionCreated, sm.gitlink
 		if how == MatCloneOrigin {
 			return st, "planned before cloning: origin/" + branch + " is checked once origin is cloned", nil
 		}
+		if _, found, _, err := originBranch(ctx, sm.git.InGitDir(sm.seed), branch, false); err != nil || found {
+			return st, "planned before cloning: origin/" + branch + " exists and is weighed against " + short(sm.gitlink) + " once cloned", err
+		}
 		return st, "", nil
 	}
 	g := sm.gitlink
+	hasG := true
 	if dry {
-		if _, found, err := q.Commit(ctx, g); err != nil || !found {
-			if err == nil {
-				err = r.decideWithoutG(ctx, q, st, branch, g)
-			}
-			return st, "planned before fetching " + short(g) + ": the ancestry of " + branch + " is checked after the fetch", err
+		var err error
+		if _, hasG, err = q.Commit(ctx, g); err != nil {
+			return nil, "", err
 		}
 	} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
 		return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s: its parent records %s, which neither this slot, slot 0, nor origin has", sm.rel, short(g)).
@@ -246,11 +248,20 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 	}
 	t, hasT := local, hasLocal
 	if !hasT {
-		if t, hasT, err = q.Commit(ctx, "refs/remotes/origin/"+branch); err != nil {
+		if t, hasT, _, err = originBranch(ctx, q, branch, !dry); err != nil {
 			return nil, "", err
 		}
 	}
+	if hasT && dry {
+		if _, found, err := q.Commit(ctx, t); err != nil || !found || !hasG {
+			// The action waits for the fetch.
+			return st, "planned before fetching " + short(g) + " and " + short(t) + ": the ancestry of " + branch + " is checked after the fetch", err
+		}
+	}
 	switch {
+	case !hasT && !hasG:
+		st.action, st.at = ActionCreated, g
+		return st, "planned before fetching " + short(g) + ": the ancestry of " + branch + " is checked after the fetch", nil
 	case !hasT:
 		st.action, st.at = ActionCreated, g
 	default:
@@ -291,18 +302,6 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		st.stripUpstream = len(ps) > 0
 	}
 	return st, "", nil
-}
-
-// decideWithoutG plans a dry run whose gitlink is not local yet: with no T
-// the branch is created at G; with a T the action waits for the fetch.
-func (r *Repo) decideWithoutG(ctx context.Context, q gitx.Runner, st *step, branch, g string) error {
-	for _, ref := range []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch} {
-		if _, found, err := q.Commit(ctx, ref); err != nil || found {
-			return err
-		}
-	}
-	st.action, st.at = ActionCreated, g
-	return nil
 }
 
 // relIn is sm's path inside its container f.

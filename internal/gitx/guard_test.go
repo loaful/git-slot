@@ -144,6 +144,7 @@ var safeNeighbours = []string{
 	"fetch --quiet --no-tags origin",
 	"for-each-ref --format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
 	"diff-index --cached --quiet HEAD",
+	"ls-remote origin refs/heads/feat/login",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --remotes",
 	"status --porcelain=v1 -z --untracked-files=normal",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes",
