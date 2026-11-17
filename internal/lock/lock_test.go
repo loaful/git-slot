@@ -276,10 +276,18 @@ func TestLockOrderViolationsRefused(t *testing.T) {
 
 func TestLockSlotNumbersBounded(t *testing.T) {
 	p := Open(t.TempDir())
-	for _, n := range []int{0, -1, 1000} {
+	for _, n := range []int{0, -1} {
 		if _, err := p.Slot(bg(t), n, 0); err == nil {
 			t.Errorf("slot %d accepted", n)
 		}
+	}
+	s, err := p.Slot(bg(t), 1000, 0)
+	if err != nil {
+		t.Fatalf("spec I5 sets no ceiling on slot numbers: %v", err)
+	}
+	_ = s.Release()
+	if _, err := os.Stat(filepath.Join(p.dir, "slot-1000.lock")); err != nil {
+		t.Fatalf("slot 1000's lock file: %v", err)
 	}
 }
 

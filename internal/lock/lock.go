@@ -40,10 +40,6 @@ const (
 	claimPoll   = 250 * time.Microsecond
 )
 
-// MaxSlot bounds slot numbers (slot-01 .. slot-999); slot 0 is the main
-// worktree and is never locked.
-const MaxSlot = 999
-
 // Pool is one invocation's view of a repository's locks. Order is enforced
 // per Pool value, so a command uses exactly one.
 type Pool struct {
@@ -252,8 +248,10 @@ func (p *Pool) slotPath(n int) string {
 }
 
 func checkSlot(n int) error {
-	if n < 1 || n > MaxSlot {
-		return envelope.New(envelope.CodeInternal, "slot lock %d is outside 1..%d", n, MaxSlot)
+	// Slot 0 is the main worktree and is never locked; spec I5 sets no
+	// upper bound. File names pad to two digits: slot-01, slot-1000.
+	if n < 1 {
+		return envelope.New(envelope.CodeInternal, "slot lock %d is not a pool slot (slots start at 1)", n)
 	}
 	return nil
 }

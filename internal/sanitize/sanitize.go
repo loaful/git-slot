@@ -36,13 +36,13 @@ const (
 
 var descriptions = map[Kind]string{
 	Branch: "a local branch name: [A-Za-z0-9] then [A-Za-z0-9._/+-], no '..', '//', '/.', '@{', trailing '/', '.' or '.lock', at most 200 bytes",
-	Slot:   "0 (the main worktree), 1-999, or slot-N",
+	Slot:   "0 (the main worktree), a positive number, or slot-N (leading zeros allowed)",
 	Rev:    "a branch, tag, or SHA with optional ~N, ^N, @{N}; no '..' ranges, no ':' paths",
 	Path:   "a filesystem path; no control, bidi, or zero-width characters, no leading '-'",
 	Digest: "64 lowercase hex characters (SHA-256)",
 	Name:   "a command id: lowercase words joined by '.', e.g. skill.install",
 	Fields: "1 to 32 lowercase field names [a-z][a-z0-9_]* joined by ',', at most 256 bytes",
-	Target: "a slot (0, 1-999, slot-N) or, failing that, a branch name",
+	Target: "a slot (0, N, slot-N) or, failing that, a branch name",
 }
 
 // Kinds lists every kind in a stable order.
@@ -53,7 +53,7 @@ func (k Kind) Describe() string { return descriptions[k] }
 
 var (
 	branchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+-]*$`)
-	slotRe   = regexp.MustCompile(`^(?:[0-9]{1,3}|slot-[0-9]{1,3})$`)
+	slotRe   = regexp.MustCompile(`^(?:[0-9]+|slot-[0-9]+)$`)
 	revRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+~^@{}-]*$`)
 	digestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$`)
@@ -96,7 +96,13 @@ func Check(k Kind, v string) string {
 	case Branch:
 		return branch(v)
 	case Slot:
-		return match(slotRe, v, k)
+		if why := match(slotRe, v, k); why != "" {
+			return why
+		}
+		if _, err := strconv.Atoi(strings.TrimPrefix(v, "slot-")); err != nil {
+			return "is too large a slot number"
+		}
+		return ""
 	case Rev:
 		// "..", "^-", "^@", "^!" are range or parent-set notations: they
 		// name several commits, not one.

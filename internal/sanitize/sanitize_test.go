@@ -63,12 +63,12 @@ func TestBranchFollowsRefFormatRules(t *testing.T) {
 }
 
 func TestSlotAcceptsNumbersAndSlotNames(t *testing.T) {
-	for _, ok := range []string{"0", "1", "07", "123", "slot-01", "slot-7"} {
+	for _, ok := range []string{"0", "1", "07", "123", "slot-01", "slot-7", "1234", "slot-1000"} {
 		if why := Check(Slot, ok); why != "" {
 			t.Errorf("slot %q refused: %s", ok, why)
 		}
 	}
-	for _, bad := range []string{"1234", "slot-", "slot-1234", "slot01", "a", "-1", "1.5", "slot-0a"} {
+	for _, bad := range []string{"99999999999999999999", "slot-99999999999999999999", "slot-", "slot01", "a", "-1", "1.5", "slot-0a"} {
 		if Check(Slot, bad) == "" {
 			t.Errorf("slot %q accepted", bad)
 		}
@@ -140,12 +140,12 @@ func TestKindsAreListed(t *testing.T) {
 }
 
 func TestSlotNumber(t *testing.T) {
-	for v, want := range map[string]int{"0": 0, "3": 3, "03": 3, "slot-03": 3, "slot-120": 120} {
+	for v, want := range map[string]int{"0": 0, "3": 3, "03": 3, "slot-03": 3, "slot-120": 120, "1234": 1234, "slot-1000": 1000} {
 		if n, ok := SlotNumber(v); !ok || n != want {
 			t.Errorf("SlotNumber(%q) = %d, %v; want %d", v, n, ok, want)
 		}
 	}
-	for _, v := range []string{"", "x", "slot-", "-3", "1234"} {
+	for _, v := range []string{"", "x", "slot-", "-3", "99999999999999999999"} {
 		if _, ok := SlotNumber(v); ok {
 			t.Errorf("SlotNumber(%q) accepted", v)
 		}

@@ -61,6 +61,13 @@ deps = "make deps"
 
 // TestParseRefusesUnknownKeys keeps base, remote, and pool_dir
 // unrepresentable: any top-level key but max_slots and the 8 phases fails.
+func TestParseMaxSlotsHasNoCeiling(t *testing.T) {
+	f, err := Parse([]byte("max_slots = 5000\n"), Project, "f")
+	if err != nil || *f.MaxSlots != 5000 {
+		t.Fatalf("spec I5: any positive cap is valid: %v %v", f.MaxSlots, err)
+	}
+}
+
 func TestParseRefusesUnknownKeys(t *testing.T) {
 	for _, doc := range []string{`base = "main"`, `remote = "upstream"`, `pool_dir = "/tmp"`, `max-slots = 2`, "[hooks]\na = \"b\"", `post_create = "x"`} {
 		_, err := Parse([]byte(doc), User, "/state/config.toml")
@@ -78,7 +85,7 @@ func TestParseRefusesUnknownKeys(t *testing.T) {
 func TestParseRefusesBadValues(t *testing.T) {
 	for name, doc := range map[string]string{
 		"negative max_slots": `max_slots = -1`,
-		"huge max_slots":     `max_slots = 1000`,
+		"overflow max_slots": `max_slots = 99999999999999999999`,
 		"string max_slots":   `max_slots = "3"`,
 		"float max_slots":    `max_slots = 2.5`,
 		"hook number":        "[post-create]\na = 1",
