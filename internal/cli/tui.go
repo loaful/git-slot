@@ -134,17 +134,22 @@ func (b *verbBackend) Assign(branch string) (tui.Assigned, error) {
 	return a, err
 }
 
-func (b *verbBackend) Park(slot int, discardConfirm string) error {
+// Park and Remove name the slot by its number both as the target and as
+// --confirm, so the verb's confirmation gate matches whatever input kind
+// its target has.
+func (b *verbBackend) Park(slot int, discard bool) error {
 	if b.reg.Find("park") == nil {
 		return tui.ErrUnavailable
 	}
-	args := []string{"park", strconv.Itoa(slot)}
-	if discardConfirm != "" {
-		args = append(args, "--discard", "--confirm", discardConfirm)
+	n := strconv.Itoa(slot)
+	args := []string{"park", n}
+	if discard {
+		args = append(args, "--discard", "--confirm", n)
 	}
 	return b.call(nil, args...)
 }
 
-func (b *verbBackend) Remove(slot int, confirm string) error {
-	return b.call(nil, "remove", strconv.Itoa(slot), "--confirm", confirm)
+func (b *verbBackend) Remove(slot int) error {
+	n := strconv.Itoa(slot)
+	return b.call(nil, "remove", n, "--confirm", n)
 }

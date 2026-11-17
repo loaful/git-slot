@@ -146,6 +146,12 @@ func (m *Model) setError(err error) {
 func (m Model) listKey(k string) (tea.Model, tea.Cmd) {
 	switch k {
 	case "q", "esc":
+		// Quitting mid-action would kill a verb halfway (an assign that
+		// fetches, a park); ctrl+c stays the way to force it.
+		if m.busy && m.loaded {
+			m.status, m.failed = "an action is still running; ctrl+c aborts it", true
+			return m, nil
+		}
 		return m, tea.Quit
 	case "up", "k":
 		if m.cursor > 0 {
@@ -184,7 +190,7 @@ func (m Model) listKey(k string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if k == "p" {
-			return m.park(sel, "")
+			return m.park(sel, false)
 		}
 		m.mode, m.input = modeAbandon, ""
 		if k == "x" {
@@ -241,36 +247,36 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	// The typed id must name the selected slot (3, 03, or slot-03); the
-	// verb checks it again through --confirm.
+	// The typed id must name the selected slot (3, 03, or slot-03); only
+	// then does the backend pass the confirmation on to the verb.
 	if n, valid := sanitize.SlotNumber(text); !valid || n != sel.ID {
 		m.status, m.failed = fmt.Sprintf("%q does not match %s; nothing was changed", text, sel.Slot), true
 		return m, nil
 	}
 	if md == modeAbandon {
-		return m.park(sel, text)
+		return m.park(sel, true)
 	}
 	b := m.backend
 	m.busy = true
 	return m, m.run(func() (string, int, error) {
-		if err := b.Remove(sel.ID, text); err != nil {
+		if err := b.Remove(sel.ID); err != nil {
 			return "", -1, err
 		}
 		return "removed " + sel.Slot, -1, nil
 	})
 }
 
-func (m Model) park(sel Slot, discardConfirm string) (tea.Model, tea.Cmd) {
+func (m Model) park(sel Slot, discard bool) (tea.Model, tea.Cmd) {
 	b := m.backend
 	m.busy = true
 	return m, m.run(func() (string, int, error) {
-		if err := b.Park(sel.ID, discardConfirm); err != nil {
+		if err := b.Park(sel.ID, discard); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				return "", -1, fmt.Errorf("park is %w", err)
 			}
 			return "", -1, err
 		}
-		if discardConfirm != "" {
+		if discard {
 			return "abandoned " + sel.Slot, -1, nil
 		}
 		return "parked " + sel.Slot, -1, nil
@@ -303,7 +309,9 @@ func slotID(n int) string { return fmt.Sprintf("slot-%02d", n) }
 
 // Run draws on out, reads keys from in, and returns the slot the user chose.
 func Run(b Backend, in io.Reader, out io.Writer) (Choice, bool, error) {
-	final, err := tea.NewProgram(New(b), tea.WithInput(in), tea.WithOutput(out)).Run()
+	// The window size is a fallback for output that is not a terminal; a
+	// terminal reports its own.
+	final, err := tea.NewProgram(New(b), tea.WithInput(in), tea.WithOutput(out), tea.WithWindowSize(80, 24)).Run()
 	if err != nil {
 		return Choice{}, false, err
 	}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 type call struct {
 	verb, arg string
 	slot      int
+	discard   bool
 }
 
 // fakeBackend serves a fixed listing and records every call.
@@ -38,13 +40,13 @@ func (f *fakeBackend) Assign(branch string) (Assigned, error) {
 	return f.assigned, nil
 }
 
-func (f *fakeBackend) Park(slot int, discardConfirm string) error {
-	f.calls = append(f.calls, call{verb: "park", slot: slot, arg: discardConfirm})
+func (f *fakeBackend) Park(slot int, discard bool) error {
+	f.calls = append(f.calls, call{verb: "park", slot: slot, discard: discard})
 	return f.parkErr
 }
 
-func (f *fakeBackend) Remove(slot int, confirm string) error {
-	f.calls = append(f.calls, call{verb: "remove", slot: slot, arg: confirm})
+func (f *fakeBackend) Remove(slot int) error {
+	f.calls = append(f.calls, call{verb: "remove", slot: slot})
 	return f.rmErr
 }
 
@@ -311,8 +313,8 @@ func TestTuiAbandonConfirmsBySlotID(t *testing.T) {
 	m, _ = press(t, start(t, b), "j", "j", "D")
 	m = typeText(t, m, "slot-02")
 	m, _ = press(t, m, "enter")
-	if got := b.actions(); len(got) != 1 || got[0] != (call{verb: "park", slot: 2, arg: "slot-02"}) {
-		t.Fatalf("the typed id becomes --discard --confirm: %v", got)
+	if got := b.actions(); len(got) != 1 || got[0] != (call{verb: "park", slot: 2, discard: true}) {
+		t.Fatalf("a matching id abandons the slot: %v", got)
 	}
 	if !strings.Contains(view(m), "abandoned slot-02") {
 		t.Fatalf("status:\n%s", view(m))
@@ -330,7 +332,7 @@ func TestTuiRemoveConfirmsBySlotID(t *testing.T) {
 	m, _ = press(t, start(t, b), "j", "x")
 	m = typeText(t, m, "01")
 	m, _ = press(t, m, "enter")
-	if got := b.actions(); len(got) != 1 || got[0] != (call{verb: "remove", slot: 1, arg: "01"}) {
+	if got := b.actions(); len(got) != 1 || got[0] != (call{verb: "remove", slot: 1}) {
 		t.Fatalf("remove calls: %v", got)
 	}
 	if !strings.Contains(view(m), "removed slot-01") {
@@ -359,7 +361,7 @@ func TestTuiUnavailableVerb(t *testing.T) {
 	if quit {
 		t.Fatal("an unavailable action must not quit")
 	}
-	if v := view(m); !strings.Contains(v, "park") || !strings.Contains(v, "not available") {
+	if v := view(m); !strings.Contains(v, "park is unavailable") {
 		t.Fatalf("unavailable park must say so:\n%s", v)
 	}
 }
@@ -454,21 +456,93 @@ type erroringBackend struct{ err error }
 
 func (e *erroringBackend) List() (Listing, error)          { return Listing{}, e.err }
 func (e *erroringBackend) Assign(string) (Assigned, error) { return Assigned{}, e.err }
-func (e *erroringBackend) Park(int, string) error          { return e.err }
-func (e *erroringBackend) Remove(int, string) error        { return e.err }
+func (e *erroringBackend) Park(int, bool) error            { return e.err }
+func (e *erroringBackend) Remove(int) error                { return e.err }
+
+// TestTuiBusyHoldsActionsAndQuit: while an action's command is still
+// running, no second action starts and q does not quit; ctrl+c does.
+func TestTuiBusyHoldsActionsAndQuit(t *testing.T) {
+	b := &fakeBackend{listing: pool()}
+	m := start(t, b)
+	m, _ = press(t, m, "j")
+	next, pending := m.Update(key("p"))
+	m = next.(Model)
+	if pending == nil {
+		t.Fatal("p must start a command")
+	}
+	for _, k := range []string{"p", "x", "D", "a", "r", "enter", "c", "q", "esc"} {
+		next, cmd := m.Update(key(k))
+		m = next.(Model)
+		if cmd != nil {
+			if _, quit := cmd().(tea.QuitMsg); quit {
+				t.Fatalf("%s quit while an action runs", k)
+			}
+			t.Fatalf("%s started another command while busy", k)
+		}
+	}
+	if _, ok := m.Chosen(); ok {
+		t.Fatal("enter chose a slot while busy")
+	}
+	if !strings.Contains(view(m), "ctrl+c") {
+		t.Fatalf("a held q says how to force it:\n%s", view(m))
+	}
+	if _, cmd := m.Update(key("ctrl+c")); cmd == nil {
+		t.Fatal("ctrl+c must quit even while busy")
+	} else if _, quit := cmd().(tea.QuitMsg); !quit {
+		t.Fatal("ctrl+c must quit even while busy")
+	}
+	// The pending command finishes; the model takes keys again.
+	m, _ = drive(t, m, pending())
+	if got := b.actions(); len(got) != 1 || got[0] != (call{verb: "park", slot: 1}) {
+		t.Fatalf("exactly the first park ran: %v", got)
+	}
+	if _, quit := press(t, m, "q"); !quit {
+		t.Fatal("q quits once the action is done")
+	}
+}
+
+// syncBuffer is a writer the test can read while the program draws.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// waitFor polls until s holds want, so keys go out only after the frame
+// that shows the listing has been drawn.
+func (s *syncBuffer) waitFor(want string, d time.Duration) bool {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if strings.Contains(s.String(), want) {
+			return true
+		}
+	}
+	return false
+}
 
 // TestTuiRunOverPipes runs the real Bubble Tea program on a pipe instead of
-// a terminal: j then enter chooses slot 1.
+// a terminal: once the listing is drawn, j then enter chooses slot 1.
 func TestTuiRunOverPipes(t *testing.T) {
 	r, w := io.Pipe()
+	out := &syncBuffer{}
 	go func() {
-		// Give the program time to load the listing before the keys arrive.
-		time.Sleep(200 * time.Millisecond)
+		if !out.waitFor("slot-01", 10*time.Second) {
+			_ = w.Close()
+			return
+		}
 		_, _ = w.Write([]byte("j"))
-		time.Sleep(100 * time.Millisecond)
 		_, _ = w.Write([]byte("\r"))
 	}()
-	var out bytes.Buffer
 	done := make(chan struct{})
 	var (
 		c   Choice
@@ -476,7 +550,7 @@ func TestTuiRunOverPipes(t *testing.T) {
 		err error
 	)
 	go func() {
-		c, ok, err = Run(&fakeBackend{listing: pool()}, r, &out)
+		c, ok, err = Run(&fakeBackend{listing: pool()}, r, out)
 		close(done)
 	}()
 	select {
@@ -489,11 +563,6 @@ func TestTuiRunOverPipes(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if !ok || c.Slot != 1 || c.Path != "/r/repo.slots/slot-01" {
-		t.Fatalf("chose %+v %v; drew %d bytes", c, ok, out.Len())
-	}
-	// A pipe has no window size, so no frame paints; the alt-screen switch
-	// proves the program wrote to the writer it was given.
-	if !strings.Contains(out.String(), "\x1b[?1049h") {
-		t.Fatalf("Run must draw on its writer: %q", out.String())
+		t.Fatalf("chose %+v %v; drew %q", c, ok, out.String())
 	}
 }

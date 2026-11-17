@@ -52,12 +52,13 @@ type Assigned struct {
 type Backend interface {
 	List() (Listing, error)
 	Assign(branch string) (Assigned, error)
-	// Park frees slot. An empty discardConfirm delivers; a non-empty one
-	// abandons the slot's work (park --discard --confirm <discardConfirm>).
-	Park(slot int, discardConfirm string) error
-	// Remove deletes a free slot; confirm repeats the slot id.
-	Remove(slot int, confirm string) error
+	// Park frees slot: it delivers the slot's work, or with discard abandons
+	// it. The caller has had the user confirm an abandon by typing the slot
+	// id; the backend passes that confirmation on (--discard --confirm).
+	Park(slot int, discard bool) error
+	// Remove deletes a free slot; the caller has had the user confirm it.
+	Remove(slot int) error
 }
 
 // ErrUnavailable: this build has no verb for the action.
-var ErrUnavailable = errors.New("not available in this build of git-slot")
+var ErrUnavailable = errors.New("unavailable in this build of git-slot")

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,28 +16,54 @@ import (
 	"github.com/est7/git-slot/internal/tui"
 )
 
-// fakeTerminal feeds keys after a pause (so the first listing has loaded)
-// and collects what the interface draws.
+// fakeTerminal sends its keys once the interface has drawn ready (the
+// listing has loaded) and collects what it draws.
 type fakeTerminal struct {
 	io.Reader
-	drawn  *bytes.Buffer
+	mu     sync.Mutex
+	drawn  bytes.Buffer
 	closed bool
 }
 
-func (f *fakeTerminal) Write(p []byte) (int, error) { return f.drawn.Write(p) }
-func (f *fakeTerminal) Close() error                { f.closed = true; return nil }
+func (f *fakeTerminal) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drawn.Write(p)
+}
 
-func newFakeTerminal(keys ...string) *fakeTerminal {
+func (f *fakeTerminal) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func (f *fakeTerminal) screen() (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drawn.String(), f.closed
+}
+
+func newFakeTerminal(ready string, keys ...string) *fakeTerminal {
 	r, w := io.Pipe()
+	f := &fakeTerminal{Reader: r}
 	go func() {
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if s, _ := f.screen(); strings.Contains(s, ready) {
+				break
+			}
+			if time.Now().After(end) {
+				_ = w.Close()
+				return
+			}
+		}
 		for _, k := range keys {
-			time.Sleep(300 * time.Millisecond)
 			if _, err := w.Write([]byte(k)); err != nil {
 				return
 			}
 		}
 	}()
-	return &fakeTerminal{Reader: r, drawn: &bytes.Buffer{}}
+	return f
 }
 
 // runAtTerminal runs git-slot with stdout at a terminal and term as the
@@ -105,7 +132,7 @@ func TestTuiVerbChoiceHandsThePathToTheShell(t *testing.T) {
 	}
 	w.env["GIT_SLOT_CD_FILE"] = cd
 
-	term := newFakeTerminal("j", "\r")
+	term := newFakeTerminal("slot-01", "j", "\r")
 	r := w.runAtTerminal(t, term, "tui")
 	if r.code != 0 || r.out != "" {
 		t.Fatalf("choosing a slot exits 0 and prints nothing: %+v", r)
@@ -113,15 +140,15 @@ func TestTuiVerbChoiceHandsThePathToTheShell(t *testing.T) {
 	if b, _ := os.ReadFile(cd); string(b) != w.slot(1) {
 		t.Fatalf("cd file holds %q, want %q", b, w.slot(1))
 	}
-	if !term.closed || !strings.Contains(term.drawn.String(), "\x1b[?1049h") {
-		t.Fatalf("the tui draws on the terminal it opened and closes it (closed=%v)", term.closed)
+	if drawn, closed := term.screen(); !closed || !strings.Contains(drawn, "feat") {
+		t.Fatalf("the tui draws on the terminal it opened and closes it (closed=%v)", closed)
 	}
 
 	// A bare git-slot at a terminal is the tui; q leaves the cd file alone.
 	if err := os.WriteFile(cd, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := w.runAtTerminal(t, newFakeTerminal("q")); r.code != 0 || r.out != "" {
+	if r := w.runAtTerminal(t, newFakeTerminal("slot-01", "q")); r.code != 0 || r.out != "" {
 		t.Fatalf("bare git-slot, q: %+v", r)
 	}
 	if b, _ := os.ReadFile(cd); len(b) != 0 {
@@ -130,7 +157,7 @@ func TestTuiVerbChoiceHandsThePathToTheShell(t *testing.T) {
 
 	// Without GIT_SLOT_CD_FILE a choice prints nothing extra.
 	delete(w.env, "GIT_SLOT_CD_FILE")
-	if r := w.runAtTerminal(t, newFakeTerminal("\r"), "tui"); r.code != 0 || r.out != "" || r.err != "" {
+	if r := w.runAtTerminal(t, newFakeTerminal("slot-01", "\r"), "tui"); r.code != 0 || r.out != "" || r.err != "" {
 		t.Fatalf("a choice without a cd file: %+v", r)
 	}
 }
@@ -177,14 +204,11 @@ func TestTuiBackendDrivesTheRegisteredVerbs(t *testing.T) {
 		t.Fatalf("List item: %+v", s)
 	}
 
-	if err := b.Park(1, ""); !errors.Is(err, tui.ErrUnavailable) {
+	if err := b.Park(1, false); !errors.Is(err, tui.ErrUnavailable) {
 		t.Fatalf("park without a park verb: %v", err)
 	}
 	var e *envelope.Error
-	if err := b.Remove(1, "2"); !errors.As(err, &e) || e.Code != envelope.CodeConfirmationMismatch {
-		t.Fatalf("a mismatched confirm reaches the verb's own gate: %v", err)
-	}
-	if err := b.Remove(1, "1"); !errors.As(err, &e) || e.Code != envelope.CodeSlotNotFree || e.Message == "" {
+	if err := b.Remove(1); !errors.As(err, &e) || e.Code != envelope.CodeSlotNotFree || e.Message == "" {
 		t.Fatalf("removing an attached slot: %v", err)
 	}
 	if _, err := b.Assign("bad..name"); !errors.As(err, &e) || e.Code != envelope.CodeInvalidInput {
@@ -197,7 +221,7 @@ func TestTuiBackendParkMapsToTheParkVerb(t *testing.T) {
 	r := Build()
 	r.Verbs = append(r.Verbs, &registry.Verb{
 		Path: []string{"park"}, Summary: "park", Mutating: true,
-		Args: []registry.Arg{{Name: "slot", Kind: "slot", Required: true}},
+		Args: []registry.Arg{{Name: "slot", Kind: "target", Required: true}},
 		Flags: []registry.Flag{
 			{Name: "discard", Kind: registry.FlagBool},
 			{Name: "confirm", Kind: registry.FlagString, Input: "slot"},
@@ -213,17 +237,15 @@ func TestTuiBackendParkMapsToTheParkVerb(t *testing.T) {
 	}
 	w := newWorld(t)
 	b := newVerbBackend(&registry.Env{Getenv: func(k string) string { return w.env[k] }, Home: w.home, Cwd: w.cwd, Now: time.Now, Registry: r})
-	if err := b.Park(3, ""); err != nil {
+	if err := b.Park(3, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Park(3, "slot-03"); err != nil {
-		t.Fatal(err)
+	// park's target may be a slot or a branch (spec: park <slot|branch>), so
+	// the confirmation must be the very string the target is.
+	if err := b.Park(3, true); err != nil {
+		t.Fatalf("abandon must pass park's own confirmation gate: %v", err)
 	}
-	var e *envelope.Error
-	if err := b.Park(3, "4"); !errors.As(err, &e) || e.Code != envelope.CodeConfirmationMismatch {
-		t.Fatalf("park's own gate still checks the confirmation: %v", err)
-	}
-	want := []string{"3 discard=false confirm=", "3 discard=true confirm=slot-03"}
+	want := []string{"3 discard=false confirm=", "3 discard=true confirm=3"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("park argv: %q, want %q", got, want)
 	}
