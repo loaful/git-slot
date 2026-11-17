@@ -77,7 +77,11 @@ func (r *Repo) materialize(ctx context.Context, s Slot) (*matReport, error) {
 			if !d.active {
 				continue
 			}
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				rep.add(func(m *matReport) { m.err = firstErr(m.err, err) })
+				continue
+			}
 			rep.add(func(m *matReport) { m.active++ })
 			wg.Add(1)
 			go func() {
@@ -185,6 +189,9 @@ func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan 
 // real URL, or (seed "") a clone of origin. A clone that cannot check out
 // its gitlink is removed again, so the next assign retries it.
 func (r *Repo) clone(ctx context.Context, sm *sub, seed string, network chan struct{}) (err error) {
+	if err := storeInside(sm.modules, sm.store); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(sm.store), 0o755); err != nil {
 		return envelope.New(envelope.CodeInternal, "create %s: %v", filepath.Dir(sm.store), err)
 	}
@@ -252,6 +259,18 @@ func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan str
 		}
 		defer release()
 	}
+	// Fetching origin's branches leaves the commit under a remote-tracking
+	// ref, so this store itself proves origin has it (Free and park rely on
+	// that); a commit no branch of origin holds is then fetched by id.
+	offline, err := sm.fetchOrigin(ctx)
+	if err != nil {
+		return err
+	}
+	if offline == "" {
+		if _, found, err := sm.git.Commit(ctx, commit); err != nil || found {
+			return err
+		}
+	}
 	if err := sm.git.FetchObject(ctx, "origin", commit); err != nil {
 		return err
 	}
@@ -259,6 +278,45 @@ func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan str
 		return err
 	}
 	return envelope.New(envelope.CodeGitFailed, "submodule %s: origin sent no commit %s", sm.rel, commit)
+}
+
+// fetchOrigin fetches every branch of sm's origin into its store's
+// remote-tracking refs. offline says why it could not when origin did not
+// answer; a refused login or a deadline is an error.
+func (sm *sub) fetchOrigin(ctx context.Context) (offline string, err error) {
+	err = sm.git.FetchOrigin(ctx)
+	if err == nil {
+		return "", nil
+	}
+	if ctx.Err() != nil || isCode(err, envelope.CodeRemoteAuth) {
+		return "", err
+	}
+	return envelope.As(err).Message, nil
+}
+
+// onOrigin: an origin branch or tag, as recorded in sm's store
+// (refs/remotes/origin/*, refs/git-slot/origin-tags/*) or in slot 0's store
+// of the same submodule, reaches commit, so origin has it. Nothing else
+// counts as delivered: a commit that only exists locally (in this slot, or
+// as an object fetched by id) does not.
+func (sm *sub) onOrigin(ctx context.Context, commit string) (bool, error) {
+	stores := []gitx.Runner{sm.git}
+	if isGitDir(sm.seed) {
+		stores = append(stores, sm.git.InGitDir(sm.seed))
+	}
+	for _, g := range stores {
+		if _, found, err := g.Commit(ctx, commit); err != nil || !found {
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		has, err := g.OriginHas(ctx, commit)
+		if err != nil || has {
+			return has, err
+		}
+	}
+	return false, nil
 }
 
 // finishClone heals a clone that stopped before its checkout, wherever it

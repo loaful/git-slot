@@ -66,9 +66,9 @@ type CodeInfo struct {
 var codeTable = []CodeInfo{
 	{CodeInternal, 1, false, "unexpected failure inside git-slot; details or a crash dump say where"},
 	{CodeCancelled, 1, true, "a deadline or cancellation stopped a git command before it finished; retry, or allow more time"},
-	{CodeGitFailed, 1, false, "a git command failed; details.argv and details.stderr say which and why"},
+	{CodeGitFailed, 1, false, "a git command failed; details.argv and details.stderr say which and why. Exit 7 (changed: true, data holds the result) when park released the slot but kept a branch that moved after it was checked (details.kept)"},
 	{CodeUsage, 2, false, "unknown command or flag, a missing argument, or a malformed value; next_action is the help page"},
-	{CodeInvalidInput, 2, false, "a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why"},
+	{CodeInvalidInput, 2, false, "a value failed its input kind (branch, slot, target, rev, path, digest, name, fields); details.kind and details.reason say why"},
 	{CodeConfirmationRequired, 2, false, "a destructive verb ran without its --confirm <target>; -y/--yes never counts"},
 	{CodeConfirmationMismatch, 2, false, "--confirm named a different target than the command acts on"},
 	{CodeTTYRequired, 2, false, "an interactive command (tui, or a bare git-slot) needs a terminal, and refuses --json and --no-input; agents use the non-interactive verbs"},
@@ -81,7 +81,7 @@ var codeTable = []CodeInfo{
 	{CodePoolFull, 5, false, "every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots"},
 	{CodeBaseUnset, 5, false, "no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev>"},
 	{CodeSlotNotFree, 5, false, "the slot is busy, attached to a branch, or broken; details.state and details.problems say which"},
-	{CodeMainWorktree, 5, false, "slot 0 is the main worktree: it is never assigned or removed"},
+	{CodeMainWorktree, 5, false, "slot 0 is the main worktree: it is never assigned, parked, or removed"},
 	{CodeBranchCheckedOut, 5, false, "the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot"},
 	{CodeStartPointConflict, 5, false, "--from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it"},
 	{CodeRemoteAuth, 3, false, "origin refused authentication; fix the credentials (details.stderr says what git saw) and retry"},
@@ -92,7 +92,7 @@ var codeTable = []CodeInfo{
 	{CodeHookRejected, 5, false, "a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output"},
 	{CodePlanChanged, 5, true, "between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry"},
 	{CodeHookFailed, 7, false, "a post-* hook failed after the command reached its target (exit 7, changed: true); a post-create hook inside assign exits 5 instead, leaving the new slot free. details name the hook and meta.log_path holds its output"},
-	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries"},
+	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned (data.submodules_uninitialized) or their interrupted checkout healed (state unanchored in data.submodules); rerunning assign retries"},
 }
 
 // ExitClass is one published exit status and what it means.
@@ -114,6 +114,10 @@ var exitClasses = []ExitClass{
 	{6, "hook_unapproved", "a project hook has not been approved"},
 	{7, "incomplete", "the target state was reached but an attachment (hook, submodule) did not complete"},
 }
+
+// ExitIncomplete is exit class 7: the target state was reached but an
+// attachment did not complete.
+const ExitIncomplete = 7
 
 // ExitClasses lists exit statuses 0..7 in order.
 func ExitClasses() []ExitClass { return append([]ExitClass(nil), exitClasses...) }

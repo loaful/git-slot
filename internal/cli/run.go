@@ -119,7 +119,9 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		TTY: p.Streams.OutTTY, NoInput: g.NoInput, Registry: reg, OpenTerminal: p.OpenTerminal,
 	}
 	res, err := verb.Run(env, inv.Input)
-	if err == nil {
+	// A verb that reached its target hands off its directory, also when an
+	// attachment did not complete (exit 7, data present).
+	if err == nil || (res.Data != nil && envelope.As(err).ExitStatus() == envelope.ExitIncomplete) {
 		res.Warnings = append(res.Warnings, handOffCd(verb, inv.Input, res.Data, p.Getenv)...)
 	}
 	meta.Complete = !res.Incomplete

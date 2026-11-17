@@ -36,10 +36,11 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"rerunning for a branch a slot already holds returns that slot with changed: false",
 				"never hands out a slot that is busy, attached, or broken; a slot the user detached by hand stays theirs",
-				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it, else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
+				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it (asked of origin now; --dry-run asks without fetching), else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
 				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
-				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: created at the parent's recorded commit, kept when the branch contains it, fast-forwarded when behind; a diverged one is anchor_conflict and a changed one dirty (exit 5, nothing changed); a failed clone is submodules_incomplete (exit 7) and rerunning retries it",
+				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: the submodule's local branch, else its origin/<branch>, else created at the parent's recorded commit; kept when that branch contains the commit, fast-forwarded when behind; a diverged one (or a checked-out branch without the commit) is anchor_conflict and a changed one dirty (exit 5, nothing changed); a clean submodule on another branch is moved to it, one detached away from the recorded commit is refused; a failed clone is submodules_incomplete (exit 7) and rerunning retries it",
+				"a .gitmodules submodule name that is not a plain relative path is refused (precondition_failed) before any write",
 				hookGuardrail("pre-create and post-create (only when it creates a slot), pre-assign, post-assign") + "; a failing post-create leaves the new slot free (hook_failed, exit 5)",
 			},
 			Examples: []string{"git-slot assign feat/login", "git-slot assign fix/crash --from v2.3.1", "git-slot assign feat/login --dry-run --json"},
@@ -60,10 +61,10 @@ func slotVerbs() []*registry.Verb {
 			},
 			Confirm: &registry.Confirm{Flag: "confirm", Target: "target", When: "discard", Resolved: "the slot <target> resolves to (a branch confirms by its slot)"},
 			Guardrails: []string{
-				"parking a free slot reports changed: false; slot 0, a broken slot (slot_not_free), and a busy one (resource_locked after --wait) are refused",
-				"before touching any worktree or branch, it fetches origin's default tip R' (and the commits R' records for submodules) and checks the whole slot: every member (parent and initialized submodule) clean with no operation in progress, and each member's commits on an origin ref, inside the commit it is released at, or squash-merged there (same stable patch-id); otherwise dirty or unpushed_commits (exit 5) names each member and its commits, and no worktree, branch, or mark changes",
+				"parking a free slot reports changed: false; slot 0, a broken slot (slot_not_free), and a busy one (resource_locked after --wait) are refused, except that --discard releases a slot whose only problems are gitlink_not_in_branch or upstream_default",
+				"before touching any worktree or branch, it fetches origin's default tip R' (and each submodule's origin branches and the commit R' records for it) and checks the whole slot: every member (parent and initialized submodule) clean with no operation in progress, and each member's commits on an origin ref, inside the commit it is released at (for a submodule, only when that submodule's origin has that commit), or squash-merged there (same stable patch-id); a submodule is also refused when origin is not proven to have the commit it would be released at, however published its tip is; otherwise dirty or unpushed_commits (exit 5) names each member and its commits, and no worktree, branch, or mark changes",
 				"then it detaches every submodule at the commit R' records and the parent at R', deletes each member's branch only while it is still at the checked tip, and marks the slot free",
-				"--discard --confirm <slot> first drops tracked changes and untracked files in every member (git restore and git clean -fd, never -x: ignored files such as build caches stay), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
+				"--discard --confirm <slot> first drops untracked files and then tracked changes in every member (git clean -fd, never -x, under the ignore rules the plan saw, then git restore: ignored files such as build caches stay, and a file the restored .gitignore stops ignoring is kept and named in a warning), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
 				"a submodule R' no longer declares keeps its directory, reported as orphan_dir in ls; cleanliness checks skip it",
 				"a switch that would overwrite an ignored file refuses (git_failed) and switches back what moved",
 				hookGuardrail("pre-park, post-park") + "; --confirm is checked before any hook runs",
@@ -105,7 +106,8 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"only a free slot (detached, clean, nothing stranded) goes, through git's non-force worktree remove",
 				"its ignored files (build caches) go with it",
-				"a slot with submodules goes too: its submodule directories are emptied and its module stores deleted, unless a store holds local branches (precondition_failed) or a submodule path passes a symlink",
+				"a slot with submodules goes too: its submodule directories (active or not) are emptied and its module stores deleted, after proving each holds nothing that exists only there: no change, staged blob, or operation (dirty), no local branch, and no HEAD, tag, or other ref at a commit neither a remote-tracking ref nor slot 0 reaches (precondition_failed); a tag whose exact object origin or slot 0 has under the same name holds nothing",
+				"refuses (precondition_failed) a slot directory that is a symlink, resolves outside the pool, or whose .git is not its own, and any submodule path through a symlink",
 				hookGuardrail("pre-remove, post-remove (run from slot 0)"),
 			},
 			Examples: []string{"git-slot remove 3 --dry-run", "git-slot remove 3 --confirm 3"},
@@ -179,8 +181,8 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return failed(err)
 		}
 		req.Gate = func(now slot.AssignPlan) error {
-			if !slot.SameActions(pre.Actions(), now.Actions()) {
-				return planChanged(now.SlotID, pre.Actions(), now.Actions())
+			if !slot.SamePlan(pre, now) {
+				return planChanged(now.SlotID, pre, now)
 			}
 			return nil
 		}
@@ -195,14 +197,21 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	out := registry.Result{Data: res, Warnings: warnings}
 	if err := hooks.Run(ctx, assignEvent(config.PostAssign, repo.Main, res.AssignPlan, res)); err != nil {
 		out.LogPath = hooks.LogPath()
+		out.Incomplete = true
 		return out, postFailed(err, res.Changed)
 	}
 	out.LogPath = hooks.LogPath()
-	if n := len(res.SubmodulesUninitialized); n > 0 {
-		// The slot holds the branch; the clones that failed are what is
-		// missing (exit 7), and rerunning assign retries them.
+	missing := append([]string{}, res.SubmodulesUninitialized...)
+	for _, sm := range res.Submodules {
+		if sm.State == slot.SubUnanchored {
+			missing = append(missing, sm.Path)
+		}
+	}
+	if n := len(missing); n > 0 {
+		// The slot holds the branch; the clones (or heals) that failed are
+		// what is missing (exit 7), and rerunning assign retries them.
 		out.Incomplete = true
-		e := envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned: %s", res.SlotID, res.Branch, n, strings.Join(res.SubmodulesUninitialized, ", ")).
+		e := envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned or checked out: %s", res.SlotID, res.Branch, n, strings.Join(missing, ", ")).
 			WithNextAction(sanitize.Command(registry.Program, "assign", res.Branch)).
 			WithDetails(map[string]any{"submodules_uninitialized": res.SubmodulesUninitialized, "submodules": res.Submodules})
 		if res.Changed {
@@ -414,14 +423,18 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 			if err := confirm(now); err != nil {
 				return err
 			}
-			if !slot.SameActions(pre.plan.Actions(), now.Actions()) {
-				return planChanged(now.SlotID, pre.plan.Actions(), now.Actions())
+			if !slot.SamePlan(pre.plan, now) {
+				return planChanged(now.SlotID, pre.plan, now)
 			}
 			return nil
 		}
 	}
 	res, warnings, err := repo.Park(ctx, req)
 	if err != nil {
+		if envelope.As(err).ExitStatus() == envelope.ExitIncomplete {
+			// Released, with a branch kept: the result stands (exit 7).
+			return registry.Result{Data: res, Warnings: warnings, Incomplete: true, LogPath: hooks.LogPath()}, err
+		}
 		return failed(err)
 	}
 	out := registry.Result{Data: res, Warnings: warnings}
@@ -432,6 +445,7 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 		out.LogPath = hooks.LogPath()
 		if err != nil {
+			out.Incomplete = true
 			return out, postFailed(err, res.Changed)
 		}
 	}
@@ -536,8 +550,8 @@ func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return failed(err)
 		}
 		req.Gate = func(now slot.RemovePlan) error {
-			if !slot.SameActions(pre.Actions(), now.Actions()) {
-				return planChanged(now.SlotID, pre.Actions(), now.Actions())
+			if !slot.SamePlan(pre, now) {
+				return planChanged(now.SlotID, pre, now)
 			}
 			return nil
 		}
@@ -549,6 +563,7 @@ func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
 	out := registry.Result{Data: res}
 	if err := hooks.Run(ctx, removeEvent(config.PostRemove, repo.Main, res.RemovePlan, res)); err != nil {
 		out.LogPath = hooks.LogPath()
+		out.Incomplete = true
 		return out, postFailed(err, res.Changed)
 	}
 	out.LogPath = hooks.LogPath()

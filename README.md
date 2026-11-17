@@ -26,7 +26,7 @@ Every command and flag is described by `git-slot schema`; `git-slot <command> --
 | `park <slot\|branch> [--discard --confirm <slot>] [--dry-run] [--wait <d>] [--timeout <d>] [--no-hooks]` | release a slot: deliver (refuses unless every member is clean and its commits reached origin, merged or squash-merged) or abandon with `--discard` | `git-slot park feat/login` |
 | `ls [--changes] [--fields f1,f2] [--limit N]` | list slots with derived state, branch, head, path, and problems | `git-slot ls --fields id,state,branch --json` |
 | `path <slot\|branch\|0>` | print a slot's directory | `cd "$(git-slot path 3 --pretty)"` |
-| `remove <slot> --confirm <slot> [--dry-run] [--no-hooks]` | delete a free slot, its submodules, and its orphan dirs | `git-slot remove 3 --confirm 3` |
+| `remove <slot> --confirm <slot> [--dry-run] [--no-hooks]` | delete a free slot, its submodules, and its orphan dirs, once it has proven that nothing in them exists only there | `git-slot remove 3 --confirm 3` |
 | `hook ls` | list configured hooks with source, digest, and approval | `git-slot hook ls` |
 | `hook run <phase> <slot>` | run one phase's hooks against a slot, fed that phase's dry-run plan | `git-slot hook run post-create 3` |
 | `hook approve --confirm <digest>` | approve one project hook | `git-slot hook approve --confirm <digest>` |
@@ -49,7 +49,7 @@ Global flags go anywhere before `--`: `-C <dir>` (run as if started there), `--j
 | 4 | not_found | the slot, branch, directory, or digest does not exist |
 | 5 | conflict | a refusal or failed precondition: `dirty`, `unpushed_commits`, `pool_full`, `slot_not_free`, `resource_locked` (retryable), `hook_rejected`, `plan_changed` (retryable), ... |
 | 6 | hook_unapproved | a project hook the command could run has not been approved; nothing changed |
-| 7 | incomplete | the target state was reached, but an attachment did not complete (`hook_failed`, `submodules_incomplete`) |
+| 7 | incomplete | the target state was reached, but an attachment did not complete (`hook_failed`, `submodules_incomplete`, or `git_failed` when park released the slot but kept a branch that moved); `meta.complete` is `false` and `data` holds the result |
 
 `git-slot schema errors` is the full table of error codes, their exit codes, and whether each is retryable. Codes are never renumbered.
 
@@ -79,6 +79,7 @@ deps = "make deps"                             # named hooks, run in name order
 - User hooks need no approval and run first. A project hook runs only after `git-slot hook approve --confirm <digest>`, where the digest is SHA-256 over the repository, phase, name, and command text, so editing a command needs a new approval. Approvals live in `<state-dir>/approvals.json`.
 - Before its first write, a command checks every project hook of every phase it could run; one unapproved hook stops it with `hook_unapproved` (exit 6) and `details.unapproved[]`.
 - Each hook runs as `/bin/sh -c <command>` in its own session, with the plan (`pre-*`, what `--dry-run` reports) or the result (`post-*`) as JSON on stdin and `GIT_SLOT_EVENT`, `GIT_SLOT_PHASE`, `GIT_SLOT_ID`, `GIT_SLOT_PATH`, `GIT_SLOT_MAIN`, `GIT_SLOT_BRANCH`, `GIT_SLOT_SUBMODULES_INITIALIZED`, and `GIT_SLOT_SUBMODULES_UNINITIALIZED` in its environment. It runs within the command's time bound: `--timeout` for `assign` and `park` (default 2m), a fixed 2 minutes for `remove` and `hook run`.
+- A `pre-*` hook approves the whole plan it reads on stdin, origin's commits included: when anything in it differs under the command's lock (another process moved the slot, or origin's default branch moved), the command stops with `plan_changed` (exit 5, retryable) before its first write.
 - A failing `pre-*` hook stops the command before its first write (`hook_rejected`, exit 5). A failing `post-*` hook after the command reached its target is `hook_failed` (exit 7); a failing `post-create` inside assign leaves the new slot free and exits 5.
 - Hook output never reaches git-slot's stdout or stderr: it goes to `<state-dir>/logs/<command>-<UTC time>-*.log`, named in `meta.log_path`. git-slot never prunes these logs; delete old ones yourself (`find ~/.git-slot/logs -name '*.log' -mtime +30 -delete`).
 - `--no-hooks` runs no hook and skips approval; `--dry-run` runs no hook. git-slot reads no other tool's configuration or environment: downstream policy (refusing `remove` in an unattended run, say) belongs in a `pre-*` hook that reads the stdin plan.

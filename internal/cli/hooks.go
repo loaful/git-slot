@@ -25,8 +25,8 @@ import (
 //     the first write. The lock is released; the pre-* hooks then run on
 //     that plan with no lock held, and a non-zero exit rejects (exit 5).
 //  3. The real run's Gate compares the plan under its lock with the one
-//     the hooks saw; different actions are plan_changed (exit 5,
-//     retryable), nothing written.
+//     the hooks saw, every field (origin's commits included); any
+//     difference is plan_changed (exit 5, retryable), nothing written.
 //  4. post-* hooks run on the result once the verb succeeded; a failure
 //     is hook_failed, exit 7 (changed as the result says). assign's
 //     post-create runs inside assign, on the new free slot: its failure is

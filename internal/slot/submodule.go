@@ -31,6 +31,9 @@ const (
 	// ProblemSubmoduleOtherBranch: the submodule is on another branch than
 	// the slot's.
 	ProblemSubmoduleOtherBranch ProblemCode = "submodule_other_branch"
+	// ProblemGitlinkNotInBranch: the submodule is on the slot's branch, but
+	// that branch does not contain the commit its parent records (I1).
+	ProblemGitlinkNotInBranch ProblemCode = "gitlink_not_in_branch"
 	// ProblemGitDirMissing: the submodule's .git file names a git dir
 	// that no longer exists.
 	ProblemGitDirMissing ProblemCode = "gitdir_missing"
@@ -71,6 +74,8 @@ type sub struct {
 	// store is this slot's module store (its git dir when materialized by
 	// git-slot); seed is slot 0's module store of the same submodule.
 	store, seed string
+	// modules is the directory store lies in: its container's modules/.
+	modules string
 	// url is its real origin URL, resolved from .gitmodules.
 	url string
 	// gitlink is the commit its container records for it at the commit
@@ -151,6 +156,11 @@ func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declar
 		if !ok || !validRel(d.path) || d.url == "" {
 			continue
 		}
+		if !validName(d.name) {
+			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: its name %q in .gitmodules is not a plain relative path; git-slot keeps a submodule's store at modules/<name> and will not use it", joinRel(f.rel, d.path), d.name).
+				WithHint("give the submodule a name without '..', '.', empty, or absolute components (git submodule refuses such names too)").
+				WithDetails(map[string]any{"member": joinRel(f.rel, d.path), "name": d.name})
+		}
 		d.gitlink = link
 		d.url = resolveURL(f.url, d.url)
 		d.active = isActive(cfg, d.name, d.path)
@@ -172,20 +182,27 @@ func (r *Repo) activationConfig(ctx context.Context, f frame) ([]gitx.KV, error)
 	return r.git.InGitDir(f.seedDir).ConfigList(ctx)
 }
 
-// subOf places a declared submodule of f in the slot.
-func (r *Repo) subOf(f frame, d declared) *sub {
+// subOf places a declared submodule of f in the slot. It is the only way a
+// sub comes to exist, and it refuses one whose store is reached through a
+// symlink (checkStore), so every read and write through a sub's store,
+// whatever the caller, runs after the ownership check.
+func (r *Repo) subOf(f frame, d declared) (*sub, error) {
 	dir := filepath.Join(f.dir, filepath.FromSlash(d.path))
 	s := &sub{
 		name: d.name, rel: joinRel(f.rel, d.path), dir: dir, url: d.url, gitlink: d.gitlink,
 		git: r.git.In(dir), repo: r,
 	}
 	if f.gitDir != "" {
-		s.store = filepath.Join(f.gitDir, "modules", filepath.FromSlash(d.name))
+		s.modules = filepath.Join(f.gitDir, "modules")
+		s.store = filepath.Join(s.modules, filepath.FromSlash(d.name))
 	}
 	if f.seedDir != "" {
 		s.seed = filepath.Join(f.seedDir, "modules", filepath.FromSlash(d.name))
 	}
-	return s
+	if err := s.checkStore(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // frameOf is a materialized submodule as the frame of its own submodules.
@@ -258,6 +275,14 @@ func (s *sub) dangling() bool {
 // before their own submodules, each at the gitlink its container's HEAD
 // records. missing are active submodules whose directory, or git dir, is gone.
 func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, err error) {
+	return r.walkSubs(ctx, s, false)
+}
+
+// walkSubs is walk; inactive adds the materialized submodules slot 0's
+// config does not activate (and their own), for remove, which deletes every
+// store whatever activates it. An inactive submodule is missing only when
+// its .git names a git dir that is gone; an absent one was never cloned.
+func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs []*sub, missing []*sub, err error) {
 	root, err := r.rootFrame(ctx, s)
 	if err != nil {
 		return nil, nil, err
@@ -273,15 +298,20 @@ func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, e
 			return err
 		}
 		for _, d := range decl {
-			if !d.active {
+			if !d.active && !inactive {
 				continue
 			}
-			sm := r.subOf(f, d)
-			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) || sm.dangling() {
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				return err
+			}
+			_, statErr := os.Stat(sm.dir)
+			absent := errors.Is(statErr, os.ErrNotExist)
+			if (absent && d.active) || sm.dangling() {
 				missing = append(missing, sm)
 				continue
 			}
-			if !sm.materialized() {
+			if absent || !sm.materialized() {
 				continue
 			}
 			subs = append(subs, sm)
@@ -368,7 +398,18 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 	}
 	switch on {
 	case branch:
-		return s.upstreamProblem(ctx, branch)
+		ps, err := s.upstreamProblem(ctx, branch)
+		if err != nil {
+			return nil, err
+		}
+		p, err := s.gitlinkProblem(ctx, branch)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			ps = append(ps, *p)
+		}
+		return ps, nil
 	case "":
 		return []Problem{{
 			Code: ProblemSubmoduleDetached, Member: s.rel,
@@ -378,9 +419,47 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 	}
 	return []Problem{{
 		Code: ProblemSubmoduleOtherBranch, Member: s.rel,
-		Message:    "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
-		NextAction: sanitize.Command("git", "-C", s.dir, "switch", "--no-guess", branch),
+		Message: "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
+		// assign puts a clean submodule on the slot's branch (creating it
+		// when it does not exist yet); on keeps its commits.
+		NextAction: sanitize.Command("git-slot", "assign", branch),
 	}}, nil
+}
+
+// gitlinkProblem reports a submodule on branch whose branch does not
+// contain G_HEAD(s), the commit its container's HEAD records; nil when it
+// does.
+func (s *sub) gitlinkProblem(ctx context.Context, branch string) (*Problem, error) {
+	p := &Problem{Code: ProblemGitlinkNotInBranch, Member: s.rel}
+	_, found, err := s.git.Commit(ctx, s.gitlink)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		p.Message = "submodule " + s.rel + " does not have " + short(s.gitlink) + ", the commit its parent records, so its branch " + branch + " cannot contain it"
+		p.NextAction = sanitize.Command("git-slot", "assign", branch)
+		return p, nil
+	}
+	_, head, err := s.git.HeadBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in, err := s.git.IsAncestor(ctx, s.gitlink, head)
+	if err != nil || in {
+		return nil, err
+	}
+	behind, err := s.git.IsAncestor(ctx, head, s.gitlink)
+	if err != nil {
+		return nil, err
+	}
+	p.Message = "submodule " + s.rel + "'s branch " + branch + " does not contain " + short(s.gitlink) + ", the commit its parent records"
+	if behind {
+		p.Message += " (it is behind it)"
+		p.NextAction = sanitize.Command("git", "-C", s.dir, "merge", "--ff-only", s.gitlink)
+	} else {
+		p.NextAction = sanitize.Command("git", "-C", s.dir, "merge", s.gitlink)
+	}
+	return p, nil
 }
 
 func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
@@ -422,6 +501,18 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 			Code: ProblemDirty, Member: s.rel,
 			Message:    "submodule " + s.rel + " has uncommitted or untracked changes",
 			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
+		})
+	}
+	reached, err := s.repo.reached(ctx, s.git, s.seed, head)
+	if err != nil {
+		return nil, err
+	}
+	if !reached {
+		out = append(out, Problem{
+			Code: ProblemStrandedCommits, Member: s.rel,
+			Message: "submodule " + s.rel + " is at " + short(head) + ", which no branch, tag, or remote ref reaches (here or in slot 0); deleting the slot would lose it",
+			// Publishing it is the fix; a local branch keeps it too.
+			NextAction: sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD"),
 		})
 	}
 	return out, nil
@@ -745,6 +836,62 @@ func validRel(p string) bool {
 	return sanitize.Strip(p) == p
 }
 
+// validName: a submodule name git-slot can use as a store path under
+// modules/: relative, with no empty, ".", "..", or ".git" component, no
+// backslash, and no control or invisible characters.
+func validName(name string) bool {
+	return validRel(name) && !strings.Contains(name, `\`)
+}
+
+// storeInside refuses a store path that is not strictly inside modules, or
+// that reaches it through a symlink from the git dir down, so creating or
+// deleting it cannot touch anything outside modules. Components that do
+// not exist yet are fine: they are created as plain directories.
+func storeInside(modules, store string) error {
+	rel, err := filepath.Rel(modules, store)
+	if err != nil || !filepath.IsLocal(rel) {
+		return envelope.New(envelope.CodePreconditionFailed, "submodule store %s is not inside %s; git-slot will not write it", store, modules).
+			WithDetails(map[string]any{"store": store, "modules": modules})
+	}
+	cur := filepath.Dir(modules)
+	for _, seg := range strings.Split(filepath.Join("modules", rel), string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return envelope.New(envelope.CodePreconditionFailed, "cannot check %s: %v", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return envelope.New(envelope.CodePreconditionFailed, "%s is a symlink; git-slot will not write a submodule store through it", cur).
+				WithDetails(map[string]any{"path": cur, "store": store})
+		}
+	}
+	return nil
+}
+
+// checkStore refuses sm when the git dir it uses, or the store it would be
+// reattached to, is this slot's store under modules/ reached through a
+// symlink: a write there would land outside the slot. A git dir outside
+// modules/ (a checkout's own .git) is not git-slot's store and is left to
+// the other checks.
+func (sm *sub) checkStore() error {
+	if sm.modules == "" {
+		return nil
+	}
+	gitDir := sm.store
+	if _, err := os.Lstat(filepath.Join(sm.dir, ".git")); err == nil {
+		if gd, err := gitDirOf(sm.dir); err == nil {
+			gitDir = gd
+		}
+	}
+	if !within(sm.modules, gitDir) {
+		return nil
+	}
+	return storeInside(sm.modules, gitDir)
+}
+
 func joinRel(base, p string) string {
 	if base == "" {
 		return p
@@ -777,7 +924,10 @@ func (r *Repo) submodulePaths(ctx context.Context, s Slot) (initialized, uniniti
 			if !d.active {
 				continue
 			}
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				return err
+			}
 			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) || sm.dangling() || !sm.materialized() {
 				uninitialized = append(uninitialized, sm.rel)
 				continue

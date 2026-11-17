@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/gitx"
 	"github.com/est7/git-slot/internal/lock"
 	"github.com/est7/git-slot/internal/sanitize"
 )
@@ -100,9 +101,10 @@ func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []s
 		return AssignResult{}, nil, mainWorktree(r.Main)
 	}
 	deadline := time.Now().Add(req.Wait)
+	locks := r.lockPool(req.DryRun)
 	for {
 		var c choice
-		held, err := r.locks.Select(ctx, until(deadline), func(cl *lock.Claimer) (*lock.Slot, error) {
+		held, err := locks.Select(ctx, until(deadline), func(cl *lock.Claimer) (*lock.Slot, error) {
 			var err error
 			var s *lock.Slot
 			s, c, err = r.choose(ctx, cl, req)
@@ -112,7 +114,7 @@ func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []s
 		if errors.As(err, &busy) {
 			// Wait for that slot without holding pool.lock, then choose
 			// again: what it holds may have changed meanwhile.
-			s, err := r.locks.Slot(ctx, busy.n, until(deadline))
+			s, err := locks.Slot(ctx, busy.n, until(deadline))
 			if err != nil {
 				return AssignResult{}, nil, err
 			}
@@ -298,6 +300,15 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	b := req.Branch
 	t, warnings, err := r.branchTarget(ctx, req, !req.DryRun)
 	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	// Refuse a .gitmodules git-slot cannot use (an unsafe submodule name)
+	// before the first write.
+	root, err := r.rootFrame(ctx, c.slot)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	if _, err := r.declaredAt(ctx, root, t.sha); err != nil {
 		return AssignResult{}, nil, err
 	}
 	res := newResult(c.slot, b, t)
@@ -571,39 +582,82 @@ type target struct {
 }
 
 // branchTarget applies the uniform rule T to the parent: the local b,
-// else origin/b (a new local b starts there, without tracking it), else
-// the start point (--from, or origin's default branch). --from must agree
-// with an existing T. fetch false asks origin without fetching (a dry run).
+// else origin/b as origin has it now (a new local b starts there, without
+// tracking it), else the start point (--from, or origin's default branch).
+// --from must agree with an existing T. fetch false asks origin without
+// fetching (a dry run).
 func (r *Repo) branchTarget(ctx context.Context, req AssignRequest, fetch bool) (target, []string, error) {
 	b := req.Branch
-	for _, ref := range []struct {
-		name   string
-		source string
-	}{{"refs/heads/" + b, SourceBranch}, {"refs/remotes/origin/" + b, SourceOriginBranch}} {
-		sha, found, err := r.git.Commit(ctx, ref.name)
+	var t target
+	var warnings []string
+	sha, found, err := r.git.Commit(ctx, "refs/heads/"+b)
+	if err != nil {
+		return target{}, nil, err
+	}
+	if found {
+		t = target{sha: sha, local: true, echo: StartEcho{Ref: "refs/heads/" + b, SHA: sha, Source: SourceBranch}}
+	} else {
+		sha, found, offline, err := originBranch(ctx, r.git, b, fetch)
 		if err != nil {
 			return target{}, nil, err
 		}
 		if !found {
-			continue
+			start, warnings, err := r.resolveStart(ctx, req.From, fetch)
+			if err != nil {
+				return target{}, nil, err
+			}
+			echo := start.Echo()
+			return target{sha: echo.SHA, echo: echo}, warnings, nil
 		}
-		t := target{sha: sha, local: ref.source == SourceBranch, echo: StartEcho{Ref: ref.name, SHA: sha, Source: ref.source}}
-		if req.From == "" {
-			return t, nil, nil
+		t = target{sha: sha, echo: StartEcho{Ref: "refs/remotes/origin/" + b, SHA: sha, Source: SourceOriginBranch}}
+		if offline != "" {
+			warnings = append(warnings, WarnStaleBase)
 		}
-		ex, err := r.sameStart(ctx, req.From, ref.name, sha)
-		if err != nil {
+		if _, local, err := r.git.Commit(ctx, sha); err != nil {
 			return target{}, nil, err
+		} else if !local {
+			warnings = append(warnings, "dry run: origin's "+b+" is at "+short(sha)+", which is not fetched; the submodule plan cannot read it")
 		}
-		t.echo = ex.Echo()
-		return t, nil, nil
 	}
-	start, warnings, err := r.resolveStart(ctx, req.From, fetch)
+	if req.From == "" {
+		return t, warnings, nil
+	}
+	ex, err := r.sameStart(ctx, req.From, t.echo.Ref, t.sha)
 	if err != nil {
 		return target{}, nil, err
 	}
-	echo := start.Echo()
-	return target{sha: echo.SHA, echo: echo}, warnings, nil
+	t.echo = ex.Echo()
+	return t, warnings, nil
+}
+
+// originBranch is where origin's branch b is, for the repository g reads:
+// asked of origin (ls-remote) and, with fetch, fetched into
+// refs/remotes/origin/b. found is false when origin answers without b.
+// When origin does not answer, the local refs/remotes/origin/b stands in
+// and offline says why; a refused login or a deadline is an error.
+func originBranch(ctx context.Context, g gitx.Runner, b string, fetch bool) (sha string, found bool, offline string, err error) {
+	sha, found, err = g.RemoteBranch(ctx, b)
+	if err != nil {
+		if ctx.Err() != nil || isCode(err, envelope.CodeRemoteAuth) {
+			return "", false, "", err
+		}
+		sha, found, lerr := g.Commit(ctx, "refs/remotes/origin/"+b)
+		return sha, found, envelope.As(err).Message, lerr
+	}
+	if !found || !fetch {
+		return sha, found, "", nil
+	}
+	if err := g.FetchBranch(ctx, b); err != nil {
+		return "", false, "", err
+	}
+	if _, ok, err := g.Commit(ctx, sha); err != nil || ok {
+		return sha, ok, "", err
+	}
+	// The configured refspec does not cover b (a single-branch clone).
+	if err := g.FetchObject(ctx, "origin", sha); err != nil {
+		return "", false, "", err
+	}
+	return sha, true, "", nil
 }
 
 // sameStart refuses --from when the branch the slot takes (ref, at tip)

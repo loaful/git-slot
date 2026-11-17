@@ -118,11 +118,67 @@ func (r Runner) changes(ctx context.Context, untracked string) ([]string, error)
 // Stranded reports whether commit sha has history no branch, tag, or
 // remote-tracking ref reaches: work that only a detached HEAD keeps.
 func (r Runner) Stranded(ctx context.Context, sha string) (bool, error) {
-	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--branches", "--tags", "--remotes"))
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--branches", "--tags", "--remotes", originTagsGlob))
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// Unpublished reports whether commit sha has history no remote-tracking
+// ref reaches: work that exists only in this repository.
+func (r Runner) Unpublished(ctx context.Context, sha string) (bool, error) {
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes", originTagsGlob))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// StoredRef is one ref of a repository: its name, the object it names
+// (a tag object for an annotated tag), and the commit it peels to ("" when
+// it names no commit: a tag of a tree or a blob).
+type StoredRef struct{ Name, Object, Commit string }
+
+// refsFormat prints, NUL-separated, a ref's name, its object's type and id,
+// and for a tag the type and id of the object it peels to.
+const refsFormat = "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)"
+
+// Refs lists every ref (branches, tags, remote-tracking refs, notes,
+// stash, and any other namespace), each peeled to the commit it names.
+func (r Runner) Refs(ctx context.Context) ([]StoredRef, error) {
+	out, err := r.Run(ctx, newCmd("for-each-ref", refsFormat))
+	if err != nil {
+		return nil, err
+	}
+	var refs []StoredRef
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Split(line, "\x00")
+		if len(f) != 5 {
+			continue
+		}
+		ref := StoredRef{Name: f[0], Object: f[2]}
+		switch {
+		case f[1] == "commit":
+			ref.Commit = f[2]
+		case f[3] == "commit":
+			ref.Commit = f[4]
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// IndexMatchesHead reports whether the index records exactly HEAD's tree:
+// nothing is staged (diff-index exits 1 when something is). The "--" keeps
+// HEAD a revision where a file named HEAD sits in the worktree (a module
+// store read through InGitDir is its own worktree).
+func (r Runner) IndexMatchesHead(ctx context.Context) (bool, error) {
+	_, status, err := r.exec(ctx, newCmd("diff-index", "--cached", "--quiet", "HEAD", "--"))
+	if status == 1 {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // UnpushedLimit bounds the commits Unpushed lists.
@@ -224,11 +280,71 @@ func (r Runner) RemoteHead(ctx context.Context) (branch, sha string, err error) 
 	return branch, sha, nil
 }
 
+// RemoteBranch asks origin where its branch is (read-only). found is false
+// when origin answers without it.
+func (r Runner) RemoteBranch(ctx context.Context, branch string) (sha string, found bool, err error) {
+	ref := "refs/heads/" + branch
+	out, err := r.Run(ctx, newCmd("ls-remote", "origin", ref))
+	if err != nil {
+		return "", false, err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		oid, name, _ := strings.Cut(line, "\t")
+		if name == ref && IsFullOID(oid) {
+			return oid, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // FetchBranch fetches origin's branch, updating its remote-tracking ref
 // through the configured refspec.
 func (r Runner) FetchBranch(ctx context.Context, branch string) error {
 	_, err := r.Run(ctx, newCmd("fetch", "--quiet", "origin", branch))
 	return err
+}
+
+// The refspecs FetchOrigin fetches: every branch of origin into
+// refs/remotes/origin/*, and every tag into OriginTagsNS, a namespace only
+// git-slot writes. It is not under refs/remotes, where a remote the user
+// named origin-tags would keep its tracking refs, nor refs/tags, which
+// would read as this repository's own tags; the forced update reaches no
+// ref outside it.
+const (
+	OriginBranches = "+refs/heads/*:refs/remotes/origin/*"
+	OriginTagsNS   = "refs/git-slot/origin-tags/"
+	OriginTags     = "+refs/tags/*:" + OriginTagsNS + "*"
+	originTagsGlob = "--glob=" + OriginTagsNS + "*"
+)
+
+// FetchOrigin fetches origin's branches and tags into remote-tracking refs:
+// what proves that origin has a commit (OriginHas).
+func (r Runner) FetchOrigin(ctx context.Context) error {
+	_, err := r.Run(ctx, newCmd("fetch", "--quiet", "--no-tags", "origin", OriginBranches, OriginTags))
+	return err
+}
+
+// OriginHas reports whether a branch or a tag origin had at the last
+// FetchOrigin reaches commit sha.
+func (r Runner) OriginHas(ctx context.Context, sha string) (bool, error) {
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes=origin", originTagsGlob))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "", nil
+}
+
+// ObjectID resolves a full ref name to the object it names, unpeeled (a tag
+// object for an annotated tag). found is false when the ref does not exist.
+func (r Runner) ObjectID(ctx context.Context, ref string) (oid string, found bool, err error) {
+	out, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", ref))
+	if status == 1 {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(string(out)), true, nil
 }
 
 // LocalRemoteHead reads the local refs/remotes/origin/HEAD without the
@@ -298,7 +414,8 @@ func (r Runner) Detach(ctx context.Context, sha string) error {
 	return err
 }
 
-// RestoreTracked builds `git restore --source=HEAD --staged --worktree -- .`:
+// RestoreTracked builds
+// `git restore --source=HEAD --staged --worktree --no-recurse-submodules -- .`:
 // every tracked path, staged and in the worktree, back to HEAD. It discards
 // work, so it runs only With(AllowDiscard).
 func RestoreTracked() Cmd { return newCmd("restore", discardRestore...) }

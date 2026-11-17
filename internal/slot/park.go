@@ -56,7 +56,8 @@ type ParkPlan struct {
 	Slot   int    `json:"slot"`
 	SlotID string `json:"slot_id"`
 	Path   string `json:"path"`
-	// State is the state park found: free (nothing to do) or attached.
+	// State is the state park found: free (nothing to do), attached, or
+	// broken (an abandon of a slot whose only problems are anchor rules).
 	State Kind `json:"state"`
 	// Branch is the parent's branch; "" when the user detached HEAD.
 	Branch         string  `json:"branch"`
@@ -88,9 +89,9 @@ type ParkMember struct {
 	// Delivered is how its work reached origin (reachable or squash); ""
 	// when it did not.
 	Delivered string `json:"delivered"`
-	// Unpushed are its commits on neither an origin ref nor its target (for
-	// an orphan: the commit the parent's tip records for it),
-	// newest first, at most gitx.UnpushedLimit (Truncated: there are
+	// Unpushed are its commits that no origin ref reaches and that are not
+	// in its target's history (counted only when origin has the target; an
+	// orphan has none), newest first, at most gitx.UnpushedLimit (Truncated: there are
 	// more). An abandon drops them.
 	Unpushed  []string `json:"unpushed"`
 	Truncated bool     `json:"truncated"`
@@ -115,14 +116,17 @@ type parkMember struct {
 	sub         *sub
 	branch, tip string
 	target      string
-	// base is the history counted as delivered (B): target, or for an
-	// orphan the commit its container's current HEAD records for it, which
-	// the container's own delivery covers.
+	// base is the history counted as delivered (B): the parent's R', or a
+	// submodule's target once an origin ref of that submodule is proven to
+	// reach it. An orphan has none: origin refs alone judge it.
 	base   string
 	orphan bool
 	// unresolved says why target's history is not in the member's store
 	// (a dry run fetches nothing); delivery is then judged without it.
 	unresolved string
+	// unproven says why a submodule's target is not counted as delivered:
+	// no origin ref of that submodule reaches it.
+	unproven string
 	// keep are its orphan dirs (member-relative), which a discard keeps.
 	keep []string
 }
@@ -140,7 +144,7 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	if loc.Slot == 0 {
 		return ParkResult{}, nil, mainWorktree(r.Main)
 	}
-	held, err := r.locks.Slot(ctx, loc.Slot, req.Wait)
+	held, err := r.lockPool(req.DryRun).Slot(ctx, loc.Slot, req.Wait)
 	if err != nil {
 		return ParkResult{}, nil, err
 	}
@@ -172,6 +176,16 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		return ParkResult{ParkPlan: plan, DryRun: req.DryRun, Head: v.Head}, nil, nil
 	case Attached:
 		attached = v
+	case Broken:
+		// An abandon stays the way out of a slot that holds its branch but
+		// breaks only the anchor rules (a submodule commit amended after the
+		// parent recorded it, a default-branch upstream): it drops that work
+		// anyway. A deliver still refuses.
+		if !req.Discard || v.Branch == "" || !onlyAnchorProblems(v.Problems) {
+			return ParkResult{}, nil, notFree(s, st)
+		}
+		op, _ := operation(s.adminDir)
+		attached = Attached{Branch: v.Branch, Head: v.Head, Op: op}
 	default:
 		return ParkResult{}, nil, notFree(s, st)
 	}
@@ -202,11 +216,27 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	if req.DryRun {
 		return res, warnings, nil
 	}
-	if err := r.applyPark(ctx, s, plan, members); err != nil {
+	kept, err := r.applyPark(ctx, s, plan, members)
+	if err != nil && envelope.As(err).ExitStatus() != envelope.ExitIncomplete {
 		return ParkResult{}, nil, err
 	}
+	// Released (an exit-7 error says a branch stayed): the result stands.
 	res.Head = start.SHA
-	return res, warnings, nil
+	if len(kept) > 0 {
+		warnings = append(warnings, "kept "+strings.Join(kept, ", ")+": ignored before the abandon restored the tracked ignore rules, which do not ignore them; ls shows them as changes until you move or delete them")
+	}
+	return res, warnings, err
+}
+
+// onlyAnchorProblems: every problem breaks only the anchor rules of an
+// attached slot, none says a member is missing, elsewhere, or mid-clone.
+func onlyAnchorProblems(ps []Problem) bool {
+	for _, p := range ps {
+		if p.Code != ProblemGitlinkNotInBranch && p.Code != ProblemUpstreamDefault {
+			return false
+		}
+	}
+	return len(ps) > 0
 }
 
 func gate(req ParkRequest, plan ParkPlan, refusal error) error {
@@ -258,8 +288,10 @@ func (r *Repo) releaseTarget(ctx context.Context, dry bool) (StartEcho, []string
 // parkMembers lists the slot's members, parent first and every submodule
 // before its own, each with its release target: R' for the parent, and
 // for a submodule the commit its container's target records (fetched into
-// its store when missing and fetch is set). A submodule the container's
-// target no longer declares is an orphan, released at its own tip.
+// its store when missing and fetch is set). With fetch, each submodule's
+// origin branches are fetched first, so its remote-tracking refs say what
+// origin has. A submodule the container's target no longer declares is an
+// orphan, released at its own tip.
 func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch bool) ([]*parkMember, error) {
 	pg := r.git.In(s.Path)
 	on, head, err := pg.HeadBranch(ctx)
@@ -289,9 +321,15 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 		m := &parkMember{rel: sm.rel, dir: sm.dir, gitDir: gitDir, git: sm.git, sub: sm, branch: on, tip: head}
 		members = append(members, m)
 		frames[m] = sm.frameOf()
+		offline := ""
+		if fetch {
+			if offline, err = sm.fetchOrigin(ctx); err != nil {
+				return nil, err
+			}
+		}
 		switch {
 		case cont.orphan:
-			m.orphan, m.target, m.base = true, head, sm.gitlink
+			m.orphan, m.target = true, head
 			continue
 		case cont.unresolved != "":
 			m.unresolved = cont.unresolved
@@ -311,23 +349,34 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 		}
 		g, declared := decl[relIn(frames[cont], sm)]
 		if !declared {
-			m.orphan, m.target, m.base = true, head, sm.gitlink
+			m.orphan, m.target = true, head
 			continue
 		}
-		m.target, m.base = g, g
+		m.target = g
 		if !fetch {
 			if _, found, err := sm.git.Commit(ctx, g); err != nil || !found {
 				m.unresolved = "a dry run does not fetch " + short(g) + ", the commit R' records for " + sm.rel
 				if err != nil {
 					return nil, err
 				}
+				continue
 			}
-			continue
-		}
-		if err := sm.ensureCommit(ctx, g, nil); err != nil {
+		} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
 			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: origin's default branch records %s, which neither this slot, slot 0, nor its origin has", sm.rel, short(g)).
 				WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
 		}
+		delivered, err := sm.onOrigin(ctx, g)
+		if err != nil {
+			return nil, err
+		}
+		if !delivered {
+			m.unproven = "origin's default branch records " + short(g) + " for " + sm.rel + ", which no origin ref of " + sm.rel + " reaches (was the parent pushed without the submodule?)"
+			if offline != "" {
+				m.unproven += "; fetching its origin failed: " + offline
+			}
+			continue
+		}
+		m.base = g
 	}
 	return members, nil
 }
@@ -400,10 +449,18 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 				pm.Delivered = DeliveredSquash
 			}
 		}
+		if m.unresolved != "" || m.unproven != "" {
+			// Released at a target origin is not proven to have: delivering
+			// would strand the slot on it, however published the tip is.
+			pm.Delivered = ""
+		}
 		if pm.Delivered == "" {
 			u := map[string]any{"member": m.rel, "branch": m.branch, "tip": m.tip, "unpushed": pm.Unpushed, "truncated": truncated}
-			if m.unresolved != "" {
+			switch {
+			case m.unresolved != "":
 				u["reason"] = m.unresolved
+			case m.unproven != "":
+				u["reason"] = m.unproven
 			}
 			undelivered = append(undelivered, u)
 		}
@@ -474,27 +531,34 @@ func slotRel(memberRel, p string) string {
 // detached at its target, deepest first, and the parent at R', switching
 // back what moved when one fails. Then each member's branch is deleted
 // while it still points at the planned tip, and the slot is marked free
-// last. A process that dies midway (no rollback runs) leaves: before the
+// last; a branch that moved after the plan checked it is kept, and the
+// error says so with exit 7 (the slot is released). A process that dies midway (no rollback runs) leaves: before the
 // parent moved, Broken (submodule_detached), whose fix is `assign <b>`
 // then park again; after it moved, Attached{DetachedByUser}, which a rerun
 // releases but whose branches it no longer knows, so they stay (nothing is
-// lost either way).
-func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) error {
+// lost either way). kept are the slot paths an abandon left as changes:
+// files that were ignored until it restored the tracked ignore rules.
+func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) (kept []string, err error) {
 	discarded := plan.Outcome == OutcomeAbandon
 	if discarded {
 		for i := len(members) - 1; i >= 0; i-- {
-			if err := members[i].discard(ctx); err != nil {
+			left, err := members[i].discard(ctx)
+			if err != nil {
 				// Some of the discard may have run; say so.
-				return changed(err)
+				return nil, changed(err)
+			}
+			for _, p := range left {
+				kept = append(kept, slotRel(members[i].rel, p))
 			}
 		}
+		sort.Strings(kept)
 	}
 	var steps []*step
 	for _, m := range members[1:] {
 		steps = append(steps, &step{rel: m.rel, dir: m.dir, git: m.git, action: ActionDetached, branch: m.branch, at: m.target, prevBranch: m.branch, prevHead: m.tip})
 	}
 	parentM := members[0]
-	err := r.apply(ctx, steps, func() error {
+	err = r.apply(ctx, steps, func() error {
 		if err := r.inject(ctx, "apply", "."); err != nil {
 			return err
 		}
@@ -504,7 +568,7 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		if discarded {
 			err = changed(err)
 		}
-		return err
+		return nil, err
 	}
 	var failed []any
 	var first error
@@ -519,36 +583,44 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		}
 	}
 	if err := writeMark(s.adminDir, MarkFree); err != nil {
-		return changed(err)
+		return nil, changed(err)
 	}
 	if first != nil {
-		return envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
-			WithDetails(map[string]any{"kept": failed}).MarkChanged()
+		// The slot is free; only the branches that moved are left (exit 7).
+		return kept, envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
+			WithDetails(map[string]any{"kept": failed}).MarkChanged().WithExit(envelope.ExitIncomplete)
 	}
-	return nil
+	return kept, nil
 }
 
-// discard drops the member's changes: tracked paths back to HEAD (index
-// and worktree), untracked files and directories removed, ignored files
-// and its orphan dirs kept.
-func (m *parkMember) discard(ctx context.Context) error {
+// discard drops the member's changes: untracked files and directories
+// removed, then tracked paths back to HEAD (index and worktree); ignored
+// files and its orphan dirs are kept. The clean runs first, under the
+// ignore rules the plan was made with, so it deletes exactly the untracked
+// paths the plan lists; restoring a tracked .gitignore afterwards may stop
+// ignoring a file, which stays (I3) and is returned in left.
+func (m *parkMember) discard(ctx context.Context) (left []string, err error) {
+	clean, err := gitx.CleanUntracked(m.keep...)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.git.Run(ctx, clean.With(gitx.AllowDiscard)); err != nil {
+		return nil, err
+	}
 	tracked, err := m.tracksAnything(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// restore's "." matches nothing (and fails) when neither HEAD nor the
 	// index lists a path; there is nothing tracked to restore then.
-	if tracked {
-		if _, err := m.git.Run(ctx, gitx.RestoreTracked().With(gitx.AllowDiscard)); err != nil {
-			return err
-		}
+	if !tracked {
+		return nil, nil
 	}
-	clean, err := gitx.CleanUntracked(m.keep...)
-	if err != nil {
-		return err
+	if _, err := m.git.Run(ctx, gitx.RestoreTracked().With(gitx.AllowDiscard)); err != nil {
+		return nil, err
 	}
-	_, err = m.git.Run(ctx, clean.With(gitx.AllowDiscard))
-	return err
+	changes, _, err := memberChanges(ctx, m.git, m.gitDir)
+	return changes, err
 }
 
 // tracksAnything: HEAD's tree or the index lists a path.

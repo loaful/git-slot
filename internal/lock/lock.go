@@ -45,6 +45,8 @@ const (
 // per Pool value, so a command uses exactly one.
 type Pool struct {
 	dir string
+	// readOnly: taking a lock creates nothing (OpenReadOnly).
+	readOnly bool
 
 	// mu guards the two reservations. Each is taken under mu before the
 	// blocking flock and undone if the flock fails, so the order check and
@@ -62,9 +64,23 @@ func Open(commonDir string) *Pool {
 	return &Pool{dir: filepath.Join(commonDir, "git-slot", "locks")}
 }
 
+// OpenReadOnly is Open for a command that only previews (a dry run): its
+// locks are the same flocks, but taking one creates neither the lock file
+// nor its directory. A lock file that does not exist was never taken (a
+// holder creates it first), so it is granted without a descriptor. A holder
+// that creates it right after that check is not excluded; a preview writes
+// nothing, so at worst it shows a state that has just changed.
+func OpenReadOnly(commonDir string) *Pool {
+	p := Open(commonDir)
+	p.readOnly = true
+	return p
+}
+
 // Slot is a held slot-NN.lock.
 type Slot struct {
 	n int
+	// f is the locked descriptor; nil for a read-only lock whose file does
+	// not exist.
 	f *os.File
 	p *Pool
 
@@ -80,7 +96,9 @@ func (s *Slot) Release() error {
 	var err error
 	s.once.Do(func() {
 		s.released.Store(true)
-		err = s.f.Close()
+		if s.f != nil {
+			err = s.f.Close()
+		}
 		s.p.mu.Lock()
 		s.p.slotsHeld--
 		s.p.mu.Unlock()
@@ -138,7 +156,7 @@ func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Clai
 	p.poolHeld = true
 	p.mu.Unlock()
 
-	pf, err := acquire(ctx, filepath.Join(p.dir, "pool.lock"), wait, pollInterval)
+	pf, err := p.acquire(ctx, filepath.Join(p.dir, "pool.lock"), wait, pollInterval)
 	if err != nil {
 		p.setPoolHeld(false)
 		return nil, err
@@ -147,7 +165,7 @@ func (p *Pool) Select(ctx context.Context, wait time.Duration, choose func(*Clai
 	defer func() {
 		c.done = true
 		p.setPoolHeld(false)
-		if closeErr := pf.Close(); closeErr != nil && err == nil {
+		if closeErr := closeFile(pf); closeErr != nil && err == nil {
 			chosen, err = nil, envelope.New(envelope.CodeInternal, "release pool.lock: %v", closeErr)
 		}
 		for _, s := range c.claimed {
@@ -256,7 +274,7 @@ func (p *Pool) take(ctx context.Context, n int, wait, poll time.Duration) (*Slot
 	err := checkSlot(n)
 	var f *os.File
 	if err == nil {
-		f, err = acquire(ctx, p.slotPath(n), wait, poll)
+		f, err = p.acquire(ctx, p.slotPath(n), wait, poll)
 	}
 	if err != nil {
 		p.mu.Lock()
@@ -305,7 +323,27 @@ func Dir(ctx context.Context, dir string, wait time.Duration) (release func() er
 	return f.Close, nil
 }
 
-// acquire opens path and polls its flock (poll).
+// acquire is the package acquire for a writable Pool. A read-only Pool
+// opens only an existing file, and returns nil for one that does not exist.
+func (p *Pool) acquire(ctx context.Context, path string, wait, interval time.Duration) (*os.File, error) {
+	if !p.readOnly {
+		return acquire(ctx, path, wait, interval)
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "open lock %s: %v", path, err)
+	}
+	if err := poll(ctx, f, path, wait, interval); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// acquire opens path, creating it and its directory, and polls its flock
+// (poll).
 func acquire(ctx context.Context, path string, wait, interval time.Duration) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "create lock dir: %v", err)
@@ -318,6 +356,13 @@ func acquire(ctx context.Context, path string, wait, interval time.Duration) (*o
 		return nil, err
 	}
 	return f, nil
+}
+
+func closeFile(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	return f.Close()
 }
 
 // poll tries a non-blocking exclusive flock on f every interval until it

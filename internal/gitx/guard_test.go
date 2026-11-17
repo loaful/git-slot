@@ -53,6 +53,8 @@ var forbidden = []string{
 	"status", "status --porcelain=v1", "status --porcelain=v1 -z --untracked-files=normal path",
 	"status --porcelain=v1 -z --untracked-files=normal --ignored", "status --porcelain=v2 -z --untracked-files=normal",
 	"rev-list HEAD", "rev-list --max-count=1 HEAD --not --branches --tags --remotes",
+	"diff-index --cached --quiet HEAD -- src", "diff-index --cached --quiet HEAD", "fetch --quiet --no-tags origin +refs/heads/*:refs/heads/*",
+	"fetch --quiet --no-tags origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/remotes/origin-tags/*", "rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --glob=refs/heads/*",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --all",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes --reflog",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags",
@@ -94,7 +96,7 @@ func TestForbiddenArgvRefused(t *testing.T) {
 // discardForms are the only argv forms that discard work; each passes only
 // with AllowDiscard.
 var discardForms = []string{
-	"restore --source=HEAD --staged --worktree -- .",
+	"restore --source=HEAD --staged --worktree --no-recurse-submodules -- .",
 	"clean -fd",
 	"clean -fd -e /orphan/",
 	"clean -fd -e /a/b/ -e /c/",
@@ -141,8 +143,14 @@ var safeNeighbours = []string{
 	"ls-remote --symref origin HEAD",
 	"fetch --quiet origin main",
 	"fetch --quiet origin release/2.0",
+	"fetch --quiet --no-tags origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/git-slot/origin-tags/*",
+	"for-each-ref --format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+	"diff-index --cached --quiet HEAD --",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --remotes=origin --glob=refs/git-slot/origin-tags/*",
+	"ls-remote origin refs/heads/feat/login",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --remotes --glob=refs/git-slot/origin-tags/*",
 	"status --porcelain=v1 -z --untracked-files=normal",
-	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes --glob=refs/git-slot/origin-tags/*",
 	"rev-parse --verify --quiet --symbolic-full-name refs/remotes/origin/HEAD",
 	"branch --list --format=%(upstream) b",
 	"switch --quiet --no-guess b",

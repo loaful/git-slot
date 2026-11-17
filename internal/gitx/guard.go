@@ -19,7 +19,8 @@ import (
 type Capability uint8
 
 // AllowDiscard admits exactly the two discard forms of `park --discard`:
-// `restore --source=HEAD --staged --worktree -- .` and `clean -fd [-e <p>]...`.
+// `restore --source=HEAD --staged --worktree --no-recurse-submodules -- .` and
+// `clean -fd [-e <p>]...`.
 const AllowDiscard Capability = 1
 
 // Cmd is one git invocation: a subcommand and its arguments. It has no slot
@@ -60,6 +61,9 @@ type rule struct {
 	subs map[string]rule
 	// maxPos bounds positionals (-1: unbounded).
 	maxPos int
+	// endOfRevs admits a trailing "--" with nothing after it: it keeps a
+	// revision such as HEAD from being read as a path, and names no path.
+	endOfRevs bool
 	// check validates the parsed command as a whole.
 	check func(p parsed) error
 }
@@ -177,9 +181,11 @@ var rules = map[string]rule{
 		check: oneOf(exactly("--porcelain=v1", "-z", "--untracked-files=normal"), exactly("--porcelain=v1", "-z", "--untracked-files=all")),
 	},
 	"rev-list": {
-		long: flags("max-count=", "not", "branches", "tags"), inline: map[string]bool{"remotes": true}, maxPos: 2,
+		long: flags("max-count=", "not", "branches", "tags"), inline: map[string]bool{"remotes": true, "glob": true}, maxPos: 2,
 		check: oneOf(
-			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
+			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes", originTagsGlob),
+			exactly("--max-count=1", argOID, "--not", "--remotes", originTagsGlob),
+			exactly("--max-count=1", argOID, "--not", "--remotes=origin", originTagsGlob),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
 			exactly(argOID, "--not", argOID),
@@ -187,11 +193,11 @@ var rules = map[string]rule{
 	},
 	"ls-remote": {
 		long: flags("symref"), maxPos: 2,
-		check: exactly("--symref", "origin", "HEAD"),
+		check: oneOf(exactly("--symref", "origin", "HEAD"), exactly("origin", argHeadRef)),
 	},
 	"fetch": {
-		long: flags("quiet"), maxPos: 2,
-		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID)),
+		long: flags("quiet", "no-tags"), maxPos: 4,
+		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID), exactly("--quiet", "--no-tags", "origin", OriginBranches, OriginTags)),
 	},
 	"config": {
 		long: flags("null", "list", "blob="), maxPos: 0,
@@ -210,6 +216,14 @@ var rules = map[string]rule{
 			}
 			return nil
 		},
+	},
+	"for-each-ref": {
+		long: flags("format="), maxPos: 0,
+		check: exactly(refsFormat),
+	},
+	"diff-index": {
+		long: flags("cached", "quiet"), maxPos: 1, endOfRevs: true,
+		check: exactly("--cached", "--quiet", "HEAD", "--"),
 	},
 	"ls-files": {
 		short: shorts("z"), maxPos: 0,
@@ -272,6 +286,8 @@ var rules = map[string]rule{
 const (
 	argOID    = "<oid>"
 	argBranch = "<branch>"
+	// argHeadRef is refs/heads/<branch>.
+	argHeadRef = "refs/heads/<branch>"
 	// argSource is origin or an absolute path to a local repository.
 	argSource = "<source>"
 	// argURL is a remote URL: no leading "-", no control characters.
@@ -339,6 +355,9 @@ func exactly(form ...string) func(parsed) error {
 				ok = IsFullOID(a)
 			case argBranch:
 				ok = sanitize.Check(sanitize.Branch, a) == ""
+			case argHeadRef:
+				b, isHead := strings.CutPrefix(a, "refs/heads/")
+				ok = isHead && sanitize.Check(sanitize.Branch, b) == ""
 			case argSource:
 				ok = a == "origin" || (filepath.IsAbs(a) && filepath.Clean(a) == a && relPath(a[1:]) == nil)
 			case argURL:
@@ -455,6 +474,8 @@ func parse(c Cmd, r rule) (parsed, error) {
 	for i := 0; i < len(c.args); i++ {
 		a := c.args[i]
 		switch {
+		case a == "--" && r.endOfRevs && i == len(c.args)-1:
+			continue
 		case a == "--":
 			return refuse(`"--" pathspecs are not allowed for git %s`, c.sub)
 		case strings.HasPrefix(a, "--"):
@@ -593,8 +614,10 @@ func isKeepPattern(p string) bool {
 }
 
 // discardRestore is the one restore form: reset index and worktree of every
-// tracked path to HEAD.
-var discardRestore = []string{"--source=HEAD", "--staged", "--worktree", "--", "."}
+// tracked path to HEAD. It never recurses into submodules, whatever
+// submodule.recurse says: park discards each submodule on its own, and an
+// uninitialized one has nothing to restore.
+var discardRestore = []string{"--source=HEAD", "--staged", "--worktree", "--no-recurse-submodules", "--", "."}
 
 // checkDiscard admits restore and clean only in their exact discard forms,
 // and only with AllowDiscard. clean never takes -x/-X (ignored files are the
@@ -603,7 +626,7 @@ func checkDiscard(c Cmd) error {
 	form := ""
 	switch c.sub {
 	case "restore":
-		form = "restore --source=HEAD --staged --worktree -- ."
+		form = "restore --source=HEAD --staged --worktree --no-recurse-submodules -- ."
 		if strings.Join(c.args, "\x00") != strings.Join(discardRestore, "\x00") {
 			return fmt.Errorf("git %s refused: the only allowed restore is `git %s`", strings.Join(c.Argv(), " "), form)
 		}

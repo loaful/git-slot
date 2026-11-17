@@ -84,8 +84,9 @@ type plan struct {
 //
 // It changes nothing: every member must be clean with no operation in
 // progress, and a submodule HEAD is only ever moved from its current
-// gitlink (where nothing can be stranded) or from b itself. Others are
-// left as they are and reported unanchored. Objects a gitlink needs are
+// gitlink (where nothing can be stranded) or from a branch (which keeps
+// its commits); a submodule detached elsewhere is refused, and one already
+// on b must contain G (anchor_conflict otherwise). Objects a gitlink needs are
 // fetched, which no ref or worktree sees.
 //
 // dry plans without materializing or fetching: a submodule not yet in the
@@ -111,7 +112,10 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dr
 			}
 		}
 		for _, d := range decl {
-			sm := r.subOf(f, d)
+			sm, err := r.subOf(f, d)
+			if err != nil {
+				return err
+			}
 			row := SubmoduleResult{Path: sm.rel, Name: sm.name}
 			if !d.active {
 				row.State = SubInactive
@@ -192,26 +196,30 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 	}
 	st := &step{rel: sm.rel, dir: sm.dir, git: sm.git, branch: branch, prevBranch: on, prevHead: head}
 	if !fresh && on == branch {
-		// Already anchored: nothing moves, so neither ancestry nor
-		// cleanliness matters; only the upstream is repaired.
+		// Already on b: nothing moves, so cleanliness does not matter, but
+		// b must contain G (I1); only the upstream is repaired.
 		st.action, st.at = ActionNone, head
-		if how != MatPresent {
-			return st, "", nil
+		why, err := r.branchHasGitlink(ctx, sm, q, head, branch, dry)
+		if err != nil || how != MatPresent {
+			return st, why, err
 		}
 		ps, err := sm.upstreamProblem(ctx, branch)
 		st.stripUpstream = len(ps) > 0
-		return st, "", err
+		return st, why, err
 	}
-	if !fresh && containerHead != "" {
+	if !fresh && on == "" && containerHead != "" {
+		// A detached HEAD moves only from the commit its container records,
+		// where nothing is stranded. On another branch it may move: that
+		// branch keeps its commits.
 		cur, err := r.gitAt(f.read).Gitlinks(ctx, containerHead, []string{relIn(f, sm)})
 		if err != nil {
 			return nil, "", err
 		}
-		switch {
-		case on != "":
-			return nil, "on branch " + on + "; switch it to " + branch + " yourself", nil
-		case head != cur[relIn(f, sm)]:
-			return nil, "detached at " + short(head) + ", not at the commit its parent records; name that commit before switching it to " + branch, nil
+		if head != cur[relIn(f, sm)] {
+			return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s is detached at %s, not at the commit its parent records; switching it to %s could strand that commit", sm.rel, short(head), branch).
+				WithHint("name that commit (git branch) or switch the submodule back to the recorded commit, then assign again").
+				WithNextAction(sanitize.Command("git", "-C", sm.dir, "status")).
+				WithDetails(map[string]any{"member": sm.rel, "head": head, "gitlink": cur[relIn(f, sm)]})
 		}
 	}
 	if how == MatPresent {
@@ -220,21 +228,23 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		}
 	}
 	if fresh {
-		// A new clone has no local branch; origin/b, when origin has it,
-		// is known only after a clone of origin.
+		// A new clone has no local branch: it is created at G unless
+		// origin has b, which only the clone can weigh against G.
 		st.action, st.at = ActionCreated, sm.gitlink
 		if how == MatCloneOrigin {
 			return st, "planned before cloning: origin/" + branch + " is checked once origin is cloned", nil
 		}
+		if _, found, _, err := originBranch(ctx, sm.git.InGitDir(sm.seed), branch, false); err != nil || found {
+			return st, "planned before cloning: origin/" + branch + " exists and is weighed against " + short(sm.gitlink) + " once cloned", err
+		}
 		return st, "", nil
 	}
 	g := sm.gitlink
+	hasG := true
 	if dry {
-		if _, found, err := q.Commit(ctx, g); err != nil || !found {
-			if err == nil {
-				err = r.decideWithoutG(ctx, q, st, branch, g)
-			}
-			return st, "planned before fetching " + short(g) + ": the ancestry of " + branch + " is checked after the fetch", err
+		var err error
+		if _, hasG, err = q.Commit(ctx, g); err != nil {
+			return nil, "", err
 		}
 	} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
 		return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s: its parent records %s, which neither this slot, slot 0, nor origin has", sm.rel, short(g)).
@@ -246,11 +256,20 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 	}
 	t, hasT := local, hasLocal
 	if !hasT {
-		if t, hasT, err = q.Commit(ctx, "refs/remotes/origin/"+branch); err != nil {
+		if t, hasT, _, err = originBranch(ctx, q, branch, !dry); err != nil {
 			return nil, "", err
 		}
 	}
+	if hasT && dry {
+		if _, found, err := q.Commit(ctx, t); err != nil || !found || !hasG {
+			// The action waits for the fetch.
+			return st, "planned before fetching " + short(g) + " and " + short(t) + ": the ancestry of " + branch + " is checked after the fetch", err
+		}
+	}
 	switch {
+	case !hasT && !hasG:
+		st.action, st.at = ActionCreated, g
+		return st, "planned before fetching " + short(g) + ": the ancestry of " + branch + " is checked after the fetch", nil
 	case !hasT:
 		st.action, st.at = ActionCreated, g
 	default:
@@ -293,16 +312,39 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 	return st, "", nil
 }
 
-// decideWithoutG plans a dry run whose gitlink is not local yet: with no T
-// the branch is created at G; with a T the action waits for the fetch.
-func (r *Repo) decideWithoutG(ctx context.Context, q gitx.Runner, st *step, branch, g string) error {
-	for _, ref := range []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch} {
-		if _, found, err := q.Commit(ctx, ref); err != nil || found {
-			return err
+// branchHasGitlink checks that sm's branch b, checked out at head, contains
+// G, the commit its container records (I1). b is never moved while it is
+// checked out, so a b that lacks G is anchor_conflict: behind G (merge
+// --ff-only fixes it) or diverged. A dry run that does not have G yet says
+// so instead.
+func (r *Repo) branchHasGitlink(ctx context.Context, sm *sub, q gitx.Runner, head, branch string, dry bool) (string, error) {
+	g := sm.gitlink
+	if dry {
+		if _, found, err := q.Commit(ctx, g); err != nil || !found {
+			return "planned before fetching " + short(g) + ": whether " + branch + " contains it is checked after the fetch", err
 		}
+	} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
+		return "", envelope.New(envelope.CodePreconditionFailed, "submodule %s: its parent records %s, which neither this slot, slot 0, nor origin has", sm.rel, short(g)).
+			WithDetails(map[string]any{"member": sm.rel, "gitlink": g, "fetch_error": envelope.As(err)})
 	}
-	st.action, st.at = ActionCreated, g
-	return nil
+	in, err := q.IsAncestor(ctx, g, head)
+	if err != nil || in {
+		return "", err
+	}
+	behind, err := q.IsAncestor(ctx, head, g)
+	if err != nil {
+		return "", err
+	}
+	ref := "refs/heads/" + branch
+	e := envelope.New(envelope.CodeAnchorConflict, "submodule %s: %s (%s) and the commit its parent records (%s) have diverged", sm.rel, ref, short(head), short(g)).
+		WithHint("merge one into the other in the submodule, or record the submodule's branch tip in the parent, then assign again").
+		WithNextAction(sanitize.Command("git", "-C", sm.dir, "merge", g))
+	if behind {
+		e = envelope.New(envelope.CodeAnchorConflict, "submodule %s: %s (%s) is behind the commit its parent records (%s); git-slot does not move a checked-out branch", sm.rel, ref, short(head), short(g)).
+			WithHint("fast-forward the submodule's branch, then assign again").
+			WithNextAction(sanitize.Command("git", "-C", sm.dir, "merge", "--ff-only", g))
+	}
+	return "", e.WithDetails(map[string]any{"member": sm.rel, "ref": ref, "ref_sha": head, "gitlink": g, "behind": behind})
 }
 
 // relIn is sm's path inside its container f.
