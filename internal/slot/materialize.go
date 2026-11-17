@@ -252,6 +252,18 @@ func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan str
 		}
 		defer release()
 	}
+	// Fetching origin's branches leaves the commit under a remote-tracking
+	// ref, so this store itself proves origin has it (Free and park rely on
+	// that); a commit no branch of origin holds is then fetched by id.
+	offline, err := sm.fetchOrigin(ctx)
+	if err != nil {
+		return err
+	}
+	if offline == "" {
+		if _, found, err := sm.git.Commit(ctx, commit); err != nil || found {
+			return err
+		}
+	}
 	if err := sm.git.FetchObject(ctx, "origin", commit); err != nil {
 		return err
 	}
@@ -259,6 +271,44 @@ func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan str
 		return err
 	}
 	return envelope.New(envelope.CodeGitFailed, "submodule %s: origin sent no commit %s", sm.rel, commit)
+}
+
+// fetchOrigin fetches every branch of sm's origin into its store's
+// remote-tracking refs. offline says why it could not when origin did not
+// answer; a refused login or a deadline is an error.
+func (sm *sub) fetchOrigin(ctx context.Context) (offline string, err error) {
+	err = sm.git.FetchOrigin(ctx)
+	if err == nil {
+		return "", nil
+	}
+	if ctx.Err() != nil || isCode(err, envelope.CodeRemoteAuth) {
+		return "", err
+	}
+	return envelope.As(err).Message, nil
+}
+
+// onOrigin: an origin remote-tracking ref of sm's store, or of slot 0's
+// store of the same submodule, reaches commit, so origin has it. Nothing
+// else counts as delivered: a commit that only exists locally (in this
+// slot, or as an object fetched by id) does not.
+func (sm *sub) onOrigin(ctx context.Context, commit string) (bool, error) {
+	stores := []gitx.Runner{sm.git}
+	if isGitDir(sm.seed) {
+		stores = append(stores, sm.git.InGitDir(sm.seed))
+	}
+	for _, g := range stores {
+		if _, found, err := g.Commit(ctx, commit); err != nil || !found {
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		missing, _, err := g.Unpushed(ctx, commit, "")
+		if err != nil || len(missing) == 0 {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 // finishClone heals a clone that stopped before its checkout, wherever it

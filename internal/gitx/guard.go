@@ -180,6 +180,7 @@ var rules = map[string]rule{
 		long: flags("max-count=", "not", "branches", "tags"), inline: map[string]bool{"remotes": true}, maxPos: 2,
 		check: oneOf(
 			exactly("--max-count=1", argOID, "--not", "--branches", "--tags", "--remotes"),
+			exactly("--max-count=1", argOID, "--not", "--remotes"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
 			exactly(argOID, "--not", argOID),
@@ -190,8 +191,8 @@ var rules = map[string]rule{
 		check: exactly("--symref", "origin", "HEAD"),
 	},
 	"fetch": {
-		long: flags("quiet"), maxPos: 2,
-		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID)),
+		long: flags("quiet", "no-tags"), maxPos: 2,
+		check: oneOf(exactly("--quiet", "origin", argBranch), exactly("--quiet", argSource, argOID), exactly("--quiet", "--no-tags", "origin")),
 	},
 	"config": {
 		long: flags("null", "list", "blob="), maxPos: 0,
@@ -210,6 +211,14 @@ var rules = map[string]rule{
 			}
 			return nil
 		},
+	},
+	"for-each-ref": {
+		long: flags("format="), maxPos: 0,
+		check: exactly(refsFormat),
+	},
+	"diff-index": {
+		long: flags("cached", "quiet"), maxPos: 1,
+		check: exactly("--cached", "--quiet", "HEAD"),
 	},
 	"ls-files": {
 		short: shorts("z"), maxPos: 0,

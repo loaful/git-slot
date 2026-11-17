@@ -258,6 +258,14 @@ func (s *sub) dangling() bool {
 // before their own submodules, each at the gitlink its container's HEAD
 // records. missing are active submodules whose directory, or git dir, is gone.
 func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, err error) {
+	return r.walkSubs(ctx, s, false)
+}
+
+// walkSubs is walk; inactive adds the materialized submodules slot 0's
+// config does not activate (and their own), for remove, which deletes every
+// store whatever activates it. An inactive submodule is missing only when
+// its .git names a git dir that is gone; an absent one was never cloned.
+func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs []*sub, missing []*sub, err error) {
 	root, err := r.rootFrame(ctx, s)
 	if err != nil {
 		return nil, nil, err
@@ -273,15 +281,17 @@ func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, e
 			return err
 		}
 		for _, d := range decl {
-			if !d.active {
+			if !d.active && !inactive {
 				continue
 			}
 			sm := r.subOf(f, d)
-			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) || sm.dangling() {
+			_, statErr := os.Stat(sm.dir)
+			absent := errors.Is(statErr, os.ErrNotExist)
+			if (absent && d.active) || sm.dangling() {
 				missing = append(missing, sm)
 				continue
 			}
-			if !sm.materialized() {
+			if absent || !sm.materialized() {
 				continue
 			}
 			subs = append(subs, sm)
@@ -422,6 +432,18 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 			Code: ProblemDirty, Member: s.rel,
 			Message:    "submodule " + s.rel + " has uncommitted or untracked changes",
 			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
+		})
+	}
+	reached, err := s.repo.reached(ctx, s.git, s.seed, head)
+	if err != nil {
+		return nil, err
+	}
+	if !reached {
+		out = append(out, Problem{
+			Code: ProblemStrandedCommits, Member: s.rel,
+			Message: "submodule " + s.rel + " is at " + short(head) + ", which no branch, tag, or remote ref reaches (here or in slot 0); deleting the slot would lose it",
+			// Publishing it is the fix; a local branch keeps it too.
+			NextAction: sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD"),
 		})
 	}
 	return out, nil

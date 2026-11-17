@@ -88,9 +88,9 @@ type ParkMember struct {
 	// Delivered is how its work reached origin (reachable or squash); ""
 	// when it did not.
 	Delivered string `json:"delivered"`
-	// Unpushed are its commits on neither an origin ref nor its target (for
-	// an orphan: the commit the parent's tip records for it),
-	// newest first, at most gitx.UnpushedLimit (Truncated: there are
+	// Unpushed are its commits that no origin ref reaches and that are not
+	// in its target's history (counted only when origin has the target; an
+	// orphan has none), newest first, at most gitx.UnpushedLimit (Truncated: there are
 	// more). An abandon drops them.
 	Unpushed  []string `json:"unpushed"`
 	Truncated bool     `json:"truncated"`
@@ -115,14 +115,17 @@ type parkMember struct {
 	sub         *sub
 	branch, tip string
 	target      string
-	// base is the history counted as delivered (B): target, or for an
-	// orphan the commit its container's current HEAD records for it, which
-	// the container's own delivery covers.
+	// base is the history counted as delivered (B): the parent's R', or a
+	// submodule's target once an origin ref of that submodule is proven to
+	// reach it. An orphan has none: origin refs alone judge it.
 	base   string
 	orphan bool
 	// unresolved says why target's history is not in the member's store
 	// (a dry run fetches nothing); delivery is then judged without it.
 	unresolved string
+	// unproven says why a submodule's target is not counted as delivered:
+	// no origin ref of that submodule reaches it.
+	unproven string
 	// keep are its orphan dirs (member-relative), which a discard keeps.
 	keep []string
 }
@@ -258,8 +261,10 @@ func (r *Repo) releaseTarget(ctx context.Context, dry bool) (StartEcho, []string
 // parkMembers lists the slot's members, parent first and every submodule
 // before its own, each with its release target: R' for the parent, and
 // for a submodule the commit its container's target records (fetched into
-// its store when missing and fetch is set). A submodule the container's
-// target no longer declares is an orphan, released at its own tip.
+// its store when missing and fetch is set). With fetch, each submodule's
+// origin branches are fetched first, so its remote-tracking refs say what
+// origin has. A submodule the container's target no longer declares is an
+// orphan, released at its own tip.
 func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch bool) ([]*parkMember, error) {
 	pg := r.git.In(s.Path)
 	on, head, err := pg.HeadBranch(ctx)
@@ -289,9 +294,15 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 		m := &parkMember{rel: sm.rel, dir: sm.dir, gitDir: gitDir, git: sm.git, sub: sm, branch: on, tip: head}
 		members = append(members, m)
 		frames[m] = sm.frameOf()
+		offline := ""
+		if fetch {
+			if offline, err = sm.fetchOrigin(ctx); err != nil {
+				return nil, err
+			}
+		}
 		switch {
 		case cont.orphan:
-			m.orphan, m.target, m.base = true, head, sm.gitlink
+			m.orphan, m.target = true, head
 			continue
 		case cont.unresolved != "":
 			m.unresolved = cont.unresolved
@@ -311,23 +322,34 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 		}
 		g, declared := decl[relIn(frames[cont], sm)]
 		if !declared {
-			m.orphan, m.target, m.base = true, head, sm.gitlink
+			m.orphan, m.target = true, head
 			continue
 		}
-		m.target, m.base = g, g
+		m.target = g
 		if !fetch {
 			if _, found, err := sm.git.Commit(ctx, g); err != nil || !found {
 				m.unresolved = "a dry run does not fetch " + short(g) + ", the commit R' records for " + sm.rel
 				if err != nil {
 					return nil, err
 				}
+				continue
 			}
-			continue
-		}
-		if err := sm.ensureCommit(ctx, g, nil); err != nil {
+		} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
 			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: origin's default branch records %s, which neither this slot, slot 0, nor its origin has", sm.rel, short(g)).
 				WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
 		}
+		delivered, err := sm.onOrigin(ctx, g)
+		if err != nil {
+			return nil, err
+		}
+		if !delivered {
+			m.unproven = "origin's default branch records " + short(g) + " for " + sm.rel + ", which no origin ref of " + sm.rel + " reaches (was the parent pushed without the submodule?)"
+			if offline != "" {
+				m.unproven += "; fetching its origin failed: " + offline
+			}
+			continue
+		}
+		m.base = g
 	}
 	return members, nil
 }
@@ -402,8 +424,11 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 		}
 		if pm.Delivered == "" {
 			u := map[string]any{"member": m.rel, "branch": m.branch, "tip": m.tip, "unpushed": pm.Unpushed, "truncated": truncated}
-			if m.unresolved != "" {
+			switch {
+			case m.unresolved != "":
 				u["reason"] = m.unresolved
+			case m.unproven != "":
+				u["reason"] = m.unproven
 			}
 			undelivered = append(undelivered, u)
 		}

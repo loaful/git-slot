@@ -249,7 +249,7 @@ func (r *Repo) provenOrphan(ctx context.Context, s Slot, rel, dir string) error 
 	if err != nil {
 		return err
 	}
-	reached, err := r.reached(ctx, s, g, gitDir, head)
+	reached, err := r.reached(ctx, g, r.seedOf(s, gitDir), head)
 	if err != nil {
 		return err
 	}
@@ -262,18 +262,13 @@ func (r *Repo) provenOrphan(ctx context.Context, s Slot, rel, dir string) error 
 	return nil
 }
 
-// reached: a ref of the store g reads (gitDir), or of slot 0's store at the
-// same modules/ path, reaches commit.
-func (r *Repo) reached(ctx context.Context, s Slot, g gitx.Runner, gitDir, commit string) (bool, error) {
+// reached: a ref (branch, tag, or remote-tracking ref) of the store g
+// reads, or of slot 0's store seed of the same repository, reaches commit.
+func (r *Repo) reached(ctx context.Context, g gitx.Runner, seed, commit string) (bool, error) {
 	stranded, err := g.Stranded(ctx, commit)
 	if err != nil || !stranded {
 		return !stranded, err
 	}
-	rel, err := filepath.Rel(evalPath(s.adminDir), evalPath(gitDir))
-	if err != nil || !strings.HasPrefix(rel, "modules"+string(filepath.Separator)) {
-		return false, nil
-	}
-	seed := filepath.Join(r.CommonDir, rel)
 	if !isGitDir(seed) {
 		return false, nil
 	}
@@ -283,6 +278,16 @@ func (r *Repo) reached(ctx context.Context, s Slot, g gitx.Runner, gitDir, commi
 	}
 	stranded, err = sg.Stranded(ctx, commit)
 	return !stranded, err
+}
+
+// seedOf is slot 0's store at the same modules/ path as gitDir, a module
+// store of slot s; "" when gitDir is not one.
+func (r *Repo) seedOf(s Slot, gitDir string) string {
+	rel, err := filepath.Rel(evalPath(s.adminDir), evalPath(gitDir))
+	if err != nil || !strings.HasPrefix(rel, "modules"+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.Join(r.CommonDir, rel)
 }
 
 // evalPath is path with its symlinks resolved, or path when that fails.

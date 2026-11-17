@@ -125,6 +125,59 @@ func (r Runner) Stranded(ctx context.Context, sha string) (bool, error) {
 	return strings.TrimSpace(string(out)) != "", nil
 }
 
+// Unpublished reports whether commit sha has history no remote-tracking
+// ref reaches: work that exists only in this repository.
+func (r Runner) Unpublished(ctx context.Context, sha string) (bool, error) {
+	out, err := r.Run(ctx, newCmd("rev-list", "--max-count=1", sha, "--not", "--remotes"))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// StoredRef is one ref of a repository: its name and the commit it peels
+// to ("" when it names no commit: a tag of a tree or a blob).
+type StoredRef struct{ Name, Commit string }
+
+// refsFormat prints, NUL-separated, a ref's name, its object's type and id,
+// and for a tag the type and id of the object it peels to.
+const refsFormat = "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)"
+
+// Refs lists every ref (branches, tags, remote-tracking refs, notes,
+// stash, and any other namespace), each peeled to the commit it names.
+func (r Runner) Refs(ctx context.Context) ([]StoredRef, error) {
+	out, err := r.Run(ctx, newCmd("for-each-ref", refsFormat))
+	if err != nil {
+		return nil, err
+	}
+	var refs []StoredRef
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Split(line, "\x00")
+		if len(f) != 5 {
+			continue
+		}
+		ref := StoredRef{Name: f[0]}
+		switch {
+		case f[1] == "commit":
+			ref.Commit = f[2]
+		case f[3] == "commit":
+			ref.Commit = f[4]
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// IndexMatchesHead reports whether the index records exactly HEAD's tree:
+// nothing is staged (diff-index exits 1 when something is).
+func (r Runner) IndexMatchesHead(ctx context.Context) (bool, error) {
+	_, status, err := r.exec(ctx, newCmd("diff-index", "--cached", "--quiet", "HEAD"))
+	if status == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // UnpushedLimit bounds the commits Unpushed lists.
 const UnpushedLimit = 20
 
@@ -228,6 +281,14 @@ func (r Runner) RemoteHead(ctx context.Context) (branch, sha string, err error) 
 // through the configured refspec.
 func (r Runner) FetchBranch(ctx context.Context, branch string) error {
 	_, err := r.Run(ctx, newCmd("fetch", "--quiet", "origin", branch))
+	return err
+}
+
+// FetchOrigin fetches every branch of origin into its remote-tracking refs
+// (refs/remotes/origin/*, the configured refspec) and no tags: what proves
+// that origin has a commit.
+func (r Runner) FetchOrigin(ctx context.Context) error {
+	_, err := r.Run(ctx, newCmd("fetch", "--quiet", "--no-tags", "origin"))
 	return err
 }
 
