@@ -21,7 +21,7 @@ func TestSchemaListsExactlyTheFoundationVerbs(t *testing.T) {
 	for _, c := range d["commands"].([]any) {
 		ids = append(ids, c.(map[string]any)["id"].(string))
 	}
-	if got := strings.Join(ids, ","); got != "assign,ls,path,remove,version,schema,skill.show,skill.install" {
+	if got := strings.Join(ids, ","); got != "assign,ls,path,remove,version,schema,skill.show,skill.install,tui,shell-init" {
 		t.Fatalf("registered verbs: %s", got)
 	}
 	if len(d["global_flags"].([]any)) != 6 || len(d["input_kinds"].(map[string]any)) != 8 {

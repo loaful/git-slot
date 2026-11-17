@@ -23,17 +23,19 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 - Destructive commands need `--confirm <target>` naming what they act on. `-y`/`--yes` is accepted everywhere and confirms nothing.
 - A `resource_locked` error (exit 5) is retryable: wait `details.retry_after_ms`, or pass a longer `--wait`.
 - Values are validated before any I/O. A malformed branch, slot, rev, or digest fails with exit 2 and `invalid_input`; fix the value rather than retrying.
+- `git-slot tui` (and a bare `git-slot` at a terminal) is for people; it refuses an agent with `tty_required` (exit 2). Use `ls`, `assign`, `park`, `remove`, and `path` instead, which are what the interface itself runs. People get `cd` into slots from the `slot` shell function that `git-slot shell-init <bash|zsh|fish>` prints; to cd yourself, use `git-slot path <target> --pretty`.
 
 ## Commands
 
 <!-- BEGIN GENERATED: commands -->
-- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
+- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
   - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
   - `--from`: start a new branch here instead of origin's default branch
   - `--slot`: use this free slot instead of the lowest one
   - `--dry-run`: choose the slot and start point and report them; change nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
+  - `--no-cd`: do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)
 - `git-slot ls [--changes] [--fields <fields>] [--limit <n>]` — list the pool's slots with their derived state, branch, head, path, and problems (read-only)
   - `--changes`: add each slot's changed paths (at most 20, with count and truncated)
   - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,op,path,problems,slot,state
@@ -50,6 +52,9 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 - `git-slot skill show` — print the embedded SKILL.md (read-only)
 - `git-slot skill install [--dry-run]` — write SKILL.md to ~/.agents/skills/git-slot and, when ~/.claude/skills exists, ~/.claude/skills/git-slot (mutating, --dry-run)
   - `--dry-run`: list the targets and whether each would change; write nothing
+- `git-slot tui` — browse the pool on the terminal; cd into, assign, park, or remove a slot (mutating)
+- `git-slot shell-init <shell>` — print the `slot` shell function: run git-slot, then cd where it points (read-only)
+  - `<shell>` (name): bash, zsh, or fish
 <!-- END GENERATED: commands -->
 
 ## Global flags
@@ -87,6 +92,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `confirmation_required` | 2 | false | a destructive verb ran without its --confirm <target>; -y/--yes never counts |
 | `invalid_config` | 2 | false | a config file is not valid TOML or a value has the wrong type or range |
 | `invalid_input` | 2 | false | a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why |
+| `tty_required` | 2 | false | an interactive command (tui, or a bare git-slot) needs a terminal, and refuses --json and --no-input; agents use the non-interactive verbs |
 | `unknown_config_key` | 2 | false | a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist |
 | `usage` | 2 | false | unknown command or flag, a missing argument, or a malformed value; next_action is the help page |
 | `not_found` | 4 | false | the named slot, branch, directory, or file does not exist |

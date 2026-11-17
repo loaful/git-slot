@@ -29,6 +29,7 @@ func slotVerbs() []*registry.Verb {
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "choose the slot and start point and report them; change nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
+				{Name: "no-cd", Kind: registry.FlagBool, Help: "do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)"},
 			},
 			Guardrails: []string{
 				"rerunning for a branch a slot already holds returns that slot with changed: false",
@@ -38,6 +39,7 @@ func slotVerbs() []*registry.Verb {
 			},
 			Examples: []string{"git-slot assign feat/login", "git-slot assign fix/crash --from v2.3.1", "git-slot assign feat/login --dry-run --json"},
 			Run:      runAssign, Text: textAssign,
+			CdTarget: func(d any) string { return d.(slot.AssignResult).Path },
 		},
 		{
 			Path: []string{"ls"}, Summary: "list the pool's slots with their derived state, branch, head, path, and problems",

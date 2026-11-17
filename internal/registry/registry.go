@@ -7,6 +7,7 @@ package registry
 
 import (
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -112,6 +113,10 @@ type Verb struct {
 	Examples     []string
 	Run          func(env *Env, in Input) (Result, error)
 	Text         envelope.Renderer
+	// CdTarget names the directory a successful run leads to, or "". The
+	// dispatcher hands it to the `slot` shell function (shell-init) through
+	// $GIT_SLOT_CD_FILE, unless the verb declares and gets --no-cd.
+	CdTarget func(data any) string
 }
 
 // ID is the dotted command id ("skill.install").
@@ -169,6 +174,9 @@ type Env struct {
 	TTY      bool
 	NoInput  bool
 	Registry *Registry
+	// OpenTerminal opens the controlling terminal for an interactive verb;
+	// nil means there is none.
+	OpenTerminal func() (io.ReadWriteCloser, error)
 }
 
 // WorkDir resolves -C against Cwd and requires an existing directory.
@@ -704,8 +712,9 @@ func (in Input) set(v *Verb, f *Flag, val string) error {
 // target (a --dry-run preview needs none).
 func (v *Verb) Gate(in Input, g Globals, tty bool) error {
 	if v.Interactive && (!tty || g.NoInput || g.JSON) {
-		return Usage(v.Path, "%s draws on the terminal; it needs an interactive TTY without --json or --no-input", v.Command()).
-			WithHint("agents read the same state with the non-interactive commands; see `" + Program + " schema`")
+		return envelope.New(envelope.CodeTTYRequired, "%s draws on the terminal; it needs an interactive TTY without --json or --no-input", v.Command()).
+			WithHint("agents read the same state with the non-interactive commands; see `" + Program + " schema`").
+			WithNextAction(Program + " schema")
 	}
 	c := v.Confirm
 	if c == nil || (c.When != "" && !in.Bool(c.When)) || in.Bool("dry-run") {
