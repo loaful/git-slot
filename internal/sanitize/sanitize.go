@@ -200,3 +200,21 @@ func branch(v string) string {
 	}
 	return ""
 }
+
+// ShellWord quotes w for a POSIX shell unless it is plainly safe.
+func ShellWord(w string) string {
+	if w != "" && strings.Trim(w, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@+,=-") == "" {
+		return w
+	}
+	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+}
+
+// Command renders words as one shell command line, each word quoted by
+// ShellWord: the form of every next_action.
+func Command(words ...string) string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		out[i] = ShellWord(w)
+	}
+	return strings.Join(out, " ")
+}

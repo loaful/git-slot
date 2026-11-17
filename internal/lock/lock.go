@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -218,6 +219,35 @@ func (p *Pool) Busy(n int) (bool, error) {
 		}
 		return false, envelope.New(envelope.CodeInternal, "flock %s: %v", p.slotPath(n), err)
 	}
+}
+
+// Held lists, in ascending order, the slot numbers whose lock some process
+// holds now (this Pool included). Like Busy it creates nothing. assign uses
+// it to count slots being created that git has not registered yet.
+func (p *Pool) Held() ([]int, error) {
+	entries, err := os.ReadDir(p.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "read lock dir: %v", err)
+	}
+	var held []int
+	for _, e := range entries {
+		var n int
+		if _, err := fmt.Sscanf(e.Name(), "slot-%d.lock", &n); err != nil || n < 1 || e.Name() != filepath.Base(p.slotPath(n)) {
+			continue
+		}
+		busy, err := p.Busy(n)
+		if err != nil {
+			return nil, err
+		}
+		if busy {
+			held = append(held, n)
+		}
+	}
+	sort.Ints(held)
+	return held, nil
 }
 
 // take acquires slot n's lock for a caller that already reserved it in

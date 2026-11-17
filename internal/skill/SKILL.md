@@ -7,6 +7,14 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 
 `git-slot` keeps reusable worktrees in `<repo>.slots/slot-NN` beside a repository. Gitignored build caches stay warm because a slot is reused, not recreated. The version of this file is locked to the binary: `git-slot skill show` prints the copy that matches it.
 
+## Slots and their states
+
+- Slot 0 is the repository's main worktree: `git-slot path 0` finds it, and nothing assigns or removes it. Slots 1..N live in `<repo>.slots/slot-NN` beside it.
+- `git-slot ls` derives each slot's state on every call, from git and the slot locks; nothing is cached: `busy` (another git-slot is working in it), `free` (detached, clean, ready to hand out), `attached` (holds a branch, or the user detached HEAD inside it: `detached_by_user`), or `broken` (each `problems[]` entry has a `code` and the `next_action` that fixes it).
+- `git-slot assign <branch>` is the way to get a worktree for a branch. It is idempotent: it returns the slot already holding the branch with `changed: false`. A new branch starts at `--from <rev>`, or else at origin's default branch, and never tracks an upstream. `data.start_point` says which (`source`: `explicit`, `remote`, or `local` with the warning `stale_base_source` when origin did not answer).
+- Every slot is locked with git's own worktree lock, so `git worktree remove` and other tools refuse to delete it. Use `git-slot remove <slot> --confirm <slot>`, which deletes only a `free` slot.
+- Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), or `start_point_conflict`.
+
 ## Calling it
 
 - Off a terminal, or with `--json`, every command prints exactly one JSON envelope on stdout and nothing on stderr: `{"ok": true, "v": 1, "data": ..., "meta": ..., "warnings": []}`. A failure is `{"ok": false, "v": 1, "error": {"code", "message", "retryable", "hint", "next_action", "details"}, "changed": false, "exit": N, ...}`. Branch on `error.code` and the exit status, never on `message`. The one exception is a command whose schema says `"output": "text"` (output meant for `eval`): it prints raw text, and on failure leaves stdout empty and writes the diagnostic to stderr, unless you pass `--json`.
@@ -19,6 +27,23 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 ## Commands
 
 <!-- BEGIN GENERATED: commands -->
+- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
+  - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
+  - `--from`: start a new branch here instead of origin's default branch
+  - `--slot`: use this free slot instead of the lowest one
+  - `--dry-run`: choose the slot and start point and report them; change nothing
+  - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
+  - `--timeout`: give up when the whole command (network included) takes longer
+- `git-slot ls [--changes] [--fields <fields>] [--limit <n>]` — list the pool's slots with their derived state, branch, head, path, and problems (read-only)
+  - `--changes`: add each slot's changed paths (at most 20, with count and truncated)
+  - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,op,path,problems,slot,state
+  - `--limit`: list at most this many slots; total and truncated say how many exist
+- `git-slot path <target>` — print the directory of a slot, of the slot holding a branch, or of slot 0 (the main worktree) (read-only)
+  - `<target>` (target): 0, a slot (3, slot-03), or a branch name
+- `git-slot remove <slot> [--confirm <slot>] [--dry-run]` — delete a free slot's worktree; slot 0 and slots that are not free are refused (mutating, --dry-run, needs --confirm)
+  - `<slot>` (slot): the slot to delete (3, 03, or slot-03)
+  - `--confirm`: repeat the slot to confirm; -y/--yes does not
+  - `--dry-run`: check that the slot could be removed; change nothing
 - `git-slot version` — print the build version (read-only)
 - `git-slot schema [target]` — describe every command, flag, input kind, and exit code as JSON (read-only)
   - `<target>` (name): a command id such as skill.install, a group name, or errors
@@ -57,6 +82,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `cancelled` | 1 | true | a deadline or cancellation stopped a git command before it finished; retry, or allow more time |
 | `git_failed` | 1 | false | a git command failed; details.argv and details.stderr say which and why |
 | `internal` | 1 | false | unexpected failure inside git-slot; details or a crash dump say where |
+| `rollback_incomplete` | 1 | false | an operation failed and undoing its partial change failed too; details.recover lists the commands that finish the repair |
 | `confirmation_mismatch` | 2 | false | --confirm named a different target than the command acts on |
 | `confirmation_required` | 2 | false | a destructive verb ran without its --confirm <target>; -y/--yes never counts |
 | `invalid_config` | 2 | false | a config file is not valid TOML or a value has the wrong type or range |
@@ -64,6 +90,12 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `unknown_config_key` | 2 | false | a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist |
 | `usage` | 2 | false | unknown command or flag, a missing argument, or a malformed value; next_action is the help page |
 | `not_found` | 4 | false | the named slot, branch, directory, or file does not exist |
-| `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset) |
+| `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
+| `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
+| `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned or removed |
+| `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
+| `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository) |
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
+| `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
+| `start_point_conflict` | 5 | false | --from names a different commit than the existing local branch; drop --from to reuse the branch |
 <!-- END GENERATED: exit-codes -->

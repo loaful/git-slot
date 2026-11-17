@@ -1,0 +1,429 @@
+package slot
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/lock"
+	"github.com/est7/git-slot/internal/sanitize"
+)
+
+// AssignRequest is one `git-slot assign`.
+type AssignRequest struct {
+	Branch string
+	// From is --from; "" means origin's default branch.
+	From string
+	// Slot is --slot; nil means any.
+	Slot   *int
+	DryRun bool
+	// Wait bounds the wait for pool.lock.
+	Wait time.Duration
+	// MaxSlots caps the pool; 0 means no cap.
+	MaxSlots int
+}
+
+// AssignResult is assign's data.
+type AssignResult struct {
+	Slot          int    `json:"slot"`
+	SlotID        string `json:"slot_id"`
+	Path          string `json:"path"`
+	Branch        string `json:"branch"`
+	Head          string `json:"head"`
+	Changed       bool   `json:"changed"`
+	CreatedSlot   bool   `json:"created_slot"`
+	CreatedBranch bool   `json:"created_branch"`
+	DryRun        bool   `json:"dry_run"`
+	// StartPoint is set when a new branch needed one.
+	StartPoint *StartEcho `json:"start_point,omitempty"`
+}
+
+// choice is what selection settled on, under the slot lock it returns.
+type choice struct {
+	slot Slot
+	// holds: the slot already holds the branch (idempotent path).
+	holds bool
+	// fresh: a new slot number with no worktree yet.
+	fresh bool
+}
+
+// Assign gives req.Branch a slot: the slot already holding it (changed
+// false), else the lowest Free slot, else a new slot under max_slots, else
+// pool_full. pool.lock is held only while choosing; every write happens
+// under the chosen slot's lock alone.
+func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []string, error) {
+	if req.Slot != nil && *req.Slot == 0 {
+		return AssignResult{}, nil, mainWorktree(r.Main)
+	}
+	var c choice
+	held, err := r.locks.Select(ctx, req.Wait, func(cl *lock.Claimer) (*lock.Slot, error) {
+		var err error
+		var s *lock.Slot
+		s, c, err = r.choose(ctx, cl, req)
+		return s, err
+	})
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	defer held.Release()
+	if c.holds {
+		return r.keep(ctx, req, c.slot)
+	}
+	return r.attach(ctx, req, c)
+}
+
+// choose runs under pool.lock. It inspects only slots it has claimed, so a
+// state it acts on cannot change before the write.
+func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) (*lock.Slot, choice, error) {
+	// Snapshot the held slot locks before reading the registry. Nobody can
+	// claim a slot while we hold pool.lock, so a slot another assign is
+	// creating is either still held at the snapshot or was registered
+	// before it, and so before the scan; the other order loses a slot
+	// finished between the two reads.
+	held, err := r.locks.Held()
+	if err != nil {
+		return nil, choice{}, err
+	}
+	p, err := r.scan(ctx)
+	if err != nil {
+		return nil, choice{}, err
+	}
+	if path, n, ok := p.holder(r, req.Branch); ok {
+		if n == 0 || (req.Slot != nil && *req.Slot != n) {
+			return nil, choice{}, checkedOut(req.Branch, path)
+		}
+		held, err := cl.TryClaim(n)
+		if err != nil {
+			return nil, choice{}, err
+		}
+		// Read again under the slot lock: a park may have released the
+		// branch between the scan and the claim.
+		if p, err = r.scan(ctx); err != nil {
+			return nil, choice{}, err
+		}
+		if _, m, still := p.holder(r, req.Branch); still && m == n {
+			s, _ := p.find(n)
+			return held, choice{slot: s, holds: true}, nil
+		}
+		_ = held.Release()
+		if path, _, ok := p.holder(r, req.Branch); ok {
+			return nil, choice{}, checkedOut(req.Branch, path)
+		}
+	}
+	if req.Slot != nil {
+		s, ok := p.find(*req.Slot)
+		if !ok {
+			return nil, choice{}, slotNotFound(*req.Slot)
+		}
+		held, err := cl.TryClaim(s.N)
+		if err != nil {
+			return nil, choice{}, err
+		}
+		s, st, err := r.claimed(ctx, s.N)
+		if err != nil {
+			return nil, choice{}, err
+		}
+		if _, free := st.(Free); !free {
+			return nil, choice{}, notFree(s, st)
+		}
+		return held, choice{slot: s}, nil
+	}
+	for _, s := range p.slots {
+		held, err := cl.TryClaim(s.N)
+		if isLocked(err) {
+			continue
+		}
+		if err != nil {
+			return nil, choice{}, err
+		}
+		s, st, err := r.claimed(ctx, s.N)
+		if isCode(err, envelope.CodeNotFound) {
+			// A remove deleted it before our claim.
+			_ = held.Release()
+			continue
+		}
+		if err != nil {
+			return nil, choice{}, err
+		}
+		if _, free := st.(Free); free {
+			return held, choice{slot: s}, nil
+		}
+		_ = held.Release()
+	}
+	return r.claimNew(cl, p, held, req.MaxSlots)
+}
+
+// claimed reads slot n again and inspects it, for a caller that has just
+// claimed it: what the scan before the claim saw (HEAD, branch, mark) may
+// have changed until the claim, for example by a holder that switched the
+// slot to a branch and died before flipping its mark.
+func (r *Repo) claimed(ctx context.Context, n int) (Slot, State, error) {
+	p, err := r.scan(ctx)
+	if err != nil {
+		return Slot{}, nil, err
+	}
+	s, ok := p.find(n)
+	if !ok {
+		return Slot{}, nil, slotNotFound(n)
+	}
+	st, err := r.inspect(ctx, s)
+	return s, st, err
+}
+
+// claimNew claims the lowest unused slot number while the pool is under
+// max_slots. A number in held (the snapshot taken before p was read) that
+// git has not registered is a slot another assign is creating right now: it
+// counts against the cap and is skipped.
+func (r *Repo) claimNew(cl *lock.Claimer, p pool, held []int, max int) (*lock.Slot, choice, error) {
+	taken := map[int]bool{}
+	for _, s := range p.slots {
+		taken[s.N] = true
+	}
+	creating := 0
+	for _, n := range held {
+		if !taken[n] {
+			taken[n] = true
+			creating++
+		}
+	}
+	for n := 1; ; n++ {
+		if max > 0 && len(p.slots)+creating >= max {
+			return nil, choice{}, envelope.New(envelope.CodePoolFull, "all %d slots are taken (max_slots = %d)", len(p.slots)+creating, max).
+				WithHint("park a slot you are done with, remove a free one, or raise max_slots").
+				WithDetails(map[string]any{"max_slots": max, "slots": len(p.slots), "being_created": creating})
+		}
+		if taken[n] {
+			continue
+		}
+		s, err := cl.TryClaim(n)
+		if isLocked(err) {
+			taken[n] = true
+			creating++
+			continue
+		}
+		if err != nil {
+			return nil, choice{}, err
+		}
+		return s, choice{slot: Slot{N: n, Path: r.Path(n)}, fresh: true}, nil
+	}
+}
+
+// attach checks the branch out in a Free or new slot and marks it
+// attached. Writes go in the order that leaves every crash point
+// derivable: create the slot (free), switch (tier 2 now says Attached
+// whatever the mark), then flip the mark.
+func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignResult, []string, error) {
+	b := req.Branch
+	tip, exists, err := r.git.Commit(ctx, "refs/heads/"+b)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	res := AssignResult{Slot: c.slot.N, SlotID: ID(c.slot.N), Path: c.slot.Path, Branch: b, Changed: true,
+		CreatedSlot: c.fresh, CreatedBranch: !exists, DryRun: req.DryRun, Head: tip}
+	var warnings []string
+	var start StartPoint
+	if exists {
+		if err := r.sameStart(ctx, req.From, b, tip); err != nil {
+			return AssignResult{}, nil, err
+		}
+	} else {
+		start, warnings, err = r.resolveStart(ctx, req.From, !req.DryRun)
+		if err != nil {
+			return AssignResult{}, nil, err
+		}
+		echo := start.Echo()
+		res.StartPoint, res.Head = &echo, echo.SHA
+	}
+	if req.DryRun {
+		return res, warnings, nil
+	}
+
+	adminDir := c.slot.adminDir
+	if c.fresh {
+		if err := r.git.AddLockedDetached(ctx, c.slot.Path, res.Head, MarkFree); err != nil {
+			return AssignResult{}, nil, err
+		}
+		dirs, err := r.adminDirs()
+		if err != nil {
+			return AssignResult{}, nil, changed(err)
+		}
+		adminDir = dirs[c.slot.Path]
+	}
+	g := r.git.In(c.slot.Path)
+	if exists {
+		err = g.SwitchTo(ctx, b)
+	} else {
+		err = g.SwitchNew(ctx, b, res.Head)
+	}
+	if err != nil {
+		err = r.explainSwitch(ctx, b, c.slot.Path, !exists, err)
+		if c.fresh {
+			err = changed(err)
+		}
+		return AssignResult{}, nil, err
+	}
+	if exists {
+		if _, err := r.stripDefaultUpstream(ctx, c.slot.Path, b); err != nil {
+			return AssignResult{}, nil, changed(err)
+		}
+	}
+	if err := writeMark(adminDir, MarkAttached); err != nil {
+		return AssignResult{}, nil, changed(err)
+	}
+	return res, warnings, nil
+}
+
+// keep is the idempotent path: the slot already holds the branch. It
+// reports changed false; a stale mark or a default-branch upstream is
+// repaired on the way, with a warning naming the repair.
+func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResult, []string, error) {
+	tip, _, err := r.git.Commit(ctx, "refs/heads/"+req.Branch)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	if err := r.sameStart(ctx, req.From, req.Branch, tip); err != nil {
+		return AssignResult{}, nil, err
+	}
+	res := AssignResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: req.Branch, Head: s.wt.Head, DryRun: req.DryRun}
+	if req.DryRun {
+		return res, nil, nil
+	}
+	var warnings []string
+	mark, locked, err := readMark(s.adminDir)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	switch {
+	case !locked:
+		err = r.git.LockWorktree(ctx, s.Path, MarkAttached)
+	case mark != MarkAttached:
+		err = writeMark(s.adminDir, MarkAttached)
+	}
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	if !locked || mark != MarkAttached {
+		warnings = append(warnings, "repaired: worktree lock reason set to "+MarkAttached)
+	}
+	stripped, err := r.stripDefaultUpstream(ctx, s.Path, req.Branch)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	if stripped {
+		warnings = append(warnings, "repaired: removed the upstream of "+req.Branch+" (it tracked origin's default branch; invariant I1)")
+	}
+	return res, warnings, nil
+}
+
+// sameStart refuses --from when the branch already exists at another
+// commit: reusing the branch would silently ignore it.
+func (r *Repo) sameStart(ctx context.Context, from, branch, tip string) error {
+	if from == "" {
+		return nil
+	}
+	sha, found, err := r.git.Commit(ctx, from)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return envelope.New(envelope.CodeNotFound, "--from %s names no commit", from).WithDetails(map[string]any{"from": from})
+	}
+	if sha != tip {
+		return envelope.New(envelope.CodeStartPointConflict, "branch %s already exists at %s, but --from %s is %s", branch, short(tip), from, short(sha)).
+			WithHint("drop --from to reuse the branch as it is, or pick a new branch name").
+			WithDetails(map[string]any{"branch": branch, "branch_sha": tip, "from": from, "from_sha": sha})
+	}
+	return nil
+}
+
+// stripDefaultUpstream removes branch's upstream when it is origin's
+// default branch (invariant I1).
+func (r *Repo) stripDefaultUpstream(ctx context.Context, path, branch string) (bool, error) {
+	g := r.git.In(path)
+	ps, err := parent{repo: r, git: g}.attachedProblems(ctx, branch)
+	if err != nil || len(ps) == 0 {
+		return false, err
+	}
+	return true, g.UnsetUpstream(ctx, branch)
+}
+
+// explainSwitch turns git's refusal to check out a branch that a
+// concurrent assign took meanwhile (it now holds the branch, or created it
+// after our check) into resource_locked: a retry finds that slot and
+// returns it. Any other failure stays as git reported it.
+func (r *Repo) explainSwitch(ctx context.Context, branch, path string, created bool, err error) error {
+	p, scanErr := r.scan(ctx)
+	if scanErr != nil {
+		return err
+	}
+	_, exists, _ := r.git.Commit(ctx, "refs/heads/"+branch)
+	other, _, held := p.holder(r, branch)
+	if (held && other != path) || (created && exists) {
+		return envelope.New(envelope.CodeResourceLocked, "another git-slot process assigned branch %s while this one ran", branch).
+			WithHint("retry: the next assign returns the slot that holds it").
+			WithDetails(map[string]any{"branch": branch, "holder": other, "retry_after_ms": lock.RetryAfter.Milliseconds(), "git_error": envelope.As(err)})
+	}
+	return err
+}
+
+// holder finds the worktree whose HEAD, or whose operation in progress,
+// is on branch. n is its slot number, 0 when it is not a pool slot.
+func (p pool) holder(r *Repo, branch string) (path string, n int, ok bool) {
+	admin, _ := r.adminDirs()
+	for i, w := range p.worktrees {
+		dir := admin[w.Path]
+		if i == 0 {
+			dir = r.CommonDir
+		}
+		b := w.Branch
+		if b == "" {
+			_, opBranch := operation(dir)
+			b = "refs/heads/" + opBranch
+		}
+		if b != "refs/heads/"+branch {
+			continue
+		}
+		for _, s := range p.slots {
+			if s.Path == w.Path {
+				return w.Path, s.N, true
+			}
+		}
+		return w.Path, 0, true
+	}
+	return "", 0, false
+}
+
+func isLocked(err error) bool { return isCode(err, envelope.CodeResourceLocked) }
+
+func isCode(err error, code envelope.Code) bool {
+	var e *envelope.Error
+	return errors.As(err, &e) && e.Code == code
+}
+
+func changed(err error) error { return envelope.As(err).MarkChanged() }
+
+func mainWorktree(main string) error {
+	return envelope.New(envelope.CodeMainWorktree, "slot 0 is the main worktree (%s); it is never assigned or removed", main).
+		WithDetails(map[string]any{"slot": 0, "path": main})
+}
+
+func slotNotFound(n int) error {
+	return envelope.New(envelope.CodeNotFound, "there is no %s", ID(n)).
+		WithNextAction(sanitize.Command("git-slot", "ls")).
+		WithDetails(map[string]any{"slot": n})
+}
+
+func checkedOut(branch, path string) error {
+	return envelope.New(envelope.CodeBranchCheckedOut, "branch %s is checked out in %s", branch, path).
+		WithHint("work there, or switch that worktree to another branch first").
+		WithDetails(map[string]any{"branch": branch, "path": path})
+}
+
+func notFree(s Slot, st State) error {
+	d := map[string]any{"slot": s.N, "path": s.Path, "state": st.Kind()}
+	if b, ok := st.(Broken); ok {
+		d["problems"] = b.Problems
+	}
+	return envelope.New(envelope.CodeSlotNotFree, "%s is %s, not free", ID(s.N), st.Kind()).WithDetails(d)
+}

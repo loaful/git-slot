@@ -39,6 +39,17 @@ var forbidden = []string{
 	"gc --prune=now", "prune", "reflog expire --all", "push origin main", "filter-branch",
 	"config core.hooksPath /tmp", "-c alias.x=reset", "--git-dir=/x status",
 	"rev-parse --git-common-dir --force",
+	"ls-remote origin HEAD", "ls-remote --symref upstream HEAD", "ls-remote --symref origin main",
+	"ls-remote --upload-pack=x --symref origin HEAD", "ls-remote --symref --exec=x origin HEAD",
+	"fetch origin", "fetch --quiet origin +main", "fetch --quiet origin main:main", "fetch --quiet origin refs/heads/main:refs/remotes/origin/main",
+	"fetch --quiet --force origin main", "fetch --quiet --prune origin main", "fetch --quiet --upload-pack=x origin main",
+	"fetch --quiet other main", "fetch --quiet origin main extra", "fetch --quiet origin -main", "fetch --all",
+	"status", "status --porcelain=v1", "status --porcelain=v1 -z --untracked-files=normal path",
+	"status --porcelain=v1 -z --untracked-files=normal --ignored", "status --porcelain=v2 -z --untracked-files=normal",
+	"rev-list HEAD", "rev-list --max-count=1 HEAD --not --branches --tags --remotes",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --all",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes --reflog",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags",
 }
 
 func TestForbiddenArgvRefused(t *testing.T) {
@@ -98,6 +109,16 @@ var safeNeighbours = []string{
 	"submodule status --recursive",
 	"clone --no-checkout --separate-git-dir d a b",
 	"clone -nq a b",
+	"ls-remote --symref origin HEAD",
+	"fetch --quiet origin main",
+	"fetch --quiet origin release/2.0",
+	"status --porcelain=v1 -z --untracked-files=normal",
+	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --branches --tags --remotes",
+	"rev-parse --verify --quiet --symbolic-full-name refs/remotes/origin/HEAD",
+	"branch --list --format=%(upstream) b",
+	"switch --quiet --no-guess b",
+	"switch --quiet --no-guess --no-track -c b 0123456789abcdef0123456789abcdef01234567",
+	"worktree lock --reason git-slot:free p",
 }
 
 func TestForbiddenArgvSafeNeighboursPass(t *testing.T) {

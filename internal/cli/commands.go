@@ -25,7 +25,7 @@ func Build() *registry.Registry {
 		Groups: []registry.Group{
 			{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"},
 		},
-		Verbs: []*registry.Verb{
+		Verbs: append(slotVerbs(), []*registry.Verb{
 			{
 				Path: []string{"version"}, Summary: "print the build version",
 				Examples: []string{"git-slot version", "git-slot version --json"},
@@ -57,7 +57,7 @@ func Build() *registry.Registry {
 				Examples: []string{"git-slot skill install --dry-run", "git-slot skill install"},
 				Run:      runSkillInstall,
 			},
-		},
+		}...),
 	}
 	if err := r.Validate(); err != nil {
 		panic("registry: " + err.Error())

@@ -21,7 +21,7 @@ func TestSchemaListsExactlyTheFoundationVerbs(t *testing.T) {
 	for _, c := range d["commands"].([]any) {
 		ids = append(ids, c.(map[string]any)["id"].(string))
 	}
-	if got := strings.Join(ids, ","); got != "version,schema,skill.show,skill.install" {
+	if got := strings.Join(ids, ","); got != "assign,ls,path,remove,version,schema,skill.show,skill.install" {
 		t.Fatalf("registered verbs: %s", got)
 	}
 	if len(d["global_flags"].([]any)) != 6 || len(d["input_kinds"].(map[string]any)) != 8 {
@@ -82,7 +82,7 @@ func TestSchemaOfOneVerbAndGroup(t *testing.T) {
 	if len(g["commands"].([]any)) != 2 {
 		t.Fatalf("schema skill: %v", g)
 	}
-	wantError(t, w.run(Build(), "schema", "assign"), 2, envelope.CodeUsage)
+	wantError(t, w.run(Build(), "schema", "unassign"), 2, envelope.CodeUsage)
 	for _, p := range hostile {
 		if r := w.run(Build(), "schema", p); r.code != 2 {
 			t.Errorf("schema %q exited %d, want 2", p, r.code)
@@ -177,7 +177,7 @@ func TestMissingAndUnknownCommandsAreUsage(t *testing.T) {
 	if e["next_action"] != "git-slot --help" {
 		t.Fatalf("next_action: %v", e)
 	}
-	for _, args := range [][]string{{"assign", "x"}, {"frobnicate"}, {"skill", "nope"}, {"--bogus", "version"}, {"version", "--bogus"}, {"version", "extra"}, {"version", "--json", "--pretty"}, {"-C"}} {
+	for _, args := range [][]string{{"unassign", "x"}, {"frobnicate"}, {"skill", "nope"}, {"--bogus", "version"}, {"version", "--bogus"}, {"version", "extra"}, {"version", "--json", "--pretty"}, {"-C"}} {
 		wantError(t, w.run(Build(), args...), 2, envelope.CodeUsage)
 	}
 }
