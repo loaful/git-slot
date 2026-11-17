@@ -140,7 +140,7 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot) (func() error, err
 		return nil, err
 	}
 	for _, store := range stores {
-		refs, err := r.git.In(store).LocalBranches(ctx)
+		refs, err := r.git.InGitDir(store).LocalBranches(ctx)
 		if err != nil {
 			return nil, err
 		}

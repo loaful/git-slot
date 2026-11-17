@@ -21,6 +21,8 @@ type Runner struct {
 	Environ []string
 	// program is "git" except in tests.
 	program string
+	// gitDir: Dir is a git dir (a module store), not a worktree.
+	gitDir bool
 }
 
 // dropped are variables that would redirect git away from Dir or override
@@ -51,7 +53,15 @@ func (r Runner) environ() []string {
 			out = append(out, kv)
 		}
 	}
-	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	out = append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	if r.gitDir {
+		// A module store keeps core.worktree, relative to itself, after its
+		// checkout is deleted (`git rm` of the submodule); git would chdir
+		// there and die. Reads of the store need no worktree, so pin both
+		// to the store.
+		out = append(out, "GIT_DIR=.", "GIT_WORK_TREE=.")
+	}
+	return out
 }
 
 const maxStderr = 4 << 10
@@ -64,8 +74,13 @@ func (r Runner) Run(ctx context.Context, c Cmd) ([]byte, error) {
 	return out, err
 }
 
-// In returns a Runner for another directory with the same environment.
-func (r Runner) In(dir string) Runner { r.Dir = dir; return r }
+// In returns a Runner for another worktree with the same environment.
+func (r Runner) In(dir string) Runner { r.Dir = dir; r.gitDir = false; return r }
+
+// InGitDir returns a Runner for a git dir with no usable worktree (a module
+// store, read for its refs, objects, and config) with the same environment.
+// git runs there whatever the store's core.worktree says.
+func (r Runner) InGitDir(dir string) Runner { r.Dir = dir; r.gitDir = true; return r }
 
 // exec is Run that also reports the exit status of a git that ran and
 // failed (0 when it succeeded or never ran), so a query can read "absent"

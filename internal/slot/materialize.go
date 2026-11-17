@@ -238,7 +238,7 @@ func (sm *sub) ensureCommit(ctx context.Context, commit string, network chan str
 		return err
 	}
 	if isGitDir(sm.seed) {
-		if _, found, _ := sm.git.In(sm.seed).Commit(ctx, commit); found {
+		if _, found, _ := sm.git.InGitDir(sm.seed).Commit(ctx, commit); found {
 			if err := sm.git.FetchObject(ctx, sm.seed, commit); err != nil {
 				return err
 			}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -587,5 +588,37 @@ func TestAnchorDirtySubmoduleRefusesWithDirty(t *testing.T) {
 	}
 	if br, _ := w.head(b); br != "" {
 		t.Fatalf("dirty libs/b was moved to %q", br)
+	}
+}
+
+// Slot 0's module store keeps core.worktree after `git rm` deletes the
+// submodule's directory there. Reading that store as a seed (its
+// origin/HEAD, its commits) must not chdir into the dead worktree, so ls,
+// assign, and park still work for slots that have the submodule.
+func TestSubmoduleSeedStoreWithDeletedWorktree(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	w.git(w.repo, "rm", "-q", "libs/b")
+	if _, err := os.Stat(filepath.Join(w.repo, "libs/b")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("slot 0 libs/b still there: %v", err)
+	}
+	if ls := rows2(t, w); ls["state"] != "attached" {
+		t.Fatalf("ls with a dead seed worktree: %v", ls)
+	}
+	data(t, w.do("assign", "feat"))
+	data(t, w.do("assign", "other", "--dry-run"))
+	data(t, w.do("park", "feat"))
+	if ls := rows2(t, w); ls["state"] != "free" {
+		t.Fatalf("slot after park: %v", ls)
+	}
+	data(t, w.do("assign", "other"))
+	// A second slot clones libs/b from the seed store itself.
+	data(t, w.do("assign", "third", "--dry-run"))
+	third := data(t, w.do("assign", "third"))
+	if third["slot"] != float64(2) || subRows(t, third)["libs/b"]["materialize"] != "clone_seed" {
+		t.Fatalf("third: %v", third)
+	}
+	if _, err := os.Stat(filepath.Join(w.slot(2), "libs/b", "b.txt")); err != nil {
+		t.Fatalf("libs/b not materialized from the seed: %v", err)
 	}
 }
