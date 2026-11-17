@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/git-slot
+*.test
+*.out
+.DS_Store
+.audit/

@@ -1,0 +1,138 @@
+// Package sanitize validates every value a caller passes before any I/O. Each
+// argument and flag declares a Kind; a Kind is an allowlist, so a value that
+// does not match is refused rather than cleaned.
+package sanitize
+
+import (
+	"regexp"
+	"strings"
+	"unicode/utf8"
+)
+
+// Kind is the class of an input value.
+type Kind string
+
+const (
+	// Branch is a local branch name: git check-ref-format rules, ASCII only.
+	Branch Kind = "branch"
+	// Slot names a pool slot: 0 (the main worktree), a number, or slot-N.
+	Slot Kind = "slot"
+	// Rev is a revision: a branch, tag, SHA, or rev suffix (~ ^ @{n}); no
+	// ranges and no path syntax.
+	Rev Kind = "rev"
+	// Path is a filesystem location the caller chose. Spaces and ".." are
+	// allowed; invisible and terminal-steering characters are not.
+	Path Kind = "path"
+	// Digest is a lowercase hex SHA-256.
+	Digest Kind = "digest"
+	// Name is a command id such as "skill.install".
+	Name Kind = "name"
+)
+
+var descriptions = map[Kind]string{
+	Branch: "a local branch name: [A-Za-z0-9] then [A-Za-z0-9._/+-], no '..', '//', '/.', '@{', trailing '/', '.' or '.lock', at most 200 bytes",
+	Slot:   "0 (the main worktree), 1-999, or slot-N",
+	Rev:    "a branch, tag, or SHA with optional ~N, ^N, @{N}; no '..' ranges, no ':' paths",
+	Path:   "a filesystem path; no control, bidi, or zero-width characters, no leading '-'",
+	Digest: "64 lowercase hex characters (SHA-256)",
+	Name:   "a command id: lowercase words joined by '.', e.g. skill.install",
+}
+
+// Kinds lists every kind in a stable order.
+func Kinds() []Kind { return []Kind{Branch, Slot, Rev, Path, Digest, Name} }
+
+// Describe says what the kind accepts.
+func (k Kind) Describe() string { return descriptions[k] }
+
+var (
+	branchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+-]*$`)
+	slotRe   = regexp.MustCompile(`^(?:[0-9]{1,3}|slot-[0-9]{1,3})$`)
+	revRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+~^@{}-]*$`)
+	digestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$`)
+)
+
+// Check returns why v is refused as kind k, or "" when it is accepted.
+func Check(k Kind, v string) string {
+	if why := universal(v); why != "" {
+		return why
+	}
+	switch k {
+	case Path:
+		return ""
+	case Branch:
+		return branch(v)
+	case Slot:
+		return match(slotRe, v, k)
+	case Rev:
+		if strings.Contains(v, "..") || strings.Contains(v, "//") {
+			return `contains ".." or "//"`
+		}
+		return match(revRe, v, k)
+	case Digest:
+		return match(digestRe, v, k)
+	case Name:
+		return match(nameRe, v, k)
+	}
+	return "has an undeclared input kind " + string(k)
+}
+
+// universal refuses what no kind accepts: empty values, invalid UTF-8,
+// control characters (C0, DEL, C1, which covers ANSI escapes), bidi
+// controls, zero-width characters, and a leading '-' that a downstream
+// program would read as an option.
+func universal(v string) string {
+	if v == "" {
+		return "is empty"
+	}
+	if !utf8.ValidString(v) {
+		return "is not valid UTF-8"
+	}
+	if strings.HasPrefix(v, "-") {
+		return `starts with "-"`
+	}
+	for _, r := range v {
+		switch {
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			return "contains a control character"
+		case isBidi(r):
+			return "contains a Unicode bidi control character"
+		case isZeroWidth(r):
+			return "contains a zero-width character"
+		}
+	}
+	return ""
+}
+
+func isBidi(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C
+}
+
+func isZeroWidth(r rune) bool {
+	return (r >= 0x200B && r <= 0x200D) || r == 0x2060 || r == 0xFEFF
+}
+
+func match(re *regexp.Regexp, v string, k Kind) string {
+	if re.MatchString(v) {
+		return ""
+	}
+	return "is not " + descriptions[k]
+}
+
+func branch(v string) string {
+	if len(v) > 200 {
+		return "is longer than 200 bytes"
+	}
+	if why := match(branchRe, v, Branch); why != "" {
+		return why
+	}
+	for _, bad := range []string{"..", "//", "/."} {
+		if strings.Contains(v, bad) {
+			return "contains " + `"` + bad + `"`
+		}
+	}
+	if strings.HasSuffix(v, "/") || strings.HasSuffix(v, ".") || strings.HasSuffix(v, ".lock") {
+		return `ends with "/", ".", or ".lock"`
+	}
+	return ""
+}
