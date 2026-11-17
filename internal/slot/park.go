@@ -430,6 +430,11 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 				pm.Delivered = DeliveredSquash
 			}
 		}
+		if m.unresolved != "" || m.unproven != "" {
+			// Released at a target origin is not proven to have: delivering
+			// would strand the slot on it, however published the tip is.
+			pm.Delivered = ""
+		}
 		if pm.Delivered == "" {
 			u := map[string]any{"member": m.rel, "branch": m.branch, "tip": m.tip, "unpushed": pm.Unpushed, "truncated": truncated}
 			switch {

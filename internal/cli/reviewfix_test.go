@@ -783,6 +783,39 @@ func TestReviewfixReattachRefusesSymlinkedStore(t *testing.T) {
 	}
 }
 
+func TestReviewfixParkRejectsUnpublishedReleaseGitlink(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feature"))
+	b := filepath.Join(w.slot(1), "libs/b")
+	old := w.git(b, "rev-parse", "HEAD")
+	future := w.commit(b, "unpublished release target")
+	// feature stays at old, which origin has; only future is unpublished.
+	w.git(b, "switch", "-q", "--detach", old)
+	w.git(b, "update-ref", "refs/heads/feature", old, future)
+	w.git(b, "switch", "-q", "feature")
+	pc := filepath.Join(w.root, "release-parent")
+	w.git(w.root, "clone", "-q", w.origin, pc)
+	w.git(pc, "update-index", "--cacheinfo", "160000,"+future+",libs/b")
+	w.git(pc, "commit", "-q", "-m", "origin's main records an unpublished libs/b commit")
+	w.git(pc, "push", "-q", "origin", "main")
+
+	e := wantError(t, w.do("park", "1"), 5, envelope.CodeUnpushedCommits)
+	var reason string
+	for _, m := range e["details"].(map[string]any)["members"].([]any) {
+		if m := m.(map[string]any); m["member"] == "libs/b" {
+			reason, _ = m["reason"].(string)
+		}
+	}
+	if !strings.Contains(reason, "no origin ref") {
+		t.Fatalf("libs/b must be refused for its unpublished release target: %v", e)
+	}
+	if br := w.git(b, "branch", "--show-current"); br != "feature" {
+		t.Fatalf("park moved libs/b: %q", br)
+	}
+	// An abandon is not blocked by it.
+	wantOK(t, w.do("park", "1", "--discard", "--confirm", "1"))
+}
+
 // tagOnlyCommit makes a commit in libs/b's origin that only tag v2.0
 // reaches (no branch), pins origin's main to it, and returns it.
 func (w *subWorld) tagOnlyCommit() string {
