@@ -205,10 +205,14 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	if req.DryRun {
 		return res, warnings, nil
 	}
-	if err := r.applyPark(ctx, s, plan, members); err != nil {
+	kept, err := r.applyPark(ctx, s, plan, members)
+	if err != nil {
 		return ParkResult{}, nil, err
 	}
 	res.Head = start.SHA
+	if len(kept) > 0 {
+		warnings = append(warnings, "kept "+strings.Join(kept, ", ")+": ignored before the abandon restored the tracked ignore rules, which do not ignore them; ls shows them as changes until you move or delete them")
+	}
 	return res, warnings, nil
 }
 
@@ -503,23 +507,29 @@ func slotRel(memberRel, p string) string {
 // parent moved, Broken (submodule_detached), whose fix is `assign <b>`
 // then park again; after it moved, Attached{DetachedByUser}, which a rerun
 // releases but whose branches it no longer knows, so they stay (nothing is
-// lost either way).
-func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) error {
+// lost either way). kept are the slot paths an abandon left as changes:
+// files that were ignored until it restored the tracked ignore rules.
+func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) (kept []string, err error) {
 	discarded := plan.Outcome == OutcomeAbandon
 	if discarded {
 		for i := len(members) - 1; i >= 0; i-- {
-			if err := members[i].discard(ctx); err != nil {
+			left, err := members[i].discard(ctx)
+			if err != nil {
 				// Some of the discard may have run; say so.
-				return changed(err)
+				return nil, changed(err)
+			}
+			for _, p := range left {
+				kept = append(kept, slotRel(members[i].rel, p))
 			}
 		}
+		sort.Strings(kept)
 	}
 	var steps []*step
 	for _, m := range members[1:] {
 		steps = append(steps, &step{rel: m.rel, dir: m.dir, git: m.git, action: ActionDetached, branch: m.branch, at: m.target, prevBranch: m.branch, prevHead: m.tip})
 	}
 	parentM := members[0]
-	err := r.apply(ctx, steps, func() error {
+	err = r.apply(ctx, steps, func() error {
 		if err := r.inject(ctx, "apply", "."); err != nil {
 			return err
 		}
@@ -529,7 +539,7 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		if discarded {
 			err = changed(err)
 		}
-		return err
+		return nil, err
 	}
 	var failed []any
 	var first error
@@ -544,36 +554,43 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		}
 	}
 	if err := writeMark(s.adminDir, MarkFree); err != nil {
-		return changed(err)
+		return nil, changed(err)
 	}
 	if first != nil {
-		return envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
+		return nil, envelope.New(envelope.CodeGitFailed, "%s is released, but %d branch(es) moved after park checked them and were kept: %s", plan.SlotID, len(failed), envelope.As(first).Message).
 			WithDetails(map[string]any{"kept": failed}).MarkChanged()
 	}
-	return nil
+	return kept, nil
 }
 
-// discard drops the member's changes: tracked paths back to HEAD (index
-// and worktree), untracked files and directories removed, ignored files
-// and its orphan dirs kept.
-func (m *parkMember) discard(ctx context.Context) error {
+// discard drops the member's changes: untracked files and directories
+// removed, then tracked paths back to HEAD (index and worktree); ignored
+// files and its orphan dirs are kept. The clean runs first, under the
+// ignore rules the plan was made with, so it deletes exactly the untracked
+// paths the plan lists; restoring a tracked .gitignore afterwards may stop
+// ignoring a file, which stays (I3) and is returned in left.
+func (m *parkMember) discard(ctx context.Context) (left []string, err error) {
+	clean, err := gitx.CleanUntracked(m.keep...)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.git.Run(ctx, clean.With(gitx.AllowDiscard)); err != nil {
+		return nil, err
+	}
 	tracked, err := m.tracksAnything(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// restore's "." matches nothing (and fails) when neither HEAD nor the
 	// index lists a path; there is nothing tracked to restore then.
-	if tracked {
-		if _, err := m.git.Run(ctx, gitx.RestoreTracked().With(gitx.AllowDiscard)); err != nil {
-			return err
-		}
+	if !tracked {
+		return nil, nil
 	}
-	clean, err := gitx.CleanUntracked(m.keep...)
-	if err != nil {
-		return err
+	if _, err := m.git.Run(ctx, gitx.RestoreTracked().With(gitx.AllowDiscard)); err != nil {
+		return nil, err
 	}
-	_, err = m.git.Run(ctx, clean.With(gitx.AllowDiscard))
-	return err
+	changes, _, err := memberChanges(ctx, m.git, m.gitDir)
+	return changes, err
 }
 
 // tracksAnything: HEAD's tree or the index lists a path.

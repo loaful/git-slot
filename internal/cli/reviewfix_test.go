@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/est7/git-slot/internal/envelope"
@@ -209,5 +210,57 @@ func TestReviewfixRemoveRejectsSymlinkSlotRoot(t *testing.T) {
 	}
 	if fi, err := os.Lstat(w.slot(1)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("the symlink itself must stay as it was: %v %v", fi, err)
+	}
+}
+
+func TestReviewfixAbandonKeepsFilesIgnoredBeforeRestore(t *testing.T) {
+	w := newRepoWorld(t)
+	sw := w.subWorld()
+	sw.write(filepath.Join(w.repo, ".gitignore"), "baseline-cache/\n")
+	w.git(w.repo, "add", ".gitignore")
+	w.git(w.repo, "commit", "-q", "-m", "baseline ignore")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	data(t, w.do("assign", "feature"))
+	sw.write(filepath.Join(w.slot(1), ".gitignore"), "baseline-cache/\nlocal-cache/\n")
+	cache := filepath.Join(w.slot(1), "local-cache", "valuable")
+	sw.write(cache, "warm payload\n")
+	baseline := filepath.Join(w.slot(1), "baseline-cache", "kept")
+	sw.write(baseline, "still ignored\n")
+	stray := filepath.Join(w.slot(1), "stray.txt")
+	sw.write(stray, "untracked, discarded\n")
+	w.git(w.slot(1), "check-ignore", "local-cache/valuable")
+
+	r := w.do("park", "1", "--discard", "--confirm", "1")
+	m := wantOK(t, r)
+	d := m["data"].(map[string]any)
+	if got := d["discard"].([]any); len(got) != 2 || got[0] != ".gitignore" || got[1] != "stray.txt" {
+		t.Fatalf("discard must list exactly what abandon drops: %v", got)
+	}
+	for _, f := range []string{cache, baseline} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("abandon deleted an ignored file %s: %v", f, err)
+		}
+	}
+	if b, _ := os.ReadFile(cache); string(b) != "warm payload\n" {
+		t.Fatalf("ignored file changed: %q", b)
+	}
+	if _, err := os.Stat(stray); !os.IsNotExist(err) {
+		t.Fatalf("the untracked file was not discarded: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(w.slot(1), ".gitignore")); string(b) != "baseline-cache/\n" {
+		t.Fatalf(".gitignore not restored: %q", b)
+	}
+	warned := false
+	for _, x := range m["warnings"].([]any) {
+		if s, _ := x.(string); strings.Contains(s, "local-cache/valuable") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("park must say it kept a file the restored ignore rules no longer ignore: %v", m["warnings"])
+	}
+	ls := rows(t, w.do("ls"))
+	if ls[0]["state"] != "broken" || !hasProblem(ls[0], "dirty", ".") {
+		t.Fatalf("ls must show the kept file as a change: %v", ls[0])
 	}
 }
