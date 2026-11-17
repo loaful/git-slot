@@ -43,9 +43,11 @@ type ParkRequest struct {
 	// Wait bounds the wait for the slot's lock.
 	Wait time.Duration
 	// Gate runs on the plan under the slot lock, before the first write
-	// and before a refusal is reported; it is skipped in a dry run. An
-	// error stops park with nothing changed. The CLI checks --confirm here.
-	Gate func(ParkPlan) error
+	// and before a refusal is reported; it is skipped in a dry run.
+	// refusal is the error park returns when the gate passes (nil: park
+	// will write). An error stops park with nothing changed. The CLI checks
+	// --confirm here, and compares the plan with its pre-park hooks' plan.
+	Gate func(plan ParkPlan, refusal error) error
 }
 
 // ParkPlan is everything park will do, computed before any write. It is
@@ -164,7 +166,7 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		for _, o := range v.Orphans {
 			plan.OrphanDirs = append(plan.OrphanDirs, o.Member)
 		}
-		if err := gate(req, plan); err != nil {
+		if err := gate(req, plan, nil); err != nil {
 			return ParkResult{}, nil, err
 		}
 		return ParkResult{ParkPlan: plan, DryRun: req.DryRun, Head: v.Head}, nil, nil
@@ -189,7 +191,7 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		return ParkResult{}, nil, err
 	}
 	if !req.DryRun {
-		if err := gate(req, plan); err != nil {
+		if err := gate(req, plan, refusal); err != nil {
 			return ParkResult{}, nil, err
 		}
 	}
@@ -207,11 +209,11 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	return res, warnings, nil
 }
 
-func gate(req ParkRequest, plan ParkPlan) error {
+func gate(req ParkRequest, plan ParkPlan, refusal error) error {
 	if req.DryRun || req.Gate == nil {
 		return nil
 	}
-	return req.Gate(plan)
+	return req.Gate(plan, refusal)
 }
 
 // branchOf is the branch a state says the slot holds, "" for none.

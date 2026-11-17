@@ -31,6 +31,7 @@ func slotVerbs() []*registry.Verb {
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
 				{Name: "no-cd", Kind: registry.FlagBool, Help: "do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)"},
+				noHooksFlag,
 			},
 			Guardrails: []string{
 				"rerunning for a branch a slot already holds returns that slot with changed: false",
@@ -39,6 +40,7 @@ func slotVerbs() []*registry.Verb {
 				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
 				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: created at the parent's recorded commit, kept when the branch contains it, fast-forwarded when behind; a diverged one is anchor_conflict and a changed one dirty (exit 5, nothing changed); a failed clone is submodules_incomplete (exit 7) and rerunning retries it",
+				hookGuardrail("pre-create and post-create (only when it creates a slot), pre-assign, post-assign") + "; a failing post-create leaves the new slot free (hook_failed, exit 5)",
 			},
 			Examples: []string{"git-slot assign feat/login", "git-slot assign fix/crash --from v2.3.1", "git-slot assign feat/login --dry-run --json"},
 			Run:      runAssign, Text: textAssign,
@@ -54,6 +56,7 @@ func slotVerbs() []*registry.Verb {
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the plan (members, release targets, delivery, paths an abandon discards) or the refusal; change nothing and fetch nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
+				noHooksFlag,
 			},
 			Confirm: &registry.Confirm{Flag: "confirm", Target: "target", When: "discard", Resolved: "the slot <target> resolves to (a branch confirms by its slot)"},
 			Guardrails: []string{
@@ -63,6 +66,7 @@ func slotVerbs() []*registry.Verb {
 				"--discard --confirm <slot> first drops tracked changes and untracked files in every member (git restore and git clean -fd, never -x: ignored files such as build caches stay), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
 				"a submodule R' no longer declares keeps its directory, reported as orphan_dir in ls; cleanliness checks skip it",
 				"a switch that would overwrite an ignored file refuses (git_failed) and switches back what moved",
+				hookGuardrail("pre-park, post-park") + "; --confirm is checked before any hook runs",
 			},
 			Examples: []string{"git-slot park feat/login", "git-slot park 3 --dry-run", "git-slot park feat/login --discard --confirm 3"},
 			Run:      runPark, Text: textPark,
@@ -95,12 +99,14 @@ func slotVerbs() []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "confirm", Kind: registry.FlagString, Input: sanitize.Slot, Help: "repeat the slot to confirm; -y/--yes does not"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "check that the slot could be removed; change nothing"},
+				noHooksFlag,
 			},
 			Confirm: &registry.Confirm{Flag: "confirm", Target: "slot"},
 			Guardrails: []string{
 				"only a free slot (detached, clean, nothing stranded) goes, through git's non-force worktree remove",
 				"its ignored files (build caches) go with it",
 				"a slot with submodules goes too: its submodule directories are emptied and its module stores deleted, unless a store holds local branches (precondition_failed) or a submodule path passes a symlink",
+				hookGuardrail("pre-remove, post-remove (run from slot 0)"),
 			},
 			Examples: []string{"git-slot remove 3 --dry-run", "git-slot remove 3 --confirm 3"},
 			Run:      runRemove, Text: textRemove,
@@ -140,22 +146,58 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	stateDir, err := env.StateDir()
+	hc, err := loadHookContext(env, repo)
 	if err != nil {
 		return registry.Result{}, err
 	}
-	cfg, err := config.Load(config.ProjectFile(repo.Main), config.UserFile(stateDir))
+	hooks, err := verifyHooks(env, in, hc, "assign")
 	if err != nil {
 		return registry.Result{}, err
 	}
-	res, warnings, err := repo.Assign(ctx, slot.AssignRequest{
+	defer hooks.Close()
+	req := slot.AssignRequest{
 		Branch: in.Arg("branch"), From: in.Str("from"), Slot: slotFlag(in),
-		DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"), MaxSlots: cfg.MaxSlots,
-	})
+		DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"), MaxSlots: hc.cfg.MaxSlots,
+	}
+	failed := func(err error) (registry.Result, error) { return registry.Result{LogPath: hooks.LogPath()}, err }
+	if hooks.Has(config.PreCreate) || hooks.Has(config.PreAssign) {
+		pre, err := preflight(func(gate func(slot.AssignPlan) error) error {
+			r := req
+			r.Gate = gate
+			_, _, err := repo.Assign(ctx, r)
+			return err
+		})
+		if err != nil {
+			return failed(err)
+		}
+		if pre.CreatedSlot {
+			if err := hooks.Run(ctx, assignEvent(config.PreCreate, repo.Main, pre, pre)); err != nil {
+				return failed(err)
+			}
+		}
+		if err := hooks.Run(ctx, assignEvent(config.PreAssign, repo.Main, pre, pre)); err != nil {
+			return failed(err)
+		}
+		req.Gate = func(now slot.AssignPlan) error {
+			if !slot.SameActions(pre.Actions(), now.Actions()) {
+				return planChanged(now.SlotID, pre.Actions(), now.Actions())
+			}
+			return nil
+		}
+	}
+	if hooks.Has(config.PostCreate) {
+		req.Created = assignCreated(ctx, hooks, repo.Main)
+	}
+	res, warnings, err := repo.Assign(ctx, req)
 	if err != nil {
-		return registry.Result{}, err
+		return failed(err)
 	}
 	out := registry.Result{Data: res, Warnings: warnings}
+	if err := hooks.Run(ctx, assignEvent(config.PostAssign, repo.Main, res.AssignPlan, res)); err != nil {
+		out.LogPath = hooks.LogPath()
+		return out, postFailed(err, res.Changed)
+	}
+	out.LogPath = hooks.LogPath()
 	if n := len(res.SubmodulesUninitialized); n > 0 {
 		// The slot holds the branch; the clones that failed are what is
 		// missing (exit 7), and rerunning assign retries them.
@@ -328,30 +370,94 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	verb := env.Registry.Find("park")
-	res, warnings, err := repo.Park(ctx, slot.ParkRequest{
-		Target: in.Arg("target"), Discard: in.Bool("discard"), DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"),
-		Gate: func(p slot.ParkPlan) error {
-			if e := verb.Confirmation(in, env.Dir, slot.ID(p.Slot)); e != nil {
-				// Say everything an abandon loses: the paths it discards and
-				// the commits that no origin has once the branches go.
-				dropped := []map[string]any{}
-				for _, m := range p.Members {
-					if m.Delivered == "" && len(m.Unpushed) > 0 {
-						dropped = append(dropped, map[string]any{"member": m.Path, "branch": m.Branch, "unpushed": m.Unpushed, "truncated": m.Truncated})
-					}
-				}
-				d := e.Details.(map[string]any)
-				d["paths"], d["commits"] = p.Discard, dropped
-				return e
-			}
-			return nil
-		},
-	})
+	hooks, err := openHooks(env, in, repo, "park")
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return registry.Result{Data: res, Warnings: warnings}, nil
+	defer hooks.Close()
+	failed := func(err error) (registry.Result, error) { return registry.Result{LogPath: hooks.LogPath()}, err }
+	confirm := parkConfirmation(env, in)
+	req := slot.ParkRequest{
+		Target: in.Arg("target"), Discard: in.Bool("discard"), DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"),
+		Gate: func(p slot.ParkPlan, _ error) error { return confirm(p) },
+	}
+	if hooks.Has(config.PrePark) {
+		type planned struct {
+			plan    slot.ParkPlan
+			refusal error
+		}
+		pre, err := preflight(func(gate func(planned) error) error {
+			r := req
+			r.Gate = func(p slot.ParkPlan, refusal error) error {
+				if err := confirm(p); err != nil {
+					return err
+				}
+				return gate(planned{p, refusal})
+			}
+			_, _, err := repo.Park(ctx, r)
+			return err
+		})
+		if err == nil {
+			err = pre.refusal
+		}
+		if err != nil {
+			return failed(err)
+		}
+		ev, err := parkEvent(ctx, repo, config.PrePark, pre.plan, pre.plan)
+		if err == nil {
+			err = hooks.Run(ctx, ev)
+		}
+		if err != nil {
+			return failed(err)
+		}
+		req.Gate = func(now slot.ParkPlan, _ error) error {
+			if err := confirm(now); err != nil {
+				return err
+			}
+			if !slot.SameActions(pre.plan.Actions(), now.Actions()) {
+				return planChanged(now.SlotID, pre.plan.Actions(), now.Actions())
+			}
+			return nil
+		}
+	}
+	res, warnings, err := repo.Park(ctx, req)
+	if err != nil {
+		return failed(err)
+	}
+	out := registry.Result{Data: res, Warnings: warnings}
+	if hooks.Has(config.PostPark) {
+		ev, err := parkEvent(ctx, repo, config.PostPark, res.ParkPlan, res)
+		if err == nil {
+			err = hooks.Run(ctx, ev)
+		}
+		out.LogPath = hooks.LogPath()
+		if err != nil {
+			return out, postFailed(err, res.Changed)
+		}
+	}
+	return out, nil
+}
+
+// parkConfirmation checks park's --confirm against the slot the plan
+// names (a branch target confirms by its slot).
+func parkConfirmation(env *registry.Env, in registry.Input) func(slot.ParkPlan) error {
+	verb := env.Registry.Find("park")
+	return func(p slot.ParkPlan) error {
+		if e := verb.Confirmation(in, env.Dir, slot.ID(p.Slot)); e != nil {
+			// Say everything an abandon loses: the paths it discards and
+			// the commits that no origin has once the branches go.
+			dropped := []map[string]any{}
+			for _, m := range p.Members {
+				if m.Delivered == "" && len(m.Unpushed) > 0 {
+					dropped = append(dropped, map[string]any{"member": m.Path, "branch": m.Branch, "unpushed": m.Unpushed, "truncated": m.Truncated})
+				}
+			}
+			d := e.Details.(map[string]any)
+			d["paths"], d["commits"] = p.Discard, dropped
+			return e
+		}
+		return nil
+	}
 }
 
 func textPark(d any) string {
@@ -398,19 +504,55 @@ func short(sha string) string {
 	return sha
 }
 
+// defaultTimeout bounds a verb that has no --timeout.
+const defaultTimeout = 2 * time.Minute
+
 func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
 	repo, err := openRepo(ctx, env)
 	if err != nil {
 		return registry.Result{}, err
 	}
-	n, _ := sanitize.SlotNumber(in.Arg("slot"))
-	res, err := repo.Remove(ctx, n, in.Bool("dry-run"), lock.DefaultWait)
+	hooks, err := openHooks(env, in, repo, "remove")
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return registry.Result{Data: res}, nil
+	defer hooks.Close()
+	failed := func(err error) (registry.Result, error) { return registry.Result{LogPath: hooks.LogPath()}, err }
+	n, _ := sanitize.SlotNumber(in.Arg("slot"))
+	req := slot.RemoveRequest{Slot: n, DryRun: in.Bool("dry-run"), Wait: lock.DefaultWait}
+	if hooks.Has(config.PreRemove) {
+		pre, err := preflight(func(gate func(slot.RemovePlan) error) error {
+			r := req
+			r.Gate = gate
+			_, err := repo.Remove(ctx, r)
+			return err
+		})
+		if err == nil {
+			err = hooks.Run(ctx, removeEvent(config.PreRemove, repo.Main, pre, pre))
+		}
+		if err != nil {
+			return failed(err)
+		}
+		req.Gate = func(now slot.RemovePlan) error {
+			if !slot.SameActions(pre.Actions(), now.Actions()) {
+				return planChanged(now.SlotID, pre.Actions(), now.Actions())
+			}
+			return nil
+		}
+	}
+	res, err := repo.Remove(ctx, req)
+	if err != nil {
+		return failed(err)
+	}
+	out := registry.Result{Data: res}
+	if err := hooks.Run(ctx, removeEvent(config.PostRemove, repo.Main, res.RemovePlan, res)); err != nil {
+		out.LogPath = hooks.LogPath()
+		return out, postFailed(err, res.Changed)
+	}
+	out.LogPath = hooks.LogPath()
+	return out, nil
 }
 
 func textRemove(d any) string {
@@ -419,4 +561,9 @@ func textRemove(d any) string {
 		return fmt.Sprintf("would remove %s %s", r.SlotID, r.Path)
 	}
 	return fmt.Sprintf("removed %s %s", r.SlotID, r.Path)
+}
+
+// hookGuardrail is the hook line of a mutating verb's guardrails.
+func hookGuardrail(phases string) string {
+	return "runs hooks " + phases + ": every project hook it could run must be approved first (hook_unapproved, exit 6, nothing written); a failing pre-* hook is hook_rejected (exit 5, nothing written), a plan that changed before the lock is plan_changed (exit 5, retryable), a failing post-* hook after success is hook_failed (exit 7); hook output goes to meta.log_path; --dry-run and --no-hooks run none"
 }

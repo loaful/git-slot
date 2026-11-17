@@ -12,19 +12,43 @@ import (
 	"github.com/est7/git-slot/internal/sanitize"
 )
 
-// RemoveResult is remove's data.
-type RemoveResult struct {
-	Slot    int    `json:"slot"`
-	SlotID  string `json:"slot_id"`
-	Path    string `json:"path"`
-	Changed bool   `json:"changed"`
-	DryRun  bool   `json:"dry_run"`
+// RemoveRequest is one `git-slot remove`.
+type RemoveRequest struct {
+	Slot   int
+	DryRun bool
+	// Wait bounds the wait for the slot's lock.
+	Wait time.Duration
+	// Gate runs on the plan under the slot lock, after every check and
+	// before the first write; it is skipped in a dry run. An error stops
+	// remove with nothing changed.
+	Gate func(RemovePlan) error
 }
 
-// Remove deletes slot n's worktree. Only a Free slot (clean, detached,
-// nothing stranded) goes, through git's own non-force remove; slot 0 never
-// does. The caller has checked --confirm.
-func (r *Repo) Remove(ctx context.Context, n int, dryRun bool, wait time.Duration) (RemoveResult, error) {
+// RemovePlan is what remove will delete: what pre-remove hooks receive.
+type RemovePlan struct {
+	Slot   int    `json:"slot"`
+	SlotID string `json:"slot_id"`
+	Path   string `json:"path"`
+	Head   string `json:"head"`
+	// SubmodulesInitialized are the submodules whose checkouts and module
+	// stores go with the slot; SubmodulesUninitialized the active ones the
+	// slot never cloned (slot-relative).
+	SubmodulesInitialized   []string `json:"submodules_initialized"`
+	SubmodulesUninitialized []string `json:"submodules_uninitialized"`
+}
+
+// RemoveResult is remove's data.
+type RemoveResult struct {
+	RemovePlan
+	Changed bool `json:"changed"`
+	DryRun  bool `json:"dry_run"`
+}
+
+// Remove deletes slot req.Slot's worktree. Only a Free slot (clean,
+// detached, nothing stranded) goes, through git's own non-force remove;
+// slot 0 never does. The caller has checked --confirm.
+func (r *Repo) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, error) {
+	n, dryRun, wait := req.Slot, req.DryRun, req.Wait
 	if n == 0 {
 		return RemoveResult{}, mainWorktree(r.Main)
 	}
@@ -52,16 +76,27 @@ func (r *Repo) Remove(ctx context.Context, n int, dryRun bool, wait time.Duratio
 	if err != nil {
 		return RemoveResult{}, err
 	}
-	if _, free := st.(Free); !free {
+	free, isFree := st.(Free)
+	if !isFree {
 		return RemoveResult{}, notFree(s, st)
 	}
 	teardown, err := r.submoduleTeardown(ctx, s)
 	if err != nil {
 		return RemoveResult{}, err
 	}
-	res := RemoveResult{Slot: n, SlotID: ID(n), Path: s.Path, Changed: true, DryRun: dryRun}
+	init, uninit, err := r.submodulePaths(ctx, s)
+	if err != nil {
+		return RemoveResult{}, err
+	}
+	res := RemoveResult{RemovePlan: RemovePlan{Slot: n, SlotID: ID(n), Path: s.Path, Head: free.Head,
+		SubmodulesInitialized: init, SubmodulesUninitialized: uninit}, Changed: true, DryRun: dryRun}
 	if dryRun {
 		return res, nil
+	}
+	if req.Gate != nil {
+		if err := req.Gate(res.RemovePlan); err != nil {
+			return RemoveResult{}, err
+		}
 	}
 	if err := teardown(); err != nil {
 		return RemoveResult{}, err

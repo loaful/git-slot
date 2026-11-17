@@ -742,3 +742,79 @@ func joinRel(base, p string) string {
 	}
 	return base + "/" + p
 }
+
+// submodulePaths splits the slot's active submodules, nested ones under an
+// initialized container included, into those materialized in the slot and
+// those that are not (no clone, or a directory or git dir that is gone),
+// as slot-relative paths in walk order: the values hooks get as
+// GIT_SLOT_SUBMODULES_INITIALIZED and GIT_SLOT_SUBMODULES_UNINITIALIZED.
+func (r *Repo) submodulePaths(ctx context.Context, s Slot) (initialized, uninitialized []string, err error) {
+	initialized, uninitialized = []string{}, []string{}
+	root, err := r.rootFrame(ctx, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	var visit func(f frame) error
+	visit = func(f frame) error {
+		_, head, err := r.git.In(f.dir).HeadBranch(ctx)
+		if err != nil || head == "" {
+			return err
+		}
+		decl, err := r.declaredAt(ctx, f, head)
+		if err != nil {
+			return err
+		}
+		for _, d := range decl {
+			if !d.active {
+				continue
+			}
+			sm := r.subOf(f, d)
+			if _, err := os.Stat(sm.dir); errors.Is(err, os.ErrNotExist) || sm.dangling() || !sm.materialized() {
+				uninitialized = append(uninitialized, sm.rel)
+				continue
+			}
+			initialized = append(initialized, sm.rel)
+			if err := visit(sm.frameOf()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return initialized, uninitialized, visit(root)
+}
+
+// CreateData is the create event's data for slot n as it is now, for
+// `hook run pre-create|post-create`: what post-create hooks get when
+// assign creates a slot. It reads only.
+func (r *Repo) CreateData(ctx context.Context, n int) (CreateResult, error) {
+	if n == 0 {
+		return CreateResult{}, mainWorktree(r.Main)
+	}
+	p, err := r.scan(ctx)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	s, ok := p.find(n)
+	if !ok || s.wt == nil {
+		return CreateResult{}, slotNotFound(n)
+	}
+	branch, head, err := r.git.In(s.Path).HeadBranch(ctx)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	return r.created(ctx, s, branch, head)
+}
+
+// SubmodulePaths is submodulePaths for slot n as it is now; a slot that
+// does not exist has none.
+func (r *Repo) SubmodulePaths(ctx context.Context, n int) (initialized, uninitialized []string, err error) {
+	p, err := r.scan(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, ok := p.find(n)
+	if !ok || s.wt == nil {
+		return []string{}, []string{}, nil
+	}
+	return r.submodulePaths(ctx, s)
+}
