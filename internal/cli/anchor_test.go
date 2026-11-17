@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/est7/git-slot/internal/envelope"
@@ -147,4 +150,103 @@ func TestRollbackParentFailureUndoesSubmodules(t *testing.T) {
 	if res := data(t, w.do("assign", "c")); res["slot"] != float64(1) {
 		t.Fatalf("assign after the cause is gone: %v", res)
 	}
+}
+
+// fingerprint records every path under root with its size, mode, and
+// modification time, except the lock files every assign takes.
+func fingerprint(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.Contains(p, filepath.Join(".git", "git-slot", "locks")) {
+			return nil
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if fi.IsDir() {
+			// A directory's own mtime moves with the lock dir; its
+			// entries say whether its content changed.
+			if !strings.HasSuffix(p, filepath.Join(".git", "git-slot")) {
+				out[p] = "dir"
+			}
+			return nil
+		}
+		out[p] = fmt.Sprintf("%d %v %d", fi.Size(), fi.Mode(), fi.ModTime().UnixNano())
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func sameDisk(t *testing.T, before, after map[string]string) {
+	t.Helper()
+	for p, v := range after {
+		if before[p] != v {
+			t.Errorf("dry run changed %s", p)
+		}
+	}
+	for p := range before {
+		if _, ok := after[p]; !ok {
+			t.Errorf("dry run removed %s", p)
+		}
+	}
+}
+
+// TestAnchorDryRunPlansWhatTheRunApplies: a dry run reports, per
+// submodule, the materialize and anchor actions the real run then
+// applies, and changes nothing on disk (D2: hooks receive this plan).
+func TestAnchorDryRunPlansWhatTheRunApplies(t *testing.T) {
+	w := newSubWorld(t)
+	check := func(branch string, want map[string][2]string) {
+		t.Helper()
+		before := fingerprint(t, w.root)
+		dry := data(t, w.do("assign", branch, "--dry-run"))
+		sameDisk(t, before, fingerprint(t, w.root))
+		real := data(t, w.do("assign", branch))
+		planned, applied := subRows(t, dry), subRows(t, real)
+		if len(planned) != len(applied) || len(applied) != 3 {
+			t.Fatalf("assign %s: planned %v applied %v", branch, planned, applied)
+		}
+		for path, row := range applied {
+			if fmt.Sprint(planned[path]) != fmt.Sprint(row) {
+				t.Errorf("assign %s %s: dry run planned %v, the run applied %v", branch, path, planned[path], row)
+			}
+			if wnt, ok := want[path]; ok && (row["materialize"] != wnt[0] || row["action"] != wnt[1]) {
+				t.Errorf("assign %s %s: materialize %v action %v, want %v", branch, path, row["materialize"], row["action"], wnt)
+			}
+		}
+		if fmt.Sprint(dry["submodules_initialized"]) != fmt.Sprint(real["submodules_initialized"]) {
+			t.Errorf("initialized: planned %v applied %v", dry["submodules_initialized"], real["submodules_initialized"])
+		}
+	}
+	// A new slot: everything is cloned from slot 0's stores.
+	check("feat", map[string][2]string{"libs/a": {"clone_seed", "created"}, "libs/b": {"clone_seed", "created"}, "libs/a/deep/n": {"clone_seed", "created"}})
+
+	// A reused free slot: libs/a has a branch ahead of its gitlink.
+	s := w.slot(1)
+	a := filepath.Join(s, "libs/a")
+	w.git(a, "switch", "-q", "-c", "ahead")
+	w.write(filepath.Join(a, "ahead.txt"), "x")
+	w.git(a, "add", ".")
+	w.git(a, "commit", "-q", "-m", "ahead")
+	w.git(a, "switch", "-q", "feat")
+	w.park(1, "feat")
+	check("ahead", map[string][2]string{"libs/a": {"present", "switched"}, "libs/b": {"present", "created"}})
+
+	// The slot that holds the branch, with libs/b interrupted mid-checkout:
+	// the idempotent assign heals it.
+	if err := os.Remove(filepath.Join(w.store(1, "bee"), "index")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(s, "libs/b", "dir")); err != nil {
+		t.Fatal(err)
+	}
+	check("ahead", map[string][2]string{"libs/a": {"present", "none"}, "libs/b": {"heal", "none"}})
 }

@@ -51,6 +51,12 @@ type frame struct {
 	rel string
 	// url is its origin URL, the base of relative submodule URLs.
 	url string
+	// read is where git reads its commits: the main worktree for the
+	// parent, the worktree of a materialized submodule, else (planning a
+	// dry run) its store or slot 0's; "" when none has them.
+	read string
+	// live: dir is a checkout whose HEAD is the frame's current commit.
+	live bool
 }
 
 // sub is one active submodule of a slot, a member beside the parent.
@@ -88,14 +94,15 @@ func (r *Repo) rootFrame(ctx context.Context, s Slot) (frame, error) {
 	if url == "" {
 		url = r.Main
 	}
-	return frame{dir: s.Path, gitDir: s.adminDir, seedDir: r.CommonDir, url: url}, nil
+	_, err = os.Stat(s.Path)
+	return frame{dir: s.Path, gitDir: s.adminDir, seedDir: r.CommonDir, url: url, read: r.Main, live: err == nil}, nil
 }
 
 // declaredAt lists the submodules f's commit declares in .gitmodules and
 // records as gitlinks, and which are active by git's own rule on slot 0's
 // config. found is false when the commit has no .gitmodules.
 func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declared, error) {
-	g := r.git.In(f.dir)
+	g := r.git.In(f.read)
 	entries, found, err := g.Gitmodules(ctx, commit)
 	if err != nil || !found {
 		return nil, err
@@ -167,8 +174,10 @@ func (r *Repo) subOf(f frame, d declared) *sub {
 	dir := filepath.Join(f.dir, filepath.FromSlash(d.path))
 	s := &sub{
 		name: d.name, rel: joinRel(f.rel, d.path), dir: dir, url: d.url, gitlink: d.gitlink,
-		store: filepath.Join(f.gitDir, "modules", filepath.FromSlash(d.name)),
-		git:   r.git.In(dir), repo: r,
+		git: r.git.In(dir), repo: r,
+	}
+	if f.gitDir != "" {
+		s.store = filepath.Join(f.gitDir, "modules", filepath.FromSlash(d.name))
 	}
 	if f.seedDir != "" {
 		s.seed = filepath.Join(f.seedDir, "modules", filepath.FromSlash(d.name))
@@ -183,7 +192,50 @@ func (s *sub) frameOf() frame {
 	if !isGitDir(seed) {
 		seed = ""
 	}
-	return frame{dir: s.dir, gitDir: gitDir, seedDir: seed, rel: s.rel, url: s.url}
+	return frame{dir: s.dir, gitDir: gitDir, seedDir: seed, rel: s.rel, url: s.url, read: s.dir, live: true}
+}
+
+// predictedFrame is a submodule not yet materialized as the frame of its
+// own submodules, for a dry run: read from its store, else slot 0's.
+func (s *sub) predictedFrame() frame {
+	f := frame{dir: s.dir, gitDir: s.store, rel: s.rel, url: s.url}
+	if isGitDir(s.seed) {
+		f.seedDir = s.seed
+	}
+	switch {
+	case isGitDir(s.store):
+		f.read = s.store
+	case f.seedDir != "":
+		f.read = f.seedDir
+	}
+	return f
+}
+
+// How materialize brings a submodule into the slot.
+const (
+	MatPresent     = "present"
+	MatHeal        = "heal"
+	MatReattach    = "reattach"
+	MatCloneSeed   = "clone_seed"
+	MatCloneOrigin = "clone_origin"
+)
+
+// materializeHow is what materialize will do for s, read without changing
+// anything.
+func (s *sub) materializeHow(ctx context.Context) (string, error) {
+	switch {
+	case s.materialized():
+		half, err := s.halfCheckout(ctx)
+		if half {
+			return MatHeal, err
+		}
+		return MatPresent, err
+	case isGitDir(s.store):
+		return MatReattach, nil
+	case isGitDir(s.seed):
+		return MatCloneSeed, nil
+	}
+	return MatCloneOrigin, nil
 }
 
 // materialized: the submodule has a git dir in the slot.

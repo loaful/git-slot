@@ -32,7 +32,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
   - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
   - `--from`: start a new branch here instead of origin's default branch
   - `--slot`: use this free slot instead of the lowest one
-  - `--dry-run`: choose the slot and start point and report them; change nothing
+  - `--dry-run`: report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
   - `--no-cd`: do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)

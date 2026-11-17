@@ -27,7 +27,7 @@ func slotVerbs() []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "from", Kind: registry.FlagString, Input: sanitize.Rev, Help: "start a new branch here instead of origin's default branch"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.Slot, Help: "use this free slot instead of the lowest one"},
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "choose the slot and start point and report them; change nothing"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
 				{Name: "no-cd", Kind: registry.FlagBool, Help: "do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)"},

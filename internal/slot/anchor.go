@@ -18,10 +18,14 @@ type SubmoduleResult struct {
 	State  string `json:"state"`
 	Branch string `json:"branch,omitempty"`
 	Head   string `json:"head,omitempty"`
-	// Action is what assign did to its branch: created, switched,
-	// fast_forwarded, or none.
+	// Action is what assign did (or, in a dry run, will do) to its
+	// branch: created, switched, fast_forwarded, or none.
 	Action string `json:"action,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	// Materialize is how it came (or will come) into the slot: present,
+	// heal, reattach (this slot's store), clone_seed (slot 0's store), or
+	// clone_origin.
+	Materialize string `json:"materialize,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // The submodule states and actions in SubmoduleResult.
@@ -81,7 +85,12 @@ type plan struct {
 // gitlink (where nothing can be stranded) or from b itself. Others are
 // left as they are and reported unanchored. Objects a gitlink needs are
 // fetched, which no ref or worktree sees.
-func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string) (*plan, error) {
+//
+// dry plans without materializing or fetching: a submodule not yet in the
+// slot is planned as materialize would leave it (Materialize says how),
+// read from its store or slot 0's, so a dry run shows the plan a real run
+// applies.
+func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dry bool) (*plan, error) {
 	root, err := r.rootFrame(ctx, s)
 	if err != nil {
 		return nil, err
@@ -93,9 +102,11 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string) (*
 		if err != nil {
 			return err
 		}
-		_, curHead, err := r.git.In(f.dir).HeadBranch(ctx)
-		if err != nil {
-			return err
+		curHead := ""
+		if f.live {
+			if _, curHead, err = r.git.In(f.dir).HeadBranch(ctx); err != nil {
+				return err
+			}
 		}
 		for _, d := range decl {
 			sm := r.subOf(f, d)
@@ -105,12 +116,21 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string) (*
 				p.rows = append(p.rows, row)
 				continue
 			}
-			if !sm.materialized() {
+			how, err := sm.materializeHow(ctx)
+			if err != nil {
+				return err
+			}
+			row.Materialize = how
+			if how != MatPresent && !dry {
+				// materialize ran first: what is not present now failed.
 				row.State, row.Reason = SubUninitialized, "not cloned in this slot"
+				if sm.materialized() {
+					row.State, row.Reason = SubUnanchored, "its interrupted checkout could not be healed"
+				}
 				p.rows = append(p.rows, row)
 				continue
 			}
-			st, why, err := r.planSub(ctx, sm, f, curHead, branch)
+			st, why, err := r.planSub(ctx, sm, how, f, curHead, branch, dry)
 			if err != nil {
 				return err
 			}
@@ -119,10 +139,23 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string) (*
 				p.rows = append(p.rows, row)
 				continue
 			}
-			row.State, row.Branch, row.Head, row.Action = SubAnchored, branch, st.at, st.action
+			row.State, row.Branch, row.Head, row.Action, row.Reason = SubAnchored, branch, st.at, st.action, why
 			p.rows = append(p.rows, row)
 			p.steps = append(p.steps, st)
-			if err := visit(sm.frameOf(), st.at); err != nil {
+			next := sm.frameOf()
+			if how != MatPresent {
+				next = sm.predictedFrame()
+			}
+			if next.read == "" || st.at == "" {
+				continue
+			}
+			if _, found, err := r.git.In(next.read).Commit(ctx, st.at); err != nil || !found {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			if err := visit(next, st.at); err != nil {
 				return err
 			}
 		}
@@ -132,59 +165,96 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string) (*
 }
 
 // planSub decides sm's step. A nil step with a reason leaves sm as it is.
-func (r *Repo) planSub(ctx context.Context, sm *sub, f frame, containerHead, branch string) (*step, string, error) {
-	on, head, err := sm.git.HeadBranch(ctx)
-	if err != nil {
-		return nil, "", err
+// how is sm's materialize action; for a dry run of one not yet present,
+// refs are read from its store (heal, reattach), and a new clone has none.
+func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, containerHead, branch string, dry bool) (*step, string, error) {
+	q := sm.git
+	fresh := how == MatCloneSeed || how == MatCloneOrigin
+	if how == MatHeal || how == MatReattach {
+		q = sm.git.In(sm.store)
+		if how == MatHeal {
+			gitDir, _ := gitDirOf(sm.dir)
+			q = sm.git.In(gitDir)
+		}
+	}
+	var on, head string
+	if !fresh {
+		var err error
+		if on, head, err = q.HeadBranch(ctx); err != nil {
+			return nil, "", err
+		}
 	}
 	st := &step{rel: sm.rel, dir: sm.dir, git: sm.git, branch: branch, prevBranch: on, prevHead: head}
-	if on == branch {
+	if !fresh && on == branch {
 		// Already anchored: nothing moves, so neither ancestry nor
 		// cleanliness matters; only the upstream is repaired.
 		st.action, st.at = ActionNone, head
+		if how != MatPresent {
+			return st, "", nil
+		}
 		ps, err := sm.upstreamProblem(ctx, branch)
 		st.stripUpstream = len(ps) > 0
 		return st, "", err
 	}
-	cur, err := r.git.In(f.dir).Gitlinks(ctx, containerHead, []string{relIn(f, sm)})
-	if err != nil {
-		return nil, "", err
+	if !fresh && containerHead != "" {
+		cur, err := r.git.In(f.read).Gitlinks(ctx, containerHead, []string{relIn(f, sm)})
+		if err != nil {
+			return nil, "", err
+		}
+		switch {
+		case on != "":
+			return nil, "on branch " + on + "; switch it to " + branch + " yourself", nil
+		case head != cur[relIn(f, sm)]:
+			return nil, "detached at " + short(head) + ", not at the commit its parent records; name that commit before switching it to " + branch, nil
+		}
 	}
-	switch {
-	case on != "":
-		return nil, "on branch " + on + "; switch it to " + branch + " yourself", nil
-	case head != cur[relIn(f, sm)]:
-		return nil, "detached at " + short(head) + ", not at the commit its parent records; name that commit before switching it to " + branch, nil
+	if how == MatPresent {
+		if err := sm.preflightClean(ctx); err != nil {
+			return nil, "", err
+		}
 	}
-	if err := sm.preflightClean(ctx); err != nil {
-		return nil, "", err
+	if fresh {
+		// A new clone has no local branch; origin/b, when origin has it,
+		// is known only after a clone of origin.
+		st.action, st.at = ActionCreated, sm.gitlink
+		if how == MatCloneOrigin {
+			return st, "planned before cloning: origin/" + branch + " is checked once origin is cloned", nil
+		}
+		return st, "", nil
 	}
-	if err := sm.ensureCommit(ctx, sm.gitlink, nil); err != nil {
-		return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s: its parent records %s, which neither this slot, slot 0, nor origin has", sm.rel, short(sm.gitlink)).
-			WithDetails(map[string]any{"member": sm.rel, "gitlink": sm.gitlink, "fetch_error": envelope.As(err)})
+	g := sm.gitlink
+	if dry {
+		if _, found, err := q.Commit(ctx, g); err != nil || !found {
+			if err == nil {
+				err = r.decideWithoutG(ctx, q, st, branch, g)
+			}
+			return st, "planned before fetching " + short(g) + ": the ancestry of " + branch + " is checked after the fetch", err
+		}
+	} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
+		return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s: its parent records %s, which neither this slot, slot 0, nor origin has", sm.rel, short(g)).
+			WithDetails(map[string]any{"member": sm.rel, "gitlink": g, "fetch_error": envelope.As(err)})
 	}
-	local, hasLocal, err := sm.git.Commit(ctx, "refs/heads/"+branch)
+	local, hasLocal, err := q.Commit(ctx, "refs/heads/"+branch)
 	if err != nil {
 		return nil, "", err
 	}
 	t, hasT := local, hasLocal
 	if !hasT {
-		if t, hasT, err = sm.git.Commit(ctx, "refs/remotes/origin/"+branch); err != nil {
+		if t, hasT, err = q.Commit(ctx, "refs/remotes/origin/"+branch); err != nil {
 			return nil, "", err
 		}
 	}
-	g := sm.gitlink
 	switch {
 	case !hasT:
 		st.action, st.at = ActionCreated, g
 	default:
-		gInT, err := sm.git.IsAncestor(ctx, g, t)
+		gInT, err := q.IsAncestor(ctx, g, t)
 		if err != nil {
 			return nil, "", err
 		}
 		tInG := false
 		if !gInT {
-			if tInG, err = sm.git.IsAncestor(ctx, t, g); err != nil {
+			if tInG, err = q.IsAncestor(ctx, t, g); err != nil {
 				return nil, "", err
 			}
 		}
@@ -207,7 +277,7 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, f frame, containerHead, bra
 				WithDetails(map[string]any{"member": sm.rel, "ref": ref, "ref_sha": t, "gitlink": g})
 		}
 	}
-	if hasLocal {
+	if hasLocal && how == MatPresent {
 		ps, err := sm.upstreamProblem(ctx, branch)
 		if err != nil {
 			return nil, "", err
@@ -215,6 +285,18 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, f frame, containerHead, bra
 		st.stripUpstream = len(ps) > 0
 	}
 	return st, "", nil
+}
+
+// decideWithoutG plans a dry run whose gitlink is not local yet: with no T
+// the branch is created at G; with a T the action waits for the fetch.
+func (r *Repo) decideWithoutG(ctx context.Context, q gitx.Runner, st *step, branch, g string) error {
+	for _, ref := range []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch} {
+		if _, found, err := q.Commit(ctx, ref); err != nil || found {
+			return err
+		}
+	}
+	st.action, st.at = ActionCreated, g
+	return nil
 }
 
 // relIn is sm's path inside its container f.

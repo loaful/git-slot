@@ -31,8 +31,11 @@ type matReport struct {
 	declared bool
 	active   int
 	uninit   []Uninit
-	changed  bool
-	err      error
+	// how maps each active submodule's path to what materialize did:
+	// present, heal, reattach, clone_seed, or clone_origin (attempted).
+	how     map[string]string
+	changed bool
+	err     error
 }
 
 func (m *matReport) add(f func(*matReport)) {
@@ -52,7 +55,7 @@ func (r *Repo) materialize(ctx context.Context, s Slot) (*matReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	rep := &matReport{}
+	rep := &matReport{how: map[string]string{}}
 	local, network := make(chan struct{}, localJobs), make(chan struct{}, networkJobs)
 	var wg sync.WaitGroup
 	var visit func(f frame)
@@ -78,8 +81,9 @@ func (r *Repo) materialize(ctx context.Context, s Slot) (*matReport, error) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ok, changed, reason, err := r.materializeOne(ctx, sm, local, network)
+				how, ok, changed, reason, err := r.materializeOne(ctx, sm, local, network)
 				rep.add(func(m *matReport) {
+					m.how[sm.rel] = how
 					m.changed = m.changed || changed
 					m.err = firstErr(m.err, err)
 					if reason != "" {
@@ -114,51 +118,52 @@ func acquire(ctx context.Context, sem chan struct{}) (func(), error) {
 	}
 }
 
-// materializeOne makes sm a checked-out repository. ok says it is one now;
+// materializeOne makes sm a checked-out repository; how says which way. ok
+// says it is one now;
 // reason says why it is not, when a clone failed; err is a failure that
 // stops assign.
-func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (ok, changed bool, reason string, err error) {
+func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (how string, ok, changed bool, reason string, err error) {
 	if sm.materialized() {
 		half, err := sm.halfCheckout(ctx)
 		if err != nil || !half {
-			return err == nil, false, "", err
+			return MatPresent, err == nil, false, "", err
 		}
 		release, err := acquire(ctx, local)
 		if err != nil {
-			return false, false, "", err
+			return MatHeal, false, false, "", err
 		}
 		defer release()
 		if err := sm.heal(ctx); err != nil {
-			return false, true, "the interrupted checkout could not be healed: " + envelope.As(err).Message, nil
+			return MatHeal, false, true, "the interrupted checkout could not be healed: " + envelope.As(err).Message, nil
 		}
-		return true, true, "", nil
+		return MatHeal, true, true, "", nil
 	}
 	if isGitDir(sm.store) {
 		release, err := acquire(ctx, local)
 		if err != nil {
-			return false, false, "", err
+			return MatReattach, false, false, "", err
 		}
 		defer release()
 		if err := sm.reattach(ctx); err != nil {
-			return false, true, "reattaching its module store failed: " + envelope.As(err).Message, nil
+			return MatReattach, false, true, "reattaching its module store failed: " + envelope.As(err).Message, nil
 		}
-		return true, true, "", nil
+		return MatReattach, true, true, "", nil
 	}
 	var seedErr error
 	if isGitDir(sm.seed) {
 		release, err := acquire(ctx, local)
 		if err != nil {
-			return false, false, "", err
+			return MatCloneSeed, false, false, "", err
 		}
 		seedErr = r.clone(ctx, sm, sm.seed, network)
 		release()
 		if seedErr == nil {
-			return true, true, "", nil
+			return MatCloneSeed, true, true, "", nil
 		}
 	}
 	release, err := acquire(ctx, network)
 	if err != nil {
-		return false, false, "", err
+		return MatCloneOrigin, false, false, "", err
 	}
 	defer release()
 	// This goroutine holds a network slot already; nil keeps ensureCommit
@@ -168,9 +173,9 @@ func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan 
 		if seedErr != nil {
 			msg = "cloning slot 0's copy failed (" + envelope.As(seedErr).Message + "), then " + msg
 		}
-		return false, false, msg, nil
+		return MatCloneOrigin, false, false, msg, nil
 	}
-	return true, true, "", nil
+	return MatCloneOrigin, true, true, "", nil
 }
 
 // clone makes sm a new clone with its git dir at sm.store, checked out

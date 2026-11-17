@@ -274,7 +274,8 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	res := newResult(c.slot, b, t)
 	res.Changed, res.CreatedSlot, res.CreatedBranch, res.DryRun, res.Head = true, c.fresh, !t.local, req.DryRun, t.sha
 	if req.DryRun {
-		return res, warnings, nil
+		w, err := r.preview(ctx, &res, c.slot, t.sha)
+		return res, append(warnings, w...), err
 	}
 
 	s := c.slot
@@ -304,10 +305,11 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	if err != nil {
 		return fail(err)
 	}
-	p, err := r.planAnchor(ctx, s, t.sha, b)
+	p, err := r.planAnchor(ctx, s, t.sha, b, false)
 	if err != nil {
 		return fail(err)
 	}
+	p.noteMaterialize(rep)
 	g := r.git.In(s.Path)
 	err = r.apply(ctx, p.steps, func() error {
 		if err := r.inject(ctx, "apply", "."); err != nil {
@@ -355,7 +357,8 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 	res := newResult(s, req.Branch, t)
 	res.Head, res.DryRun = s.wt.Head, req.DryRun
 	if req.DryRun {
-		return res, nil, nil
+		w, err := r.preview(ctx, &res, s, s.wt.Head)
+		return res, w, err
 	}
 	var warnings []string
 	mark, locked, err := readMark(s.adminDir)
@@ -401,10 +404,11 @@ func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleRe
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := r.planAnchor(ctx, s, head, branch)
+	p, err := r.planAnchor(ctx, s, head, branch, false)
 	if err != nil {
 		return nil, nil, err
 	}
+	p.noteMaterialize(rep)
 	if err := r.apply(ctx, p.steps, nil); err != nil {
 		return nil, nil, err
 	}
@@ -412,6 +416,34 @@ func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleRe
 		rep.changed = rep.changed || st.action != ActionNone || st.stripUpstream
 	}
 	return p.rows, rep, nil
+}
+
+// preview fills a dry run's submodule plan: the rows a real run would
+// report, planned from the slot as it is (nothing is cloned or fetched).
+func (r *Repo) preview(ctx context.Context, res *AssignResult, s Slot, target string) ([]string, error) {
+	p, err := r.planAnchor(ctx, s, target, res.Branch, true)
+	if err != nil {
+		return nil, err
+	}
+	rep := &matReport{declared: len(p.rows) > 0, how: map[string]string{}}
+	for _, row := range p.rows {
+		if row.State != SubInactive {
+			rep.active++
+		}
+	}
+	changed := res.Changed
+	w := r.report(res, p.rows, nil, rep)
+	res.Changed = changed
+	return w, nil
+}
+
+// noteMaterialize records on each row how materialize brought it in.
+func (p *plan) noteMaterialize(rep *matReport) {
+	for i := range p.rows {
+		if how, ok := rep.how[p.rows[i].Path]; ok {
+			p.rows[i].Materialize = how
+		}
+	}
 }
 
 // WarnNoActiveSubmodules: the parent declares submodules but slot 0's
@@ -433,8 +465,13 @@ func (r *Repo) report(res *AssignResult, rows, earlier []SubmoduleResult, rep *m
 	res.Submodules = []SubmoduleResult{}
 	res.SubmodulesInitialized, res.SubmodulesUninitialized = []string{}, []string{}
 	for _, row := range rows {
-		if prev, ok := before[row.Path]; ok && row.Action == ActionNone && prev.Action != "" {
-			row.Action = prev.Action
+		if prev, ok := before[row.Path]; ok {
+			if row.Action == ActionNone && prev.Action != "" {
+				row.Action = prev.Action
+			}
+			if row.Materialize == MatPresent && prev.Materialize != "" {
+				row.Materialize = prev.Materialize
+			}
 		}
 		switch row.State {
 		case SubUninitialized:
