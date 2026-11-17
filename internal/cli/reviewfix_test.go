@@ -698,3 +698,36 @@ func TestReviewfixAssignExit7HandsOffCd(t *testing.T) {
 		t.Fatalf("exit 7 assign must hand off %s, cd file holds %q", w.slot(1), b)
 	}
 }
+
+// TestReviewfixRemoveProvesHandClonedSubmodule: a submodule directory that
+// holds its own .git directory (a hand clone, not a store under modules/)
+// is emptied with the slot, so its refs are proven like a store's.
+func TestReviewfixRemoveProvesHandClonedSubmodule(t *testing.T) {
+	for _, inactive := range []bool{false, true} {
+		t.Run(map[bool]string{false: "active", true: "inactive"}[inactive], func(t *testing.T) {
+			w := parkedSubWorld(t)
+			dir := filepath.Join(w.slot(1), "libs/b")
+			g := w.git(dir, "rev-parse", "HEAD")
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			w.git(w.root, "clone", "-q", w.b, dir)
+			w.git(dir, "switch", "-q", "--detach", g)
+			w.write(filepath.Join(dir, "x.txt"), "only here\n")
+			w.git(dir, "add", "x.txt")
+			unique := w.commit(dir, "unique")
+			w.git(dir, "tag", "keep", unique)
+			w.git(dir, "switch", "-q", "--detach", g)
+			if inactive {
+				w.git(w.repo, "config", "submodule.bee.active", "false")
+			}
+			e := wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+			if e["details"].(map[string]any)["member"] != "libs/b" {
+				t.Fatalf("the refusal must name libs/b: %v", e)
+			}
+			if !hasObject(dir, unique) {
+				t.Fatalf("remove destroyed tagged commit %s in a hand-cloned submodule", unique)
+			}
+		})
+	}
+}

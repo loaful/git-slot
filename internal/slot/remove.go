@@ -261,6 +261,17 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot, orphanProblems []P
 			return nil, nil, err
 		}
 	}
+	// A checkout whose git dir is not one of those stores but lies inside
+	// the slot (its own .git directory: a hand clone) goes when its
+	// directory is emptied, so it is proven the same way.
+	for gitDir, member := range owners {
+		if within(evalPath(modules), gitDir) || !within(evalPath(s.Path), gitDir) {
+			continue
+		}
+		if err := r.provenStore(ctx, s, gitDir, member); err != nil {
+			return nil, nil, err
+		}
+	}
 	if len(stores) > 0 {
 		if err := insideWithoutSymlinks(s.adminDir, modules); err != nil {
 			return nil, nil, err
@@ -494,6 +505,12 @@ func evalPath(path string) string {
 		return p
 	}
 	return path
+}
+
+// within: path is root or lies inside it (both already canonical).
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 // insideAny: path lies strictly inside one of dirs.
