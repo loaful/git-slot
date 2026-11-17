@@ -342,6 +342,9 @@ func readMark(adminDir string) (mark string, locked bool, err error) {
 // file, then rename), so the worktree is never unlocked in between. The
 // caller holds the slot's lock.
 func writeMark(adminDir, mark string) error {
+	if adminDir == "" {
+		return envelope.New(envelope.CodeInternal, "cannot mark the slot %s: its worktree admin dir under the git common dir was not found", mark)
+	}
 	f, err := os.CreateTemp(adminDir, "locked.git-slot-*")
 	if err != nil {
 		return envelope.New(envelope.CodeInternal, "write worktree lock: %v", err)

@@ -120,7 +120,7 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		if err != nil {
 			return nil, choice{}, err
 		}
-		st, err := r.inspect(ctx, s)
+		s, st, err := r.claimed(ctx, s.N)
 		if err != nil {
 			return nil, choice{}, err
 		}
@@ -137,7 +137,12 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		if err != nil {
 			return nil, choice{}, err
 		}
-		st, err := r.inspect(ctx, s)
+		s, st, err := r.claimed(ctx, s.N)
+		if isCode(err, envelope.CodeNotFound) {
+			// A remove deleted it before our claim.
+			_ = held.Release()
+			continue
+		}
 		if err != nil {
 			return nil, choice{}, err
 		}
@@ -147,6 +152,23 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		_ = held.Release()
 	}
 	return r.claimNew(cl, p, held, req.MaxSlots)
+}
+
+// claimed reads slot n again and inspects it, for a caller that has just
+// claimed it: what the scan before the claim saw (HEAD, branch, mark) may
+// have changed until the claim, for example by a holder that switched the
+// slot to a branch and died before flipping its mark.
+func (r *Repo) claimed(ctx context.Context, n int) (Slot, State, error) {
+	p, err := r.scan(ctx)
+	if err != nil {
+		return Slot{}, nil, err
+	}
+	s, ok := p.find(n)
+	if !ok {
+		return Slot{}, nil, slotNotFound(n)
+	}
+	st, err := r.inspect(ctx, s)
+	return s, st, err
 }
 
 // claimNew claims the lowest unused slot number while the pool is under
@@ -372,9 +394,11 @@ func (p pool) holder(r *Repo, branch string) (path string, n int, ok bool) {
 	return "", 0, false
 }
 
-func isLocked(err error) bool {
+func isLocked(err error) bool { return isCode(err, envelope.CodeResourceLocked) }
+
+func isCode(err error, code envelope.Code) bool {
 	var e *envelope.Error
-	return errors.As(err, &e) && e.Code == envelope.CodeResourceLocked
+	return errors.As(err, &e) && e.Code == code
 }
 
 func changed(err error) error { return envelope.As(err).MarkChanged() }

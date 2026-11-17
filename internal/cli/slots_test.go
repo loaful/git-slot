@@ -541,3 +541,34 @@ func TestPlainLifecycleBinary(t *testing.T) {
 	wantError(t, run("remove", "1", "-y"), 2, envelope.CodeConfirmationRequired)
 	wantError(t, run("remove", "1", "--confirm", "1"), 5, envelope.CodeSlotNotFree)
 }
+
+func TestPlainIdempotentAssignRepairsMarkAndUpstream(t *testing.T) {
+	w := newRepoWorld(t)
+	data(t, w.do("assign", "a"))
+	w.git(w.repo, "branch", "-q", "--set-upstream-to", "origin/main", "a")
+	w.git(w.repo, "worktree", "unlock", w.slot(1))
+	w.git(w.repo, "worktree", "lock", "--reason", "git-slot:free", w.slot(1))
+	row := rows(t, w.do("ls"))[0]
+	if row["state"] != "broken" || row["problems"].([]any)[0].(map[string]any)["code"] != "upstream_default" {
+		t.Fatalf("branch tracking origin/main: %v", row)
+	}
+	m := wantOK(t, w.do("assign", "a"))
+	if d := m["data"].(map[string]any); d["changed"] != false || d["slot"] != float64(1) {
+		t.Fatalf("repairing assign: %v", d)
+	}
+	if ws := fmt.Sprint(m["warnings"]); !strings.Contains(ws, "git-slot:attached") || !strings.Contains(ws, "upstream") {
+		t.Fatalf("repair warnings: %v", ws)
+	}
+	if up := w.git(w.repo, "branch", "--list", "--format=%(upstream)", "a"); up != "" || w.mark(1) != "git-slot:attached\n" {
+		t.Fatalf("after repair: upstream %q, mark %q", up, w.mark(1))
+	}
+	if row := rows(t, w.do("ls"))[0]; row["state"] != "attached" {
+		t.Fatalf("after repair: %v", row)
+	}
+	// An unlocked attached slot gets its lock back.
+	w.git(w.repo, "worktree", "unlock", w.slot(1))
+	data(t, w.do("assign", "a"))
+	if m := w.mark(1); m != "git-slot:attached\n" {
+		t.Fatalf("relock: mark %q", m)
+	}
+}
