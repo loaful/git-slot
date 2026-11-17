@@ -179,8 +179,8 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return failed(err)
 		}
 		req.Gate = func(now slot.AssignPlan) error {
-			if !slot.SameActions(pre.Actions(), now.Actions()) {
-				return planChanged(now.SlotID, pre.Actions(), now.Actions())
+			if !slot.SamePlan(pre, now) {
+				return planChanged(now.SlotID, pre, now)
 			}
 			return nil
 		}
@@ -414,8 +414,8 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 			if err := confirm(now); err != nil {
 				return err
 			}
-			if !slot.SameActions(pre.plan.Actions(), now.Actions()) {
-				return planChanged(now.SlotID, pre.plan.Actions(), now.Actions())
+			if !slot.SamePlan(pre.plan, now) {
+				return planChanged(now.SlotID, pre.plan, now)
 			}
 			return nil
 		}
@@ -536,8 +536,8 @@ func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return failed(err)
 		}
 		req.Gate = func(now slot.RemovePlan) error {
-			if !slot.SameActions(pre.Actions(), now.Actions()) {
-				return planChanged(now.SlotID, pre.Actions(), now.Actions())
+			if !slot.SamePlan(pre, now) {
+				return planChanged(now.SlotID, pre, now)
 			}
 			return nil
 		}

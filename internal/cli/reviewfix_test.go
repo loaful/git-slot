@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -336,4 +338,62 @@ func TestReviewfixAssignUsesRemoteBranch(t *testing.T) {
 			t.Fatalf("the parent switched despite the conflict")
 		}
 	})
+}
+
+// TestReviewfixHookPlanDetectsTargetMovement: a pre-* hook approves the
+// plan it reads on stdin; when origin's default branch moves between the
+// hook and the lock, the command would act on a commit the hook never saw,
+// so it refuses with plan_changed before touching the worktree.
+func TestReviewfixHookPlanDetectsTargetMovement(t *testing.T) {
+	for _, tc := range []struct {
+		verb, phase string
+		setup       func(w *hookWorld)
+		args        []string
+		approved    func(plan map[string]any) any
+	}{
+		{"assign", "pre-assign", func(*hookWorld) {}, []string{"assign", "feature"},
+			func(p map[string]any) any { return p["head"] }},
+		{"park", "pre-park", func(w *hookWorld) { data(t, w.do("assign", "feature")) }, []string{"park", "1"},
+			func(p map[string]any) any { return p["start_point"].(map[string]any)["sha"] }},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			w := newHookWorld(t)
+			tc.setup(w)
+			old := w.git(w.repo, "rev-parse", "HEAD")
+			w.git(w.repo, "switch", "-q", "-c", "future")
+			future := w.commit(w.repo, "a release the hook never saw")
+			w.git(w.repo, "push", "-q", "origin", "future")
+			w.git(w.repo, "switch", "-q", "main")
+			capture := filepath.Join(w.root, "approved.json")
+			// The hook approves, then origin's main moves before the lock.
+			command := fmt.Sprintf("cat > %q; git --git-dir=%q update-ref refs/heads/main %s", capture, w.origin, future)
+			w.user(hookLine(tc.phase, "policy", command))
+
+			e := wantError(t, w.do(tc.args...), 5, envelope.CodePlanChanged)
+			if e["changed"] == true {
+				t.Fatalf("plan_changed must change nothing: %v", e)
+			}
+			b, err := os.ReadFile(capture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pre map[string]any
+			if err := json.Unmarshal(b, &pre); err != nil {
+				t.Fatal(err)
+			}
+			if got := tc.approved(pre); got != old {
+				t.Fatalf("fixture: the hook approved %v, want %s", got, old)
+			}
+			switch tc.verb {
+			case "assign":
+				if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+					t.Fatalf("plan_changed assign created the slot: %v", err)
+				}
+			case "park":
+				if br := w.git(w.slot(1), "branch", "--show-current"); br != "feature" || w.mark(1) != "git-slot:attached\n" {
+					t.Fatalf("plan_changed park changed the slot: branch %q mark %q", br, w.mark(1))
+				}
+			}
+		})
+	}
 }
