@@ -107,3 +107,107 @@ func hasProblem(row map[string]any, code, member string) bool {
 	}
 	return false
 }
+
+// parkedSubWorld is a subWorld whose slot 1 was assigned feature and then
+// released by hand: free, every submodule detached at its gitlink.
+func parkedSubWorld(t *testing.T) *subWorld {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feature"))
+	w.park(1, "feature")
+	return w
+}
+
+func TestReviewfixRemoveKeepsTagOnlyCommit(t *testing.T) {
+	for _, keep := range []struct {
+		name string
+		// name the unique commit with a ref that is not a branch
+		ref func(w *subWorld, dir, commit string)
+	}{
+		{"tag", func(w *subWorld, dir, commit string) { w.git(dir, "tag", "rescue-local", commit) }},
+		{"annotated tag", func(w *subWorld, dir, commit string) {
+			w.git(dir, "tag", "-a", "-m", "keep", "rescue-annotated", commit)
+		}},
+		{"other namespace", func(w *subWorld, dir, commit string) { w.git(dir, "update-ref", "refs/keep/work", commit) }},
+	} {
+		t.Run(keep.name, func(t *testing.T) {
+			w := parkedSubWorld(t)
+			dir := filepath.Join(w.slot(1), "libs/b")
+			base := w.git(dir, "rev-parse", "HEAD")
+			w.write(filepath.Join(dir, "unpublished.txt"), "only copy\n")
+			w.git(dir, "add", "unpublished.txt")
+			unique := w.commit(dir, "unpublished work")
+			keep.ref(w, dir, unique)
+			w.git(dir, "switch", "-q", "--detach", base)
+
+			e := wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+			if m, _ := e["message"].(string); m == "" {
+				t.Fatalf("refusal without a message: %v", e)
+			}
+			if !hasObject(dir, unique) {
+				t.Fatalf("remove destroyed %s, which only a %s kept", unique, keep.name)
+			}
+			if _, err := os.Stat(w.slot(1)); err != nil {
+				t.Fatalf("the slot is gone: %v", err)
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, "b.txt")); err != nil || len(b) == 0 {
+				t.Fatalf("libs/b's checkout was emptied: %q %v", b, err)
+			}
+		})
+	}
+}
+
+func TestReviewfixRemoveInactiveStagedBlob(t *testing.T) {
+	w := parkedSubWorld(t)
+	dir := filepath.Join(w.slot(1), "libs/b")
+	original, err := os.ReadFile(filepath.Join(dir, "b.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.write(filepath.Join(dir, "b.txt"), "unique staged-only payload\n")
+	w.git(dir, "add", "b.txt")
+	blob := w.git(dir, "rev-parse", ":b.txt")
+	w.write(filepath.Join(dir, "b.txt"), string(original))
+	w.git(w.repo, "config", "submodule.bee.active", "false")
+	w.git(w.repo, "config", "submodule.bee.ignore", "all")
+
+	e := wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodeDirty)
+	if e["details"].(map[string]any)["member"] != "libs/b" {
+		t.Fatalf("dirty must name libs/b: %v", e)
+	}
+	if got := w.git(dir, "rev-parse", ":b.txt"); got != blob {
+		t.Fatalf("the staged blob changed: %s, want %s", got, blob)
+	}
+	if _, err := os.Stat(filepath.Join(w.store(1, "bee"), "HEAD")); err != nil {
+		t.Fatalf("remove deleted the inactive submodule's store: %v", err)
+	}
+}
+
+func TestReviewfixRemoveRejectsSymlinkSlotRoot(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "first"))
+	data(t, w.do("assign", "second"))
+	w.park(1, "first")
+	w.park(2, "second")
+	if err := os.Rename(w.slot(1), filepath.Join(w.root, "original-slot1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(w.slot(2), w.slot(1)); err != nil {
+		t.Fatal(err)
+	}
+	payload := filepath.Join(w.slot(2), "libs/b/unique-cache.bin")
+	w.write(payload, "irreplaceable cache payload\n")
+	exclude := filepath.Join(w.root, "exclude-slot2-b")
+	w.write(exclude, "unique-cache.bin\n")
+	w.git(filepath.Join(w.slot(2), "libs/b"), "config", "core.excludesFile", exclude)
+
+	wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+	if b, err := os.ReadFile(payload); err != nil || string(b) != "irreplaceable cache payload\n" {
+		t.Fatalf("remove followed the symlinked root into slot-02: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(w.store(2, "bee"), "HEAD")); err != nil {
+		t.Fatalf("slot-02's store is gone: %v", err)
+	}
+	if fi, err := os.Lstat(w.slot(1)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the symlink itself must stay as it was: %v %v", fi, err)
+	}
+}
