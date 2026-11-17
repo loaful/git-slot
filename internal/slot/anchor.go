@@ -378,7 +378,7 @@ func (r *Repo) applyStep(ctx context.Context, st *step) error {
 		}
 		st.switched = true
 	case ActionDetached:
-		if err := st.git.DetachKeepIgnored(ctx, st.at); err != nil {
+		if err := st.git.Detach(ctx, st.at); err != nil {
 			return err
 		}
 		st.switched = true
