@@ -31,6 +31,7 @@ const (
 	CodeInvalidInput         Code = "invalid_input"
 	CodeConfirmationRequired Code = "confirmation_required"
 	CodeConfirmationMismatch Code = "confirmation_mismatch"
+	CodeTTYRequired          Code = "tty_required"
 	CodeUnknownConfigKey     Code = "unknown_config_key"
 	CodeInvalidConfig        Code = "invalid_config"
 	CodeNotFound             Code = "not_found"
@@ -65,6 +66,7 @@ var codeTable = []CodeInfo{
 	{CodeInvalidInput, 2, false, "a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why"},
 	{CodeConfirmationRequired, 2, false, "a destructive verb ran without its --confirm <target>; -y/--yes never counts"},
 	{CodeConfirmationMismatch, 2, false, "--confirm named a different target than the command acts on"},
+	{CodeTTYRequired, 2, false, "an interactive command (tui, or a bare git-slot) needs a terminal, and refuses --json and --no-input; agents use the non-interactive verbs"},
 	{CodeUnknownConfigKey, 2, false, "a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist"},
 	{CodeInvalidConfig, 2, false, "a config file is not valid TOML or a value has the wrong type or range"},
 	{CodeNotFound, 4, false, "the named slot, branch, directory, or file does not exist"},

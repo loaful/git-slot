@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -22,6 +23,9 @@ type Process struct {
 	Cwd     string
 	Now     func() time.Time
 	Streams envelope.Streams
+	// OpenTerminal opens the controlling terminal for the tui; nil means
+	// there is none, so tests never draw on a real one.
+	OpenTerminal func() (io.ReadWriteCloser, error)
 }
 
 // Main runs the real process and returns its exit status.
@@ -35,6 +39,9 @@ func Main() int {
 		Cwd:     cwd,
 		Now:     time.Now,
 		Streams: envelope.Process(),
+		OpenTerminal: func() (io.ReadWriteCloser, error) {
+			return os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		},
 	})
 }
 
@@ -109,15 +116,48 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	}
 	env := &registry.Env{
 		Getenv: p.Getenv, Home: p.Home, Cwd: p.Cwd, Dir: g.Dir, Now: p.Now,
-		TTY: p.Streams.OutTTY, NoInput: g.NoInput, Registry: reg,
+		TTY: p.Streams.OutTTY, NoInput: g.NoInput, Registry: reg, OpenTerminal: p.OpenTerminal,
 	}
 	res, err := verb.Run(env, inv.Input)
+	if err == nil {
+		res.Warnings = append(res.Warnings, handOffCd(verb, inv.Input, res.Data, p.Getenv)...)
+	}
 	meta.Complete = !res.Incomplete
 	r := envelope.Response{Data: res.Data, Warnings: res.Warnings}
 	if err != nil {
 		r.Err = envelope.As(err)
 	}
 	return write(r, verb.Text)
+}
+
+// cdFileEnv names the file the `slot` shell function (shell-init) creates
+// before it runs git-slot and reads afterwards to cd.
+const cdFileEnv = "GIT_SLOT_CD_FILE"
+
+// handOffCd writes the directory a verb's result leads to into the cd file,
+// for a successful run that is not a preview and was not given --no-cd. It
+// only writes a file that exists: git-slot never creates one. A failed write
+// is a warning; the verb itself succeeded.
+func handOffCd(v *registry.Verb, in registry.Input, data any, getenv func(string) string) []string {
+	file := getenv(cdFileEnv)
+	if v.CdTarget == nil || file == "" || in.Bool("no-cd") || in.Bool("dry-run") {
+		return nil
+	}
+	dir := v.CdTarget(data)
+	if dir == "" {
+		return nil
+	}
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0)
+	if err == nil {
+		_, err = f.WriteString(dir)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		return []string{fmt.Sprintf("could not hand %s to the shell through %s: %v", dir, cdFileEnv, err)}
+	}
+	return nil
 }
 
 // traceID is GIT_SLOT_TRACE_ID, else AGENT_TRACE_ID; never a flag.
