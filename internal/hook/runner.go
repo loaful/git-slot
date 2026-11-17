@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -192,7 +193,9 @@ func (r *Runner) runOne(ctx context.Context, h config.Hook, ev Event, stdin []by
 			_, _ = pw.Write(stdin)
 			_ = pw.Close()
 		}()
+		stop := killOnSignal(cmd.Process.Pid)
 		err = cmd.Wait()
+		stop()
 	}
 	_ = pw.Close()
 	status := "exit 0"
@@ -219,6 +222,46 @@ func (r *Runner) runOne(ctx context.Context, h config.Hook, ev Event, stdin []by
 	}
 	return envelope.New(code, "%s hook %s (%s) failed: %s; its output is in %s", h.Phase, h.Name, h.Origin, status, r.logPath).
 		WithDetails(details)
+}
+
+// killOnSignal covers the time a hook runs. The hook has its own session,
+// so a Ctrl-C (or a SIGTERM or SIGHUP) reaches git-slot and not the hook:
+// on one, it kills the hook's whole group and then re-raises the signal
+// with its default action, so git-slot ends as it would have without a
+// hook running (a signal git-slot ignores, as under nohup, is left alone).
+// stop ends the cover.
+func killOnSignal(pid int) (stop func()) {
+	var watch []os.Signal
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(s) {
+			watch = append(watch, s)
+		}
+	}
+	if len(watch) == 0 {
+		// Notify with no signals would relay every signal.
+		return func() {}
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, watch...)
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		select {
+		case sig := <-sigs:
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			// With this channel stopped the signal takes its default
+			// action again, unless something else in git-slot handles it.
+			signal.Stop(sigs)
+			_ = syscall.Kill(os.Getpid(), sig.(syscall.Signal))
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(sigs)
+		close(done)
+		<-finished
+	}
 }
 
 // workDir is the slot when it exists, else slot 0 (pre-create, and
