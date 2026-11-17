@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -412,5 +413,84 @@ func TestSubmoduleCloneFailureIsExit7AndRetries(t *testing.T) {
 	}
 	if u := w.git(filepath.Join(w.slot(1), "libs/b"), "remote", "get-url", "origin"); u != w.b {
 		t.Fatalf("origin clone url %s", u)
+	}
+}
+
+// TestSubmoduleRemoveFreeSlot (D1): a free slot with initialized
+// submodules goes through the non-force worktree remove; slot 0 and its
+// submodules stay. A dirty submodule, a module store holding branches, or
+// a submodule reached through a symlink each refuse with nothing deleted.
+func TestSubmoduleRemoveFreeSlot(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "a1"))
+	data(t, w.do("assign", "a2"))
+	w.park(1, "a1")
+	w.park(2, "a2")
+	admin := filepath.Join(w.repo, ".git", "worktrees", "slot-01")
+
+	// A dirty submodule fails the Free proof.
+	stray := filepath.Join(w.slot(1), "libs/b", "stray.txt")
+	w.write(stray, "x")
+	e := wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodeSlotNotFree)
+	if !strings.Contains(fmt.Sprint(e["details"]), "libs/b") {
+		t.Fatalf("dirty submodule refusal: %v", e)
+	}
+	if err := os.Remove(stray); err != nil {
+		t.Fatal(err)
+	}
+
+	// A branch only this slot's store has.
+	w.git(filepath.Join(w.slot(1), "libs/a"), "branch", "-q", "keepme")
+	e = wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+	if !strings.Contains(fmt.Sprint(e["details"]), "keepme") {
+		t.Fatalf("store-branch refusal: %v", e)
+	}
+	w.git(filepath.Join(w.slot(1), "libs/a"), "branch", "-q", "-D", "keepme")
+
+	dry := data(t, w.do("remove", "1", "--confirm", "1", "--dry-run"))
+	if dry["dry_run"] != true {
+		t.Fatalf("dry run: %v", dry)
+	}
+	if _, err := os.Stat(filepath.Join(w.slot(1), "libs/a", "a.txt")); err != nil {
+		t.Fatalf("remove --dry-run touched the submodule: %v", err)
+	}
+	gone := data(t, w.do("remove", "1", "--confirm", "1"))
+	if gone["changed"] != true {
+		t.Fatalf("remove: %v", gone)
+	}
+	for _, p := range []string{w.slot(1), admin} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s survived remove: %v", p, err)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(w.repo, "libs/a", "a.txt"), filepath.Join(w.repo, "libs/a/deep/n", "n.txt"), filepath.Join(w.repo, "libs/b", "b.txt"),
+		filepath.Join(w.repo, ".git", "modules", "libs/a"), filepath.Join(w.repo, ".git", "modules", "bee"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("slot 0 lost %s: %v", p, err)
+		}
+	}
+	if st := w.git(w.repo, "status", "--porcelain"); st != "" {
+		t.Fatalf("slot 0 dirty after remove: %q", st)
+	}
+
+	// Slot 2's libs goes through a symlink to a directory outside the
+	// slot; whatever proof refuses first, nothing outside is deleted.
+	outside := filepath.Join(w.root, "outside-libs")
+	if err := os.Rename(filepath.Join(w.slot(2), "libs"), outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(w.slot(2), "libs")); err != nil {
+		t.Fatal(err)
+	}
+	r := w.do("remove", "2", "--confirm", "2")
+	if r.code != 5 {
+		t.Fatalf("symlink escape: exit %d %s", r.code, r.out)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "libs", "a", "a.txt")); err != nil {
+		if _, err2 := os.Stat(filepath.Join(outside, "a", "a.txt")); err2 != nil {
+			t.Fatalf("remove deleted through the symlink: %v", err2)
+		}
 	}
 }

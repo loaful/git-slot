@@ -76,6 +76,7 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"only a free slot (detached, clean, nothing stranded) goes, through git's non-force worktree remove",
 				"its ignored files (build caches) go with it",
+				"a slot with submodules goes too: its submodule directories are emptied and its module stores deleted, unless a store holds local branches (precondition_failed) or a submodule path passes a symlink",
 			},
 			Examples: []string{"git-slot remove 3 --dry-run", "git-slot remove 3 --confirm 3"},
 			Run:      runRemove, Text: textRemove,
