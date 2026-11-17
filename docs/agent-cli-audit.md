@@ -2,9 +2,9 @@
 
 The self-check of git-slot against the agent-cli-design rules R1-R8 (`~/.agents/skills/agent-cli-design/SKILL.md`), run on the `gitslot/s7-ship` branch. Each row names the evidence: a Go test, or a gate check of `verify-cli-contract.sh --profile tests/git-slot.env` (gate 1 missing args, 2 purity and streams, 3 hostile ids and pre-flight writes, 4 explicit intent and the guard, 5 no-config). The gate passes against the installed binary (`~/.local/bin/git-slot`).
 
-Findings: 0 Critical, 1 Major, 4 Minor.
+Findings: 0 Critical, 0 Major, 4 Minor.
 
-- Major (R5): `assign --dry-run` takes the pool and slot locks like the real run, so on a repository git-slot never used it creates `<git-common-dir>/git-slot/locks/` with two empty lock files. The state dir, the worktree, and git's status and config stay untouched, which is why the gate's `CLEAN_DIRS` check does not see it. Fix: let a dry run choose its slot with the read-only busy probe instead of claiming locks.
+- Fixed on `gitslot/s8-reviewfix` (was Major, R5): `assign --dry-run` created `<git-common-dir>/git-slot/locks/` with empty lock files on a repository git-slot never used. Every dry run (`assign`, `park`, `remove`) now takes its locks through a read-only pool that opens an existing lock file and creates none (`TestReviewfixDryRunCreatesNoLockFiles`, `TestReadOnlyPoolCreatesNothingAndStillExcludes`).
 - Minor: R1 (no test pins the JSON field set), R2 (no pty test; `ls` and `path` unbounded), R7 (hook logs never pruned), R8 (skill not measured on real tasks).
 - The R3, R4, and R5 `remove` notes are design choices, and R6's missing unattended variable is a deliberate deviation required by spec I7.
 
