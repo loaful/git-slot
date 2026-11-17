@@ -576,3 +576,18 @@ func TestPlainIdempotentAssignRepairsMarkAndUpstream(t *testing.T) {
 		t.Fatalf("relock: mark %q", m)
 	}
 }
+
+// TestPlainRemovePlanListsAreArrays: remove's plan (its data and the
+// pre-remove hooks' stdin) carries every list as a JSON array, empty when
+// there is nothing in it, never null.
+func TestPlainRemovePlanListsAreArrays(t *testing.T) {
+	w := newRepoWorld(t)
+	data(t, w.do("assign", "x"))
+	data(t, w.do("park", "x"))
+	r := w.do("remove", "1", "--confirm", "1", "--dry-run")
+	for _, list := range []string{"orphan_dirs", "submodules_initialized", "submodules_uninitialized"} {
+		if !strings.Contains(r.out, `"`+list+`":[]`) {
+			t.Errorf("%s is not an empty array: %s", list, r.out)
+		}
+	}
+}

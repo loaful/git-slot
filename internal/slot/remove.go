@@ -178,6 +178,7 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot, orphanProblems []P
 		tops = append(tops, sm.dir)
 	}
 	var gone []string
+	orphans = []string{}
 	for _, o := range orphanProblems {
 		dir := filepath.Join(s.Path, filepath.FromSlash(o.Member))
 		if err := insideWithoutSymlinks(s.Path, dir); err != nil {
