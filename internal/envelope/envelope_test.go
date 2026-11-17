@@ -140,7 +140,7 @@ func TestExitCodeMap(t *testing.T) {
 	want := map[Code]int{
 		CodeInternal: 1, CodeGitFailed: 1, CodeCancelled: 1,
 		CodeUsage: 2, CodeInvalidInput: 2, CodeConfirmationRequired: 2, CodeConfirmationMismatch: 2,
-		CodeUnknownConfigKey: 2, CodeInvalidConfig: 2,
+		CodeUnknownConfigKey: 2, CodeInvalidConfig: 2, CodeTTYRequired: 2,
 		CodeRollbackIncomplete: 1,
 		CodeNotFound:           4,
 		CodeResourceLocked:     5, CodePreconditionFailed: 5,

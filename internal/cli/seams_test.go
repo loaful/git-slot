@@ -165,7 +165,7 @@ func TestSeamTextOutputVerbPrintsRawOffTerminal(t *testing.T) {
 func TestSeamInteractiveVerbNeedsTerminal(t *testing.T) {
 	w := newWorld(t)
 	wantError(t, w.run(seamRegistry(t)), 2, envelope.CodeUsage)
-	wantError(t, w.run(seamRegistry(t), "tui"), 2, envelope.CodeUsage)
+	wantError(t, w.run(seamRegistry(t), "tui"), 2, envelope.CodeTTYRequired)
 	w.tty = true
 	if r := w.run(seamRegistry(t)); r.code != 0 || !strings.Contains(r.out, "drew") {
 		t.Fatalf("bare git-slot at a terminal runs the bare verb: %+v", r)

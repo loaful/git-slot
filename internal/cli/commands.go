@@ -59,6 +59,7 @@ func Build() *registry.Registry {
 			},
 		}...),
 	}
+	r.Verbs = append(r.Verbs, tuiVerb(), shellInitVerb())
 	if err := r.Validate(); err != nil {
 		panic("registry: " + err.Error())
 	}
