@@ -622,3 +622,56 @@ func TestSubmoduleSeedStoreWithDeletedWorktree(t *testing.T) {
 		t.Fatalf("libs/b not materialized from the seed: %v", err)
 	}
 }
+
+// TestSubmoduleRemoveFreeSlotWithAnOrphanDir: a free slot keeps libs/b as
+// an orphan dir after origin dropped it. remove proves the orphan holds
+// nothing that exists only there (no changes, no commits only it reaches;
+// I2), refusing before any write when it does, and then deletes it with
+// the slot instead of failing in git's non-force worktree remove.
+func TestSubmoduleRemoveFreeSlotWithAnOrphanDir(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	drop := filepath.Join(w.root, "p-drop")
+	w.git(w.root, "clone", "-q", w.origin, drop)
+	w.git(drop, "rm", "-q", "libs/b")
+	w.git(drop, "commit", "-q", "-m", "drop b")
+	w.git(drop, "push", "-q", "origin", "main")
+	data(t, w.do("park", "feat"))
+	b := filepath.Join(w.slot(1), "libs/b")
+
+	// Uncommitted work in the orphan: refused, nothing changed.
+	stray := filepath.Join(b, "stray.txt")
+	w.write(stray, "x")
+	e := wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodeDirty)
+	if e["details"].(map[string]any)["member"] != "libs/b" {
+		t.Fatalf("dirty orphan refusal: %v", e)
+	}
+	wantError(t, w.do("remove", "1", "--confirm", "1", "--dry-run"), 5, envelope.CodeDirty)
+	if _, err := os.Stat(stray); err != nil || strings.TrimSpace(w.mark(1)) != "git-slot:free" {
+		t.Fatalf("refused remove changed the slot: %v, mark %q", err, w.mark(1))
+	}
+	if err := os.Remove(stray); err != nil {
+		t.Fatal(err)
+	}
+
+	// A detached commit only the orphan reaches: refused.
+	gitlink := w.git(b, "rev-parse", "HEAD")
+	w.commit(b, "only here")
+	e = wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodePreconditionFailed)
+	if e["details"].(map[string]any)["member"] != "libs/b" {
+		t.Fatalf("stranded orphan refusal: %v", e)
+	}
+	w.git(b, "switch", "-q", "--detach", gitlink)
+
+	dry := data(t, w.do("remove", "1", "--confirm", "1", "--dry-run"))
+	if fmt.Sprint(dry["orphan_dirs"]) != "[libs/b]" {
+		t.Fatalf("dry run: %v", dry)
+	}
+	data(t, w.do("remove", "1", "--confirm", "1"))
+	if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+		t.Fatalf("slot 1 survived remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.repo, ".git", "modules", "bee", "HEAD")); err != nil {
+		t.Fatalf("slot 0's store of libs/b went with the slot: %v", err)
+	}
+}
