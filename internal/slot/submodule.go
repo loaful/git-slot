@@ -393,8 +393,12 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 		if err != nil {
 			return nil, err
 		}
-		if p, err := s.gitlinkProblem(ctx, branch); err != nil || p != nil {
-			return append(ps, *p), err
+		p, err := s.gitlinkProblem(ctx, branch)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			ps = append(ps, *p)
 		}
 		return ps, nil
 	case "":

@@ -816,6 +816,26 @@ func TestReviewfixParkRejectsUnpublishedReleaseGitlink(t *testing.T) {
 	wantOK(t, w.do("park", "1", "--discard", "--confirm", "1"))
 }
 
+func TestReviewfixAttachedProblemsErrorNoPanic(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feature"))
+	b := filepath.Join(w.slot(1), "libs/b")
+	mid := w.commit(b, "between the gitlink and the tip")
+	w.commit(b, "tip")
+	gitDir := w.git(b, "rev-parse", "--absolute-git-dir")
+	obj := filepath.Join(gitDir, "objects", mid[:2], mid[2:])
+	if err := os.Chmod(obj, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(obj, []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e := wantError(t, w.do("ls"), 1, envelope.CodeGitFailed)
+	if m, _ := e["message"].(string); strings.Contains(m, "crashed") {
+		t.Fatalf("ls panicked: %v", e)
+	}
+}
+
 // tagOnlyCommit makes a commit in libs/b's origin that only tag v2.0
 // reaches (no branch), pins origin's main to it, and returns it.
 func (w *subWorld) tagOnlyCommit() string {
