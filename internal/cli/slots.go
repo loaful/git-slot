@@ -61,8 +61,8 @@ func slotVerbs() []*registry.Verb {
 			},
 			Confirm: &registry.Confirm{Flag: "confirm", Target: "target", When: "discard", Resolved: "the slot <target> resolves to (a branch confirms by its slot)"},
 			Guardrails: []string{
-				"parking a free slot reports changed: false; slot 0, a broken slot (slot_not_free), and a busy one (resource_locked after --wait) are refused",
-				"before touching any worktree or branch, it fetches origin's default tip R' (and each submodule's origin branches and the commit R' records for it) and checks the whole slot: every member (parent and initialized submodule) clean with no operation in progress, and each member's commits on an origin ref, inside the commit it is released at (for a submodule, only when that submodule's origin has that commit), or squash-merged there (same stable patch-id); otherwise dirty or unpushed_commits (exit 5) names each member and its commits, and no worktree, branch, or mark changes",
+				"parking a free slot reports changed: false; slot 0, a broken slot (slot_not_free), and a busy one (resource_locked after --wait) are refused, except that --discard releases a slot whose only problems are gitlink_not_in_branch or upstream_default",
+				"before touching any worktree or branch, it fetches origin's default tip R' (and each submodule's origin branches and the commit R' records for it) and checks the whole slot: every member (parent and initialized submodule) clean with no operation in progress, and each member's commits on an origin ref, inside the commit it is released at (for a submodule, only when that submodule's origin has that commit), or squash-merged there (same stable patch-id); a submodule is also refused when origin is not proven to have the commit it would be released at, however published its tip is; otherwise dirty or unpushed_commits (exit 5) names each member and its commits, and no worktree, branch, or mark changes",
 				"then it detaches every submodule at the commit R' records and the parent at R', deletes each member's branch only while it is still at the checked tip, and marks the slot free",
 				"--discard --confirm <slot> first drops untracked files and then tracked changes in every member (git clean -fd, never -x, under the ignore rules the plan saw, then git restore: ignored files such as build caches stay, and a file the restored .gitignore stops ignoring is kept and named in a warning), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
 				"a submodule R' no longer declares keeps its directory, reported as orphan_dir in ls; cleanliness checks skip it",
@@ -106,7 +106,7 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"only a free slot (detached, clean, nothing stranded) goes, through git's non-force worktree remove",
 				"its ignored files (build caches) go with it",
-				"a slot with submodules goes too: its submodule directories (active or not) are emptied and its module stores deleted, after proving each holds nothing that exists only there: no change, staged blob, or operation (dirty), no local branch, and no HEAD, tag, or other ref at a commit neither a remote-tracking ref nor slot 0 reaches (precondition_failed)",
+				"a slot with submodules goes too: its submodule directories (active or not) are emptied and its module stores deleted, after proving each holds nothing that exists only there: no change, staged blob, or operation (dirty), no local branch, and no HEAD, tag, or other ref at a commit neither a remote-tracking ref nor slot 0 reaches (precondition_failed); a tag whose exact object origin or slot 0 has under the same name holds nothing",
 				"refuses (precondition_failed) a slot directory that is a symlink, resolves outside the pool, or whose .git is not its own, and any submodule path through a symlink",
 				hookGuardrail("pre-remove, post-remove (run from slot 0)"),
 			},
