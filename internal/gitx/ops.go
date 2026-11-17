@@ -186,16 +186,26 @@ func (r Runner) AddLockedDetached(ctx context.Context, path, sha, reason string)
 	return err
 }
 
+// Every switch passes --no-recurse-submodules: git-slot moves each
+// submodule itself, in its own order, so a submodule.recurse setting must
+// not move them behind its back.
+
 // SwitchTo checks out the existing local branch; it never guesses a
 // tracking branch from a remote one.
 func (r Runner) SwitchTo(ctx context.Context, branch string) error {
-	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-guess", branch))
+	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-guess", branch))
 	return err
 }
 
 // SwitchNew creates branch at sha without an upstream and checks it out.
 func (r Runner) SwitchNew(ctx context.Context, branch, sha string) error {
-	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-guess", "--no-track", "-c", branch, sha))
+	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--no-guess", "--no-track", "-c", branch, sha))
+	return err
+}
+
+// Detach checks out sha with a detached HEAD.
+func (r Runner) Detach(ctx context.Context, sha string) error {
+	_, err := r.Run(ctx, newCmd("switch", "--quiet", "--no-recurse-submodules", "--detach", sha))
 	return err
 }
 
@@ -215,5 +225,213 @@ func (r Runner) UnlockWorktree(ctx context.Context, path string) error {
 // one (never --force).
 func (r Runner) RemoveWorktree(ctx context.Context, path string) error {
 	_, err := r.Run(ctx, newCmd("worktree", "remove", path))
+	return err
+}
+
+// KV is one config entry; a key may repeat. Implicit marks a key written
+// without "=", which git reads as true.
+type KV struct {
+	Key, Value string
+	Implicit   bool
+}
+
+// ConfigList is every config entry git sees here, in git's order (system,
+// global, repository, worktree), keys as git prints them.
+func (r Runner) ConfigList(ctx context.Context) ([]KV, error) {
+	out, err := r.Run(ctx, newCmd("config", "--null", "--list"))
+	if err != nil {
+		return nil, err
+	}
+	return parseConfig(out), nil
+}
+
+// Gitmodules reads the .gitmodules that commit records. found is false
+// when the commit has none.
+func (r Runner) Gitmodules(ctx context.Context, commit string) (entries []KV, found bool, err error) {
+	_, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", commit+":.gitmodules"))
+	if status == 1 {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := r.Run(ctx, newCmd("config", "--null", "--list", "--blob="+commit+":.gitmodules"))
+	if err != nil {
+		return nil, false, err
+	}
+	return parseConfig(out), true, nil
+}
+
+// parseConfig splits `config --null --list`: "key\nvalue\0" per entry, or
+// "key\0" for a key without a value.
+func parseConfig(out []byte) []KV {
+	var kvs []KV
+	for _, rec := range strings.Split(string(out), "\x00") {
+		if rec == "" {
+			continue
+		}
+		k, v, hasValue := strings.Cut(rec, "\n")
+		kvs = append(kvs, KV{Key: k, Value: v, Implicit: !hasValue})
+	}
+	return kvs
+}
+
+// Gitlinks maps each of paths that commit records as a submodule (a
+// gitlink) to the commit it records. Paths it records otherwise, or not
+// at all, are absent.
+func (r Runner) Gitlinks(ctx context.Context, commit string, paths []string) (map[string]string, error) {
+	out := map[string]string{}
+	if len(paths) == 0 {
+		return out, nil
+	}
+	b, err := r.Run(ctx, newCmd("ls-tree", append([]string{"-z", "--full-tree", commit}, paths...)...))
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range strings.Split(string(b), "\x00") {
+		meta, path, ok := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if ok && len(f) == 3 && f[0] == "160000" && f[1] == "commit" {
+			out[path] = f[2]
+		}
+	}
+	return out, nil
+}
+
+// IsAncestor reports whether commit a is an ancestor of (or equal to) b.
+// Both must be in the repository.
+func (r Runner) IsAncestor(ctx context.Context, a, b string) (bool, error) {
+	_, status, err := r.exec(ctx, newCmd("merge-base", "--is-ancestor", a, b))
+	if status == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// HeadBranch is the branch HEAD is on ("" when detached) and HEAD's commit
+// ("" when unborn).
+func (r Runner) HeadBranch(ctx context.Context) (branch, sha string, err error) {
+	out, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", "--symbolic-full-name", "HEAD"))
+	if err != nil && status != 1 {
+		return "", "", err
+	}
+	branch = strings.TrimPrefix(strings.TrimSpace(string(out)), "refs/heads/")
+	if branch == "HEAD" {
+		branch = ""
+	}
+	sha, _, err = r.Commit(ctx, "HEAD")
+	return branch, sha, err
+}
+
+// EmptyTree reports whether HEAD's tree is empty (or HEAD is unborn).
+func (r Runner) EmptyTree(ctx context.Context) (bool, error) {
+	out, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", "HEAD^{tree}"))
+	if status == 1 {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321":
+		return true, nil
+	}
+	return false, nil
+}
+
+// IndexEmpty reports whether the index lists no path (`git ls-files` is
+// empty), as after a clone that stopped before its checkout.
+func (r Runner) IndexEmpty(ctx context.Context) (bool, error) {
+	out, err := r.Run(ctx, newCmd("ls-files", "-z"))
+	return len(out) == 0, err
+}
+
+// Ref is one local branch.
+type Ref struct{ Name, SHA, Upstream string }
+
+// LocalBranches lists refs/heads/*.
+func (r Runner) LocalBranches(ctx context.Context) ([]Ref, error) {
+	out, err := r.Run(ctx, newCmd("branch", "--list", "--format=%(refname) %(objectname) %(upstream)"))
+	if err != nil {
+		return nil, err
+	}
+	var refs []Ref
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || !strings.HasPrefix(f[0], "refs/heads/") {
+			continue
+		}
+		ref := Ref{Name: strings.TrimPrefix(f[0], "refs/heads/"), SHA: f[1]}
+		if len(f) == 3 {
+			ref.Upstream = f[2]
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// DeleteBranch deletes branch only while it still points at tip (CAS).
+func (r Runner) DeleteBranch(ctx context.Context, branch, tip string) error {
+	_, err := r.Run(ctx, newCmd("update-ref", "-d", "refs/heads/"+branch, tip))
+	return err
+}
+
+// MoveBranch points branch at to only while it still points at from (CAS).
+func (r Runner) MoveBranch(ctx context.Context, branch, to, from string) error {
+	_, err := r.Run(ctx, newCmd("update-ref", "refs/heads/"+branch, to, from))
+	return err
+}
+
+// CloneSeed makes a hardlink clone (never --shared: its objects must not
+// depend on the source) of the local repository src at path, with its git
+// dir at gitDir and no checkout. Its remote is SeedRemote, so dropping that
+// remote later drops every ref the source lent. Run in path's parent repo.
+func (r Runner) CloneSeed(ctx context.Context, src, gitDir, path string) error {
+	_, err := r.Run(ctx, newCmd("clone", "--quiet", "--no-checkout", "--origin="+SeedRemote, "--separate-git-dir="+gitDir, src, path))
+	return err
+}
+
+// CloneRemote clones url at path, git dir at gitDir, without a checkout.
+func (r Runner) CloneRemote(ctx context.Context, url, gitDir, path string) error {
+	_, err := r.Run(ctx, newCmd("clone", "--quiet", "--no-checkout", "--separate-git-dir="+gitDir, url, path))
+	return err
+}
+
+// DropSeed removes SeedRemote with its refs and configuration.
+func (r Runner) DropSeed(ctx context.Context) error {
+	_, err := r.Run(ctx, newCmd("remote", "remove", SeedRemote))
+	return err
+}
+
+// AddOrigin records url as origin; it fetches nothing.
+func (r Runner) AddOrigin(ctx context.Context, url string) error {
+	_, err := r.Run(ctx, newCmd("remote", "add", "origin", url))
+	return err
+}
+
+// FetchObject fetches commit oid from src (origin, or an absolute path to a
+// local repository) without updating any ref.
+func (r Runner) FetchObject(ctx context.Context, src, oid string) error {
+	_, err := r.Run(ctx, newCmd("fetch", "--quiet", src, oid))
+	return err
+}
+
+// ResetIndex reads HEAD into the index (a mixed reset) without touching the
+// worktree. It is only for an index that lists nothing, where it unstages
+// nothing; the caller checks that.
+func (r Runner) ResetIndex(ctx context.Context) error {
+	_, err := r.Run(ctx, newCmd("reset", "--quiet"))
+	return err
+}
+
+// RestoreMissing writes every file the index lists that is missing from the
+// worktree. A file already there is kept as it is (it shows as modified
+// when it differs), so nothing is overwritten. checkout-index exits 1 when
+// it skipped such a file; the files it could write are written either way.
+func (r Runner) RestoreMissing(ctx context.Context) error {
+	_, status, err := r.exec(ctx, newCmd("checkout-index", "--all", "--quiet"))
+	if status == 1 {
+		return nil
+	}
 	return err
 }

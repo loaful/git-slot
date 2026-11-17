@@ -77,7 +77,7 @@ const (
 	OpRevert     Op = "revert"
 )
 
-// ProblemCode is a closed set; s3 adds the submodule codes.
+// ProblemCode is a closed set; the submodule codes are in submodule.go.
 type ProblemCode string
 
 const (
@@ -116,9 +116,9 @@ const (
 	MarkAttached = "git-slot:attached"
 )
 
-// member is one repository checked out in a slot. s2 has only the parent;
-// s3 adds one per initialized submodule. Each member reports its own
-// violations, so adding members never reshapes State.
+// member is one repository checked out in a slot: the parent, and one per
+// initialized active submodule. Each member reports its own violations,
+// so adding members never reshapes State.
 type member interface {
 	// attachedProblems: violations of invariant I1 while the slot holds
 	// branch.
@@ -133,8 +133,18 @@ type parent struct {
 	git  gitx.Runner
 }
 
-func (r *Repo) members(s Slot) []member {
-	return []member{parent{repo: r, git: r.git.In(s.Path)}}
+// members are the slot's parent and its initialized active submodules;
+// missing are active submodules whose directory, or git dir, is gone.
+func (r *Repo) members(ctx context.Context, s Slot) ([]member, []*sub, error) {
+	subs, missing, err := r.walk(ctx, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := []member{parent{repo: r, git: r.git.In(s.Path)}}
+	for _, sm := range subs {
+		out = append(out, sm)
+	}
+	return out, missing, nil
 }
 
 func (p parent) attachedProblems(ctx context.Context, branch string) ([]Problem, error) {
@@ -223,11 +233,17 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 	if branch == "" {
 		branch = opBranch
 	}
-	members := r.members(s)
+	members, missing, err := r.members(ctx, s)
+	if err != nil {
+		return nil, err
+	}
 
 	// Tier 2: the slot holds a branch.
 	if branch != "" {
 		var problems []Problem
+		for _, m := range missing {
+			problems = append(problems, m.missingProblem(branch))
+		}
 		for _, m := range members {
 			ps, err := m.attachedProblems(ctx, branch)
 			if err != nil {
@@ -270,6 +286,9 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 			Message:    "a " + string(op) + " is in progress on a detached HEAD",
 			NextAction: sanitize.Command("git", "-C", s.Path, "status"),
 		})
+	}
+	for _, m := range missing {
+		problems = append(problems, m.missingProblem(""))
 	}
 	for _, m := range members {
 		ps, err := m.freeProblems(ctx, head)

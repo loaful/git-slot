@@ -255,3 +255,25 @@ func TestRunnerTakesNoOptionalLocks(t *testing.T) {
 		t.Fatalf("GIT_OPTIONAL_LOCKS lines = %q; want exactly GIT_OPTIONAL_LOCKS=0", got)
 	}
 }
+
+// TestRunnerClassifiesAuthRefusals pins carry-over (b): a remote that
+// refuses credentials is remote_auth (exit 3), while an unreachable remote
+// stays git_failed so the offline fallback can apply.
+func TestRunnerClassifiesAuthRefusals(t *testing.T) {
+	cases := map[string]envelope.Code{
+		"git@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.": envelope.CodeRemoteAuth,
+		"remote: HTTP Basic: Access denied\nfatal: Authentication failed for 'https://x/y.git/'":         envelope.CodeRemoteAuth,
+		"fatal: could not read Username for 'https://x': terminal prompts disabled":                      envelope.CodeRemoteAuth,
+		"fatal: unable to access 'https://x/': The requested URL returned error: 403":                    envelope.CodeRemoteAuth,
+		"fatal: '/gone.git' does not appear to be a git repository\nfatal: Could not read from remote":   envelope.CodeGitFailed,
+		"ssh: Could not resolve hostname example.com: nodename nor servname provided":                    envelope.CodeGitFailed,
+		"fatal: unable to access 'https://x/': Failed to connect to x port 443":                          envelope.CodeGitFailed,
+	}
+	for stderr, want := range cases {
+		r := Runner{Dir: t.TempDir(), Environ: testEnv(t), program: script(t, "cat >&2 <<'X'\n"+stderr+"\nX\nexit 128\n")}
+		_, err := r.Run(ctx(t), newCmd("ls-remote", "--symref", "origin", "HEAD"))
+		if got := envelope.As(err).Code; got != want {
+			t.Errorf("stderr %q: code %s, want %s", stderr, got, want)
+		}
+	}
+}

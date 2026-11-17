@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/est7/git-slot/internal/config"
+	"github.com/est7/git-slot/internal/envelope"
 	"github.com/est7/git-slot/internal/lock"
 	"github.com/est7/git-slot/internal/registry"
 	"github.com/est7/git-slot/internal/sanitize"
@@ -26,7 +27,7 @@ func slotVerbs() []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "from", Kind: registry.FlagString, Input: sanitize.Rev, Help: "start a new branch here instead of origin's default branch"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.Slot, Help: "use this free slot instead of the lowest one"},
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "choose the slot and start point and report them; change nothing"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
 				{Name: "no-cd", Kind: registry.FlagBool, Help: "do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)"},
@@ -34,8 +35,10 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"rerunning for a branch a slot already holds returns that slot with changed: false",
 				"never hands out a slot that is busy, attached, or broken; a slot the user detached by hand stays theirs",
-				"a new branch starts at --from, else origin's default branch (asked of origin, offline: the local origin/HEAD with warning stale_base_source); it never tracks an upstream",
+				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it, else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
+				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
+				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: created at the parent's recorded commit, kept when the branch contains it, fast-forwarded when behind; a diverged one is anchor_conflict and a changed one dirty (exit 5, nothing changed); a failed clone is submodules_incomplete (exit 7) and rerunning retries it",
 			},
 			Examples: []string{"git-slot assign feat/login", "git-slot assign fix/crash --from v2.3.1", "git-slot assign feat/login --dry-run --json"},
 			Run:      runAssign, Text: textAssign,
@@ -74,6 +77,7 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"only a free slot (detached, clean, nothing stranded) goes, through git's non-force worktree remove",
 				"its ignored files (build caches) go with it",
+				"a slot with submodules goes too: its submodule directories are emptied and its module stores deleted, unless a store holds local branches (precondition_failed) or a submodule path passes a symlink",
 			},
 			Examples: []string{"git-slot remove 3 --dry-run", "git-slot remove 3 --confirm 3"},
 			Run:      runRemove, Text: textRemove,
@@ -128,7 +132,20 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return registry.Result{Data: res, Warnings: warnings}, nil
+	out := registry.Result{Data: res, Warnings: warnings}
+	if n := len(res.SubmodulesUninitialized); n > 0 {
+		// The slot holds the branch; the clones that failed are what is
+		// missing (exit 7), and rerunning assign retries them.
+		out.Incomplete = true
+		e := envelope.New(envelope.CodeSubmodulesIncomplete, "%s holds %s, but %d active submodule(s) could not be cloned: %s", res.SlotID, res.Branch, n, strings.Join(res.SubmodulesUninitialized, ", ")).
+			WithNextAction(sanitize.Command(registry.Program, "assign", res.Branch)).
+			WithDetails(map[string]any{"submodules_uninitialized": res.SubmodulesUninitialized, "submodules": res.Submodules})
+		if res.Changed {
+			e.MarkChanged()
+		}
+		return out, e
+	}
+	return out, nil
 }
 
 func textAssign(d any) string {
@@ -140,7 +157,19 @@ func textAssign(d any) string {
 	case !r.Changed:
 		verb = "already holds"
 	}
-	return fmt.Sprintf("%s %s %s\n%s", slot.ID(r.Slot), verb, r.Branch, r.Path)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s %s\n%s\n", slot.ID(r.Slot), verb, r.Branch, r.Path)
+	for _, sm := range r.Submodules {
+		line := "  " + sm.Path + ": " + sm.State
+		if sm.Action != "" && sm.Action != slot.ActionNone {
+			line += " (" + sm.Action + ")"
+		}
+		if sm.Reason != "" {
+			line += ": " + sm.Reason
+		}
+		b.WriteString(line + "\n")
+	}
+	return b.String()
 }
 
 // LsData is `git-slot ls`'s data.

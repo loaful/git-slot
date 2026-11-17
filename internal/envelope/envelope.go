@@ -44,6 +44,10 @@ const (
 	CodeMainWorktree         Code = "main_worktree"
 	CodeBranchCheckedOut     Code = "branch_checked_out"
 	CodeStartPointConflict   Code = "start_point_conflict"
+	CodeRemoteAuth           Code = "remote_auth"
+	CodeDirty                Code = "dirty"
+	CodeAnchorConflict       Code = "anchor_conflict"
+	CodeSubmodulesIncomplete Code = "submodules_incomplete"
 )
 
 // CodeInfo is one row of `git-slot schema errors`.
@@ -74,7 +78,11 @@ var codeTable = []CodeInfo{
 	{CodeSlotNotFree, 5, false, "the slot is busy, attached to a branch, or broken; details.state and details.problems say which"},
 	{CodeMainWorktree, 5, false, "slot 0 is the main worktree: it is never assigned or removed"},
 	{CodeBranchCheckedOut, 5, false, "the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot"},
-	{CodeStartPointConflict, 5, false, "--from names a different commit than the existing local branch; drop --from to reuse the branch"},
+	{CodeStartPointConflict, 5, false, "--from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it"},
+	{CodeRemoteAuth, 3, false, "origin refused authentication; fix the credentials (details.stderr says what git saw) and retry"},
+	{CodeDirty, 5, false, "a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed"},
+	{CodeAnchorConflict, 5, false, "a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed"},
+	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries"},
 }
 
 // ExitClass is one published exit status and what it means.

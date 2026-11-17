@@ -18,7 +18,7 @@ type AssignRequest struct {
 	// Slot is --slot; nil means any.
 	Slot   *int
 	DryRun bool
-	// Wait bounds the wait for pool.lock.
+	// Wait bounds each lock wait: pool.lock, and the slot assign must have.
 	Wait time.Duration
 	// MaxSlots caps the pool; 0 means no cap.
 	MaxSlots int
@@ -35,8 +35,20 @@ type AssignResult struct {
 	CreatedSlot   bool   `json:"created_slot"`
 	CreatedBranch bool   `json:"created_branch"`
 	DryRun        bool   `json:"dry_run"`
-	// StartPoint is set when a new branch needed one.
-	StartPoint *StartEcho `json:"start_point,omitempty"`
+	// StartPoint is where the branch the slot holds came from: --from,
+	// origin's default branch, origin/<branch>, or the existing branch.
+	StartPoint StartEcho `json:"start_point"`
+	// Submodules lists every submodule the parent declares, active or not
+	// (empty in a dry run).
+	Submodules []SubmoduleResult `json:"submodules"`
+	// SubmodulesInitialized and SubmodulesUninitialized are the slot paths
+	// of the active submodules that are, and are not, cloned in the slot:
+	// the values hooks get as GIT_SLOT_SUBMODULES_INITIALIZED and
+	// GIT_SLOT_SUBMODULES_UNINITIALIZED.
+	SubmodulesInitialized   []string `json:"submodules_initialized"`
+	SubmodulesUninitialized []string `json:"submodules_uninitialized"`
+	// NextAction accompanies the no_active_submodules warning.
+	NextAction string `json:"next_action,omitempty"`
 }
 
 // choice is what selection settled on, under the slot lock it returns.
@@ -51,26 +63,64 @@ type choice struct {
 // Assign gives req.Branch a slot: the slot already holding it (changed
 // false), else the lowest Free slot, else a new slot under max_slots, else
 // pool_full. pool.lock is held only while choosing; every write happens
-// under the chosen slot's lock alone.
+// under the chosen slot's lock alone. req.Wait bounds both waits: for
+// pool.lock, and for the lock of the one slot assign must have (the slot
+// holding the branch, or --slot) when another process holds it.
 func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []string, error) {
 	if req.Slot != nil && *req.Slot == 0 {
 		return AssignResult{}, nil, mainWorktree(r.Main)
 	}
-	var c choice
-	held, err := r.locks.Select(ctx, req.Wait, func(cl *lock.Claimer) (*lock.Slot, error) {
-		var err error
-		var s *lock.Slot
-		s, c, err = r.choose(ctx, cl, req)
-		return s, err
-	})
-	if err != nil {
-		return AssignResult{}, nil, err
+	deadline := time.Now().Add(req.Wait)
+	for {
+		var c choice
+		held, err := r.locks.Select(ctx, until(deadline), func(cl *lock.Claimer) (*lock.Slot, error) {
+			var err error
+			var s *lock.Slot
+			s, c, err = r.choose(ctx, cl, req)
+			return s, err
+		})
+		var busy *busySlot
+		if errors.As(err, &busy) {
+			// Wait for that slot without holding pool.lock, then choose
+			// again: what it holds may have changed meanwhile.
+			s, err := r.locks.Slot(ctx, busy.n, until(deadline))
+			if err != nil {
+				return AssignResult{}, nil, err
+			}
+			_ = s.Release()
+			if time.Now().After(deadline) {
+				return AssignResult{}, nil, busy.err
+			}
+			continue
+		}
+		if err != nil {
+			return AssignResult{}, nil, err
+		}
+		defer held.Release()
+		if c.holds {
+			return r.keep(ctx, req, c.slot)
+		}
+		return r.attach(ctx, req, c)
 	}
-	defer held.Release()
-	if c.holds {
-		return r.keep(ctx, req, c.slot)
+}
+
+func until(deadline time.Time) time.Duration { return max(0, time.Until(deadline)) }
+
+// busySlot: the one slot assign must have is held by another process.
+type busySlot struct {
+	n   int
+	err error
+}
+
+func (b *busySlot) Error() string { return b.err.Error() }
+
+// claimTarget claims the slot assign must have; a busy one is busySlot.
+func claimTarget(cl *lock.Claimer, n int) (*lock.Slot, error) {
+	held, err := cl.TryClaim(n)
+	if isLocked(err) {
+		return nil, &busySlot{n: n, err: err}
 	}
-	return r.attach(ctx, req, c)
+	return held, err
 }
 
 // choose runs under pool.lock. It inspects only slots it has claimed, so a
@@ -93,7 +143,7 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		if n == 0 || (req.Slot != nil && *req.Slot != n) {
 			return nil, choice{}, checkedOut(req.Branch, path)
 		}
-		held, err := cl.TryClaim(n)
+		held, err := claimTarget(cl, n)
 		if err != nil {
 			return nil, choice{}, err
 		}
@@ -116,7 +166,7 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		if !ok {
 			return nil, choice{}, slotNotFound(*req.Slot)
 		}
-		held, err := cl.TryClaim(s.N)
+		held, err := claimTarget(cl, s.N)
 		if err != nil {
 			return nil, choice{}, err
 		}
@@ -211,83 +261,104 @@ func (r *Repo) claimNew(cl *lock.Claimer, p pool, held []int, max int) (*lock.Sl
 
 // attach checks the branch out in a Free or new slot and marks it
 // attached. Writes go in the order that leaves every crash point
-// derivable: create the slot (free), switch (tier 2 now says Attached
-// whatever the mark), then flip the mark.
+// derivable: create the slot (free), materialize the submodules of its
+// current commit, anchor them and then switch the parent (tier 2 now says
+// Attached whatever the mark), flip the mark, and finally settle the
+// submodules the new commit adds.
 func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignResult, []string, error) {
 	b := req.Branch
-	tip, exists, err := r.git.Commit(ctx, "refs/heads/"+b)
+	t, warnings, err := r.branchTarget(ctx, req, !req.DryRun)
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
-	res := AssignResult{Slot: c.slot.N, SlotID: ID(c.slot.N), Path: c.slot.Path, Branch: b, Changed: true,
-		CreatedSlot: c.fresh, CreatedBranch: !exists, DryRun: req.DryRun, Head: tip}
-	var warnings []string
-	var start StartPoint
-	if exists {
-		if err := r.sameStart(ctx, req.From, b, tip); err != nil {
-			return AssignResult{}, nil, err
-		}
-	} else {
-		start, warnings, err = r.resolveStart(ctx, req.From, !req.DryRun)
-		if err != nil {
-			return AssignResult{}, nil, err
-		}
-		echo := start.Echo()
-		res.StartPoint, res.Head = &echo, echo.SHA
-	}
+	res := newResult(c.slot, b, t)
+	res.Changed, res.CreatedSlot, res.CreatedBranch, res.DryRun, res.Head = true, c.fresh, !t.local, req.DryRun, t.sha
 	if req.DryRun {
-		return res, warnings, nil
+		w, err := r.preview(ctx, &res, c.slot, t.sha)
+		return res, append(warnings, w...), err
 	}
 
-	adminDir := c.slot.adminDir
+	s := c.slot
 	if c.fresh {
-		if err := r.git.AddLockedDetached(ctx, c.slot.Path, res.Head, MarkFree); err != nil {
+		if err := r.git.AddLockedDetached(ctx, s.Path, res.Head, MarkFree); err != nil {
 			return AssignResult{}, nil, err
 		}
 		dirs, err := r.adminDirs()
 		if err != nil {
 			return AssignResult{}, nil, changed(err)
 		}
-		adminDir = dirs[c.slot.Path]
+		s.adminDir = dirs[s.Path]
 	}
-	g := r.git.In(c.slot.Path)
-	if exists {
-		err = g.SwitchTo(ctx, b)
-	} else {
-		err = g.SwitchNew(ctx, b, res.Head)
-	}
-	if err != nil {
-		err = r.explainSwitch(ctx, b, c.slot.Path, !exists, err)
-		if c.fresh {
+	// Until the parent switches, a failure leaves the slot free; it has
+	// changed only when it is new or materializing cloned something.
+	slotChanged := c.fresh
+	fail := func(err error) (AssignResult, []string, error) {
+		if slotChanged {
 			err = changed(err)
 		}
 		return AssignResult{}, nil, err
 	}
-	if exists {
-		if _, err := r.stripDefaultUpstream(ctx, c.slot.Path, b); err != nil {
+	rep, err := r.materialize(ctx, s)
+	if rep != nil {
+		slotChanged = slotChanged || rep.changed
+	}
+	if err != nil {
+		return fail(err)
+	}
+	p, err := r.planAnchor(ctx, s, t.sha, b, false)
+	if err != nil {
+		return fail(err)
+	}
+	p.noteMaterialize(rep)
+	g := r.git.In(s.Path)
+	err = r.apply(ctx, p.steps, func() error {
+		if err := r.inject(ctx, "apply", "."); err != nil {
+			return err
+		}
+		var err error
+		if t.local {
+			err = g.SwitchTo(ctx, b)
+		} else {
+			err = g.SwitchNew(ctx, b, res.Head)
+		}
+		if err != nil {
+			return r.explainSwitch(ctx, b, s.Path, !t.local, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if t.local {
+		if _, err := r.stripDefaultUpstream(ctx, s.Path, b); err != nil {
 			return AssignResult{}, nil, changed(err)
 		}
 	}
-	if err := writeMark(adminDir, MarkAttached); err != nil {
+	if err := writeMark(s.adminDir, MarkAttached); err != nil {
 		return AssignResult{}, nil, changed(err)
 	}
+	rows, rep, err := r.settle(ctx, s, b)
+	if err != nil {
+		return AssignResult{}, nil, changed(err)
+	}
+	warnings = append(warnings, r.report(&res, rows, p.rows, rep)...)
 	return res, warnings, nil
 }
 
 // keep is the idempotent path: the slot already holds the branch. It
-// reports changed false; a stale mark or a default-branch upstream is
-// repaired on the way, with a warning naming the repair.
+// reports changed false unless it had to repair: a stale mark or a
+// default-branch upstream (with a warning naming the repair), or
+// submodules to clone, heal, or anchor.
 func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResult, []string, error) {
-	tip, _, err := r.git.Commit(ctx, "refs/heads/"+req.Branch)
+	t, _, err := r.branchTarget(ctx, req, false)
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
-	if err := r.sameStart(ctx, req.From, req.Branch, tip); err != nil {
-		return AssignResult{}, nil, err
-	}
-	res := AssignResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: req.Branch, Head: s.wt.Head, DryRun: req.DryRun}
+	res := newResult(s, req.Branch, t)
+	res.Head, res.DryRun = s.wt.Head, req.DryRun
 	if req.DryRun {
-		return res, nil, nil
+		w, err := r.preview(ctx, &res, s, s.wt.Head)
+		return res, w, err
 	}
 	var warnings []string
 	mark, locked, err := readMark(s.adminDir)
@@ -313,28 +384,186 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 	if stripped {
 		warnings = append(warnings, "repaired: removed the upstream of "+req.Branch+" (it tracked origin's default branch; invariant I1)")
 	}
+	rows, rep, err := r.settle(ctx, s, req.Branch)
+	if err != nil {
+		return AssignResult{}, nil, err
+	}
+	warnings = append(warnings, r.report(&res, rows, nil, rep)...)
 	return res, warnings, nil
 }
 
-// sameStart refuses --from when the branch already exists at another
-// commit: reusing the branch would silently ignore it.
-func (r *Repo) sameStart(ctx context.Context, from, branch, tip string) error {
-	if from == "" {
-		return nil
+// settle brings a slot that holds branch to invariant I1 where it can:
+// it materializes the active submodules of the parent's HEAD and anchors
+// every one not yet on branch, undoing its own steps if one fails.
+func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleResult, *matReport, error) {
+	rep, err := r.materialize(ctx, s)
+	if err != nil {
+		return nil, nil, err
 	}
+	_, head, err := r.git.In(s.Path).HeadBranch(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := r.planAnchor(ctx, s, head, branch, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	p.noteMaterialize(rep)
+	if err := r.apply(ctx, p.steps, nil); err != nil {
+		return nil, nil, err
+	}
+	for _, st := range p.steps {
+		rep.changed = rep.changed || st.action != ActionNone || st.stripUpstream
+	}
+	return p.rows, rep, nil
+}
+
+// preview fills a dry run's submodule plan: the rows a real run would
+// report, planned from the slot as it is (nothing is cloned or fetched).
+func (r *Repo) preview(ctx context.Context, res *AssignResult, s Slot, target string) ([]string, error) {
+	p, err := r.planAnchor(ctx, s, target, res.Branch, true)
+	if err != nil {
+		return nil, err
+	}
+	rep := &matReport{declared: len(p.rows) > 0, how: map[string]string{}}
+	for _, row := range p.rows {
+		if row.State != SubInactive {
+			rep.active++
+		}
+	}
+	changed := res.Changed
+	w := r.report(res, p.rows, nil, rep)
+	res.Changed = changed
+	return w, nil
+}
+
+// noteMaterialize records on each row how materialize brought it in.
+func (p *plan) noteMaterialize(rep *matReport) {
+	for i := range p.rows {
+		if how, ok := rep.how[p.rows[i].Path]; ok {
+			p.rows[i].Materialize = how
+		}
+	}
+}
+
+// WarnNoActiveSubmodules: the parent declares submodules but slot 0's
+// config activates none, so the slot has none.
+const WarnNoActiveSubmodules = "no_active_submodules"
+
+// report fills res's submodule fields from the last pass's rows (earlier
+// rows supply the action a submodule took before the last pass found it
+// already anchored) and returns its warnings.
+func (r *Repo) report(res *AssignResult, rows, earlier []SubmoduleResult, rep *matReport) []string {
+	before := map[string]SubmoduleResult{}
+	for _, row := range earlier {
+		before[row.Path] = row
+	}
+	reasons := map[string]string{}
+	for _, u := range rep.uninit {
+		reasons[u.Path] = u.Reason
+	}
+	res.Submodules = []SubmoduleResult{}
+	res.SubmodulesInitialized, res.SubmodulesUninitialized = []string{}, []string{}
+	for _, row := range rows {
+		if prev, ok := before[row.Path]; ok {
+			if row.Action == ActionNone && prev.Action != "" {
+				row.Action = prev.Action
+			}
+			if row.Materialize == MatPresent && prev.Materialize != "" {
+				row.Materialize = prev.Materialize
+			}
+		}
+		switch row.State {
+		case SubUninitialized:
+			if why := reasons[row.Path]; why != "" {
+				row.Reason = why
+			}
+			res.SubmodulesUninitialized = append(res.SubmodulesUninitialized, row.Path)
+		case SubAnchored, SubUnanchored:
+			res.SubmodulesInitialized = append(res.SubmodulesInitialized, row.Path)
+		}
+		res.Submodules = append(res.Submodules, row)
+	}
+	res.Changed = res.Changed || rep.changed
+	var warnings []string
+	if rep.declared && rep.active == 0 {
+		warnings = append(warnings, WarnNoActiveSubmodules)
+		res.NextAction = sanitize.Command("git", "-C", r.Main, "submodule", "update", "--init")
+	}
+	for _, row := range res.Submodules {
+		if row.State == SubUnanchored {
+			warnings = append(warnings, "submodule "+row.Path+" left unanchored: "+row.Reason)
+		}
+	}
+	return warnings
+}
+
+func newResult(s Slot, branch string, t target) AssignResult {
+	return AssignResult{Slot: s.N, SlotID: ID(s.N), Path: s.Path, Branch: branch, StartPoint: t.echo,
+		Submodules: []SubmoduleResult{}, SubmodulesInitialized: []string{}, SubmodulesUninitialized: []string{}}
+}
+
+// target is where the parent's branch b will point and where that came
+// from.
+type target struct {
+	sha string
+	// local: refs/heads/b exists and is reused as it is.
+	local bool
+	echo  StartEcho
+}
+
+// branchTarget applies the uniform rule T to the parent: the local b,
+// else origin/b (a new local b starts there, without tracking it), else
+// the start point (--from, or origin's default branch). --from must agree
+// with an existing T. fetch false asks origin without fetching (a dry run).
+func (r *Repo) branchTarget(ctx context.Context, req AssignRequest, fetch bool) (target, []string, error) {
+	b := req.Branch
+	for _, ref := range []struct {
+		name   string
+		source string
+	}{{"refs/heads/" + b, SourceBranch}, {"refs/remotes/origin/" + b, SourceOriginBranch}} {
+		sha, found, err := r.git.Commit(ctx, ref.name)
+		if err != nil {
+			return target{}, nil, err
+		}
+		if !found {
+			continue
+		}
+		t := target{sha: sha, local: ref.source == SourceBranch, echo: StartEcho{Ref: ref.name, SHA: sha, Source: ref.source}}
+		if req.From == "" {
+			return t, nil, nil
+		}
+		ex, err := r.sameStart(ctx, req.From, ref.name, sha)
+		if err != nil {
+			return target{}, nil, err
+		}
+		t.echo = ex.Echo()
+		return t, nil, nil
+	}
+	start, warnings, err := r.resolveStart(ctx, req.From, fetch)
+	if err != nil {
+		return target{}, nil, err
+	}
+	echo := start.Echo()
+	return target{sha: echo.SHA, echo: echo}, warnings, nil
+}
+
+// sameStart refuses --from when the branch the slot takes (ref, at tip)
+// is another commit: taking it would silently ignore --from.
+func (r *Repo) sameStart(ctx context.Context, from, ref, tip string) (Explicit, error) {
 	sha, found, err := r.git.Commit(ctx, from)
 	if err != nil {
-		return err
+		return Explicit{}, err
 	}
 	if !found {
-		return envelope.New(envelope.CodeNotFound, "--from %s names no commit", from).WithDetails(map[string]any{"from": from})
+		return Explicit{}, envelope.New(envelope.CodeNotFound, "--from %s names no commit", from).WithDetails(map[string]any{"from": from})
 	}
 	if sha != tip {
-		return envelope.New(envelope.CodeStartPointConflict, "branch %s already exists at %s, but --from %s is %s", branch, short(tip), from, short(sha)).
-			WithHint("drop --from to reuse the branch as it is, or pick a new branch name").
-			WithDetails(map[string]any{"branch": branch, "branch_sha": tip, "from": from, "from_sha": sha})
+		return Explicit{}, envelope.New(envelope.CodeStartPointConflict, "%s already exists at %s, but --from %s is %s", ref, short(tip), from, short(sha)).
+			WithHint("drop --from to take the branch as it is, or pick a new branch name").
+			WithDetails(map[string]any{"ref": ref, "branch_sha": tip, "from": from, "from_sha": sha})
 	}
-	return nil
+	return Explicit{Rev: from, SHA: sha}, nil
 }
 
 // stripDefaultUpstream removes branch's upstream when it is origin's

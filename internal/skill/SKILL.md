@@ -11,9 +11,10 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 
 - Slot 0 is the repository's main worktree: `git-slot path 0` finds it, and nothing assigns or removes it. Slots 1..N live in `<repo>.slots/slot-NN` beside it.
 - `git-slot ls` derives each slot's state on every call, from git and the slot locks; nothing is cached: `busy` (another git-slot is working in it), `free` (detached, clean, ready to hand out), `attached` (holds a branch, or the user detached HEAD inside it: `detached_by_user`), or `broken` (each `problems[]` entry has a `code` and the `next_action` that fixes it).
-- `git-slot assign <branch>` is the way to get a worktree for a branch. It is idempotent: it returns the slot already holding the branch with `changed: false`. A new branch starts at `--from <rev>`, or else at origin's default branch, and never tracks an upstream. `data.start_point` says which (`source`: `explicit`, `remote`, or `local` with the warning `stale_base_source` when origin did not answer).
-- Every slot is locked with git's own worktree lock, so `git worktree remove` and other tools refuse to delete it. Use `git-slot remove <slot> --confirm <slot>`, which deletes only a `free` slot.
-- Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), or `start_point_conflict`.
+- `git-slot assign <branch>` is the way to get a worktree for a branch. It is idempotent: it returns the slot already holding the branch with `changed: false`. The slot takes the local branch when it exists, else a new local branch at `origin/<branch>` when only origin has it, else a new one at `--from <rev>` or origin's default branch; a new branch never tracks an upstream. `data.start_point` says which (`source`: `branch`, `origin_branch`, `explicit`, `remote`, or `local` with the warning `stale_base_source` when origin was unreachable; a refused login is `remote_auth`, exit 3).
+- Submodules: the ones slot 0's config activates are cloned into the slot (a hardlink copy of slot 0's, else from origin) and each is put on the same branch, never tracking an upstream: created at the commit the parent records, kept when the branch already contains it, fast-forwarded when behind. `data.submodules[]` lists each with `state`, `action`, and `materialize`; `--dry-run` returns the same list as a plan. A submodule branch that diverged from the recorded commit stops assign with `anchor_conflict` (exit 5) and nothing changed; a submodule with changes stops it with `dirty`. A submodule that could not be cloned leaves the slot attached and exits 7 `submodules_incomplete` with `data.submodules_uninitialized`; run assign again to retry.
+- Every slot is locked with git's own worktree lock, so `git worktree remove` and other tools refuse to delete it. Use `git-slot remove <slot> --confirm <slot>`, which deletes only a `free` slot (submodules included, unless their stores hold local branches).
+- Exit 5 means the pool refused: `pool_full` (max_slots reached), `slot_not_free`, `branch_checked_out`, `main_worktree`, `base_unset` (pass `--from`), `start_point_conflict`, `anchor_conflict`, or `dirty`.
 
 ## Calling it
 
@@ -32,7 +33,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
   - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
   - `--from`: start a new branch here instead of origin's default branch
   - `--slot`: use this free slot instead of the lowest one
-  - `--dry-run`: choose the slot and start point and report them; change nothing
+  - `--dry-run`: report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
   - `--no-cd`: do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)
@@ -95,13 +96,17 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `tty_required` | 2 | false | an interactive command (tui, or a bare git-slot) needs a terminal, and refuses --json and --no-input; agents use the non-interactive verbs |
 | `unknown_config_key` | 2 | false | a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist |
 | `usage` | 2 | false | unknown command or flag, a missing argument, or a malformed value; next_action is the help page |
+| `remote_auth` | 3 | false | origin refused authentication; fix the credentials (details.stderr says what git saw) and retry |
 | `not_found` | 4 | false | the named slot, branch, directory, or file does not exist |
+| `anchor_conflict` | 5 | false | a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed |
 | `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
 | `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
+| `dirty` | 5 | false | a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed |
 | `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned or removed |
 | `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
 | `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository) |
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
 | `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
-| `start_point_conflict` | 5 | false | --from names a different commit than the existing local branch; drop --from to reuse the branch |
+| `start_point_conflict` | 5 | false | --from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it |
+| `submodules_incomplete` | 7 | false | the slot holds the branch but some active submodules could not be cloned; data.submodules_uninitialized lists them, and rerunning assign retries |
 <!-- END GENERATED: exit-codes -->
