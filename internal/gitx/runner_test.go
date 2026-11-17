@@ -135,3 +135,44 @@ func TestRunnerGitFailureIsTyped(t *testing.T) {
 		t.Fatalf("details must carry argv and stderr: %+v", e.Details)
 	}
 }
+
+func TestRunnerRefusesEmptyDir(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	r := Runner{Environ: testEnv(t), program: script(t, "touch "+marker+"\n")}
+	_, err := r.Run(ctx(t), newCmd("rev-parse", "--show-toplevel"))
+	var e *envelope.Error
+	if !errors.As(err, &e) || e.Code != envelope.CodeInternal {
+		t.Fatalf("empty Dir must be internal, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("ran git with no directory")
+	}
+}
+
+func TestRunnerCancellationIsTyped(t *testing.T) {
+	r := Runner{Dir: t.TempDir(), Environ: testEnv(t), program: script(t, "sleep 5\n")}
+	c, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := r.Run(c, newCmd("rev-parse", "--show-toplevel"))
+	var e *envelope.Error
+	if !errors.As(err, &e) || e.Code != envelope.CodeCancelled || !e.Retryable {
+		t.Fatalf("want retryable cancelled, got %v", err)
+	}
+}
+
+func TestRunnerStripsControlsFromGitStderr(t *testing.T) {
+	r := Runner{Dir: t.TempDir(), Environ: testEnv(t), program: script(t, `printf 'fatal: \033[31mred\342\200\256evil\302\205x\n' >&2; exit 1`+"\n")}
+	_, err := r.Run(ctx(t), newCmd("rev-parse", "--show-toplevel"))
+	var e *envelope.Error
+	if !errors.As(err, &e) || e.Code != envelope.CodeGitFailed {
+		t.Fatalf("want git_failed, got %v", err)
+	}
+	for _, s := range []string{e.Message, e.Details.(map[string]any)["stderr"].(string)} {
+		if strings.ContainsAny(s, "\x1b\u202e\u0085") {
+			t.Errorf("control or bidi bytes survived: %q", s)
+		}
+	}
+	if !strings.Contains(e.Message, "fatal: [31mredevil") {
+		t.Errorf("text around the controls must survive: %q", e.Message)
+	}
+}

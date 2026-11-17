@@ -138,7 +138,7 @@ func TestExitCodeMap(t *testing.T) {
 		}
 	}
 	want := map[Code]int{
-		CodeInternal: 1, CodeGitFailed: 1,
+		CodeInternal: 1, CodeGitFailed: 1, CodeCancelled: 1,
 		CodeUsage: 2, CodeInvalidInput: 2, CodeConfirmationRequired: 2, CodeConfirmationMismatch: 2,
 		CodeUnknownConfigKey: 2, CodeInvalidConfig: 2,
 		CodeNotFound:       4,
@@ -184,5 +184,18 @@ func TestIsTerminalRejectsDevNull(t *testing.T) {
 	defer f.Close()
 	if isTerminal(f.Fd()) {
 		t.Fatal("/dev/null is a character device, not a terminal")
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errString("EPIPE") }
+
+func TestWriteJSONEncodeFailureExits1(t *testing.T) {
+	if code := Write(Streams{Out: brokenWriter{}, Err: &bytes.Buffer{}}, FormatJSON, Response{Meta: meta(), Data: 1}, nil); code != 1 {
+		t.Fatalf("a success that could not be printed must exit 1, got %d", code)
+	}
+	if code := Write(Streams{Out: brokenWriter{}, Err: &bytes.Buffer{}}, FormatJSON, Response{Meta: meta(), Err: New(CodeNotFound, "x")}, nil); code != 4 {
+		t.Fatalf("a failure keeps its own exit even when printing fails, got %d", code)
 	}
 }

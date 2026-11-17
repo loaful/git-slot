@@ -27,6 +27,8 @@ var forbidden = []string{
 	"stash", "stash push", "stash pop", "stash drop",
 	"clean -x", "clean -fdx", "clean -xdf", "clean -X", "clean -fdX", "clean -fd -x", "clean -ffd",
 	"clean -fd -e -x", "clean -fd .", "clean -n",
+	"clean -fd -e !*", "clean -fd -e *", "clean -fd -e !build", "clean -fd -e a/../b", "clean -fd -e ../x",
+	"clean -fd -e #x", "clean -fd -e [ab]", "clean -fd -e a?", "clean -fd -e a\\b", "clean -fd -e a//b",
 	"clone --shared a b", "clone -s a b", "clone --shar a b", "clone -sn a b",
 	"clone --reference r a b", "clone --reference-if-able r a b",
 	"restore .", "restore --staged .", "restore --source=HEAD~1 --staged --worktree -- .",
@@ -54,6 +56,7 @@ var discardForms = []string{
 	"clean -fd",
 	"clean -fd -e orphan",
 	"clean -fd -e a/b -e c",
+	"clean -fd -e /libs/old/ -e .hidden",
 }
 
 func TestForbiddenArgvDiscardNeedsCapability(t *testing.T) {

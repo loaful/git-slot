@@ -54,6 +54,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 
 | code | exit | retryable | meaning |
 |---|---|---|---|
+| `cancelled` | 1 | true | a deadline or cancellation stopped a git command before it finished; retry, or allow more time |
 | `git_failed` | 1 | false | a git command failed; details.argv and details.stderr say which and why |
 | `internal` | 1 | false | unexpected failure inside git-slot; details or a crash dump say where |
 | `confirmation_mismatch` | 2 | false | --confirm named a different target than the command acts on |

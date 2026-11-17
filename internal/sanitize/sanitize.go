@@ -53,6 +53,21 @@ var (
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$`)
 )
 
+// Strip removes what could steer a terminal or hide text in output copied
+// from another program: control characters other than newline and tab
+// (ANSI escapes lose their ESC), DEL, C1, bidi, and zero-width characters.
+func Strip(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\t':
+			return r
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isBidi(r) || isZeroWidth(r):
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, ""))
+}
+
 // SlotNumber parses a value of kind Slot ("3", "03", "slot-03") into its
 // number.
 func SlotNumber(v string) (int, bool) {

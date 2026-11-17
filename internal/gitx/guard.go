@@ -7,6 +7,7 @@ package gitx
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -348,6 +349,24 @@ func parse(c Cmd, r rule) (parsed, error) {
 	return p, nil
 }
 
+// keepDir matches an exclude path for clean -e: a plain relative directory,
+// optionally anchored with a leading or trailing '/'. -e takes gitignore
+// patterns, so a glob, a '!' negation ("-e '!*'" re-includes ignored
+// files, which is -x), a '#' comment, or a backslash escape is refused.
+var keepDir = regexp.MustCompile(`^/?[A-Za-z0-9._][A-Za-z0-9._-]*(?:/[A-Za-z0-9._][A-Za-z0-9._-]*)*/?$`)
+
+func isKeepDir(p string) bool {
+	if !keepDir.MatchString(p) {
+		return false
+	}
+	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // discardRestore is the one restore form: reset index and worktree of every
 // tracked path to HEAD.
 var discardRestore = []string{"--source=HEAD", "--staged", "--worktree", "--", "."}
@@ -375,8 +394,8 @@ func checkDiscard(c Cmd) error {
 		}
 		rest := c.args[1:]
 		for len(rest) > 0 {
-			if len(rest) < 2 || rest[0] != "-e" || rest[1] == "" || strings.HasPrefix(rest[1], "-") {
-				return fmt.Errorf("git %s refused: the only allowed clean is `git %s`", strings.Join(c.Argv(), " "), form)
+			if len(rest) < 2 || rest[0] != "-e" || !isKeepDir(rest[1]) {
+				return fmt.Errorf("git %s refused: the only allowed clean is `git %s`, each <path> a plain directory name (no glob, negation, '..', or comment)", strings.Join(c.Argv(), " "), form)
 			}
 			rest = rest[2:]
 		}

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/sanitize"
 )
 
 // Runner runs guarded git commands in one directory.
@@ -60,6 +61,9 @@ func (r Runner) Run(ctx context.Context, c Cmd) ([]byte, error) {
 	if err := check(c); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "%v", err)
 	}
+	if r.Dir == "" {
+		return nil, envelope.New(envelope.CodeInternal, "git %s has no directory; a Runner always names one", c.sub)
+	}
 	program := r.program
 	if program == "" {
 		program = "git"
@@ -73,11 +77,15 @@ func (r Runner) Run(ctx context.Context, c Cmd) ([]byte, error) {
 	if err == nil {
 		return stdout.Bytes(), nil
 	}
-	details := map[string]any{"argv": append([]string{"git"}, c.Argv()...), "dir": r.Dir, "stderr": bounded(stderr.String())}
+	clean := sanitize.Strip(stderr.String())
+	details := map[string]any{"argv": append([]string{"git"}, c.Argv()...), "dir": r.Dir, "stderr": bounded(clean)}
+	if ctx.Err() != nil {
+		return nil, envelope.New(envelope.CodeCancelled, "git %s stopped: %v", c.sub, ctx.Err()).WithDetails(details)
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		details["exit_code"] = exit.ExitCode()
-		return nil, envelope.New(envelope.CodeGitFailed, "git %s failed: %s", c.sub, firstLine(stderr.String())).WithDetails(details)
+		return nil, envelope.New(envelope.CodeGitFailed, "git %s failed: %s", c.sub, firstLine(clean)).WithDetails(details)
 	}
 	return nil, envelope.New(envelope.CodeGitFailed, "git %s could not run: %v", c.sub, err).WithDetails(details)
 }

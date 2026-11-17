@@ -26,6 +26,7 @@ type Code string
 const (
 	CodeInternal             Code = "internal"
 	CodeGitFailed            Code = "git_failed"
+	CodeCancelled            Code = "cancelled"
 	CodeUsage                Code = "usage"
 	CodeInvalidInput         Code = "invalid_input"
 	CodeConfirmationRequired Code = "confirmation_required"
@@ -47,6 +48,7 @@ type CodeInfo struct {
 
 var codeTable = []CodeInfo{
 	{CodeInternal, 1, false, "unexpected failure inside git-slot; details or a crash dump say where"},
+	{CodeCancelled, 1, true, "a deadline or cancellation stopped a git command before it finished; retry, or allow more time"},
 	{CodeGitFailed, 1, false, "a git command failed; details.argv and details.stderr say which and why"},
 	{CodeUsage, 2, false, "unknown command or flag, a missing argument, or a malformed value; next_action is the help page"},
 	{CodeInvalidInput, 2, false, "a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why"},
@@ -231,7 +233,10 @@ func Write(s Streams, f Format, r Response, render Renderer) int {
 			_ = enc.Encode(failure{V: Version, Error: r.Err, Changed: r.Err.Changed, Exit: exit, Data: r.Data, Meta: r.Meta, Warnings: warnings})
 			return exit
 		}
-		_ = enc.Encode(success{OK: true, V: Version, Data: r.Data, Meta: r.Meta, Warnings: warnings})
+		// A success the caller never received is not a success.
+		if err := enc.Encode(success{OK: true, V: Version, Data: r.Data, Meta: r.Meta, Warnings: warnings}); err != nil {
+			return 1
+		}
 		return 0
 	}
 	if r.Err != nil {

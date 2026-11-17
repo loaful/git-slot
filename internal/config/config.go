@@ -17,6 +17,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/lock"
 )
 
 // Phase is one of the 8 hook phases.
@@ -177,8 +178,8 @@ func Parse(data []byte, origin Origin, path string) (File, error) {
 		switch {
 		case k == MaxSlotsKey:
 			n, ok := raw[k].(int64)
-			if !ok || n < 0 {
-				return File{}, invalid(path, k, "max_slots must be an integer >= 0 (0 means no cap), got %v", raw[k])
+			if !ok || n < 0 || n > lock.MaxSlot {
+				return File{}, invalid(path, k, "max_slots must be an integer from 0 to %d (0 means no cap), got %v", lock.MaxSlot, raw[k])
 			}
 			v := int(n)
 			f.MaxSlots = &v

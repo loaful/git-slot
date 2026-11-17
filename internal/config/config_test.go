@@ -78,6 +78,7 @@ func TestParseRefusesUnknownKeys(t *testing.T) {
 func TestParseRefusesBadValues(t *testing.T) {
 	for name, doc := range map[string]string{
 		"negative max_slots": `max_slots = -1`,
+		"huge max_slots":     `max_slots = 1000`,
 		"string max_slots":   `max_slots = "3"`,
 		"float max_slots":    `max_slots = 2.5`,
 		"hook number":        "[post-create]\na = 1",

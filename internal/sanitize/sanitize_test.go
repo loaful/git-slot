@@ -151,3 +151,10 @@ func TestSlotNumber(t *testing.T) {
 		}
 	}
 }
+
+func TestStripKeepsLayoutDropsSteering(t *testing.T) {
+	in := "a\x1b[31mb\tc\nd\x07e\x7ff\u0085g\u202eh\u200bi\xffj"
+	if got, want := Strip(in), "a[31mb\tc\ndefghij"; got != want {
+		t.Fatalf("Strip(%q) = %q, want %q", in, got, want)
+	}
+}
