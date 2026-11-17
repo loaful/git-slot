@@ -1,0 +1,230 @@
+package cli
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/est7/git-slot/internal/envelope"
+	"github.com/est7/git-slot/internal/skill"
+)
+
+func TestSchemaListsExactlyTheFoundationVerbs(t *testing.T) {
+	w := newWorld(t)
+	m := wantOK(t, w.run(Build(), "schema"))
+	d := m["data"].(map[string]any)
+	if d["envelope_version"] != float64(1) || !strings.HasPrefix(d["error_mode"].(string), "stdout_envelope") {
+		t.Fatalf("schema header: %v", d)
+	}
+	var ids []string
+	for _, c := range d["commands"].([]any) {
+		ids = append(ids, c.(map[string]any)["id"].(string))
+	}
+	if got := strings.Join(ids, ","); got != "version,schema,skill.show,skill.install" {
+		t.Fatalf("registered verbs: %s", got)
+	}
+	if len(d["global_flags"].([]any)) != 6 || len(d["input_kinds"].(map[string]any)) != 8 {
+		t.Fatalf("global flags or input kinds missing: %v", d)
+	}
+}
+
+// TestSchemaNeedsNoHomeConfigOrDirectory: schema resolves nothing lazily
+// resolvable, so it works with no HOME, no state dir, no cwd, a broken
+// config, and a -C that does not exist.
+func TestSchemaNeedsNoHomeConfigOrDirectory(t *testing.T) {
+	w := newWorld(t)
+	w.home, w.cwd, w.env = "", "", map[string]string{}
+	wantOK(t, w.run(Build(), "schema"))
+	wantOK(t, w.run(Build(), "-C", "/nonexistent/dir", "schema", "errors"))
+	w2 := newWorld(t)
+	if err := os.WriteFile(filepath.Join(w2.env["GIT_SLOT_STATE_DIR"], "config.toml"), []byte("base = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantOK(t, w2.run(Build(), "schema"))
+}
+
+func TestSchemaErrorsPublishesExitClassesAndCodes(t *testing.T) {
+	m := wantOK(t, newWorld(t).run(Build(), "schema", "errors"))
+	d := m["data"].(map[string]any)
+	exits := d["exit_codes"].([]any)
+	if len(exits) != 8 {
+		t.Fatalf("want exit classes 0..7, got %d", len(exits))
+	}
+	for i, e := range exits {
+		if e.(map[string]any)["exit"] != float64(i) {
+			t.Fatalf("exit class %d out of order: %v", i, e)
+		}
+	}
+	found := false
+	for _, c := range d["codes"].([]any) {
+		c := c.(map[string]any)
+		if c["code"] == "resource_locked" && c["exit"] == float64(5) && c["retryable"] == true {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("resource_locked (5, retryable) missing from schema errors")
+	}
+}
+
+func TestSchemaOfOneVerbAndGroup(t *testing.T) {
+	w := newWorld(t)
+	d := wantOK(t, w.run(Build(), "schema", "skill.install"))["data"].(map[string]any)
+	if d["mutating"] != true || d["idempotent"] != true || d["supports_dry_run"] != true || d["command"] != "git-slot skill install" {
+		t.Fatalf("skill.install schema: %v", d)
+	}
+	d = wantOK(t, w.run(Build(), "schema", "version"))["data"].(map[string]any)
+	if d["mutating"] != false || d["idempotent"] != true || d["supports_dry_run"] != false {
+		t.Fatalf("version schema: %v", d)
+	}
+	g := wantOK(t, w.run(Build(), "schema", "skill"))["data"].(map[string]any)
+	if len(g["commands"].([]any)) != 2 {
+		t.Fatalf("schema skill: %v", g)
+	}
+	wantError(t, w.run(Build(), "schema", "assign"), 2, envelope.CodeUsage)
+	for _, p := range hostile {
+		if r := w.run(Build(), "schema", p); r.code != 2 {
+			t.Errorf("schema %q exited %d, want 2", p, r.code)
+		}
+	}
+}
+
+func TestVersionJSONAndText(t *testing.T) {
+	w := newWorld(t)
+	d := wantOK(t, w.run(Build(), "version"))["data"].(map[string]any)
+	if d["name"] != "git-slot" || d["version"] != version || d["envelope_version"] != float64(1) {
+		t.Fatalf("version data: %v", d)
+	}
+	r := w.run(Build(), "version", "--pretty")
+	if r.code != 0 || !strings.HasPrefix(r.out, "git-slot "+version+" (go") || r.err != "" {
+		t.Fatalf("version --pretty: %+v", r)
+	}
+	w.tty = true
+	if r := w.run(Build(), "version"); !strings.HasPrefix(r.out, "git-slot ") {
+		t.Fatalf("a terminal gets text: %q", r.out)
+	}
+	if r := w.run(Build(), "version", "--json"); envelopeOf(t, r)["ok"] != true {
+		t.Fatalf("--json at a terminal: %q", r.out)
+	}
+}
+
+func TestSkillShowIsTheEmbeddedDoc(t *testing.T) {
+	w := newWorld(t)
+	for _, args := range [][]string{{"skill"}, {"skill", "show"}} {
+		d := wantOK(t, w.run(Build(), args...))["data"].(map[string]any)
+		if d["markdown"] != skill.Doc || d["name"] != "git-slot" {
+			t.Fatalf("%v did not return the embedded SKILL.md", args)
+		}
+	}
+	if r := w.run(Build(), "skill", "show", "--pretty"); r.out != skill.Doc {
+		t.Fatalf("skill show --pretty must print SKILL.md verbatim")
+	}
+}
+
+func TestSkillInstallDryRunWritesNothing(t *testing.T) {
+	w := newWorld(t)
+	if err := os.MkdirAll(filepath.Join(w.home, ".claude", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d := wantOK(t, w.run(Build(), "skill", "install", "--dry-run"))["data"].(map[string]any)
+	targets := d["targets"].([]any)
+	want := []string{filepath.Join(w.home, ".agents", "skills", "git-slot", "SKILL.md"), filepath.Join(w.home, ".claude", "skills", "git-slot", "SKILL.md")}
+	if len(targets) != 2 || d["changed"] != true || d["dry_run"] != true {
+		t.Fatalf("dry run: %v", d)
+	}
+	for i, tg := range targets {
+		if tg.(map[string]any)["path"] != want[i] {
+			t.Fatalf("target %d: %v, want %s", i, tg, want[i])
+		}
+		if _, err := os.Stat(want[i]); err == nil {
+			t.Fatalf("--dry-run wrote %s", want[i])
+		}
+	}
+	if _, err := os.Stat(filepath.Join(w.home, ".agents")); err == nil {
+		t.Fatal("--dry-run created ~/.agents")
+	}
+}
+
+func TestSkillInstallWritesOnlyAgentsWithoutClaudeDirAndIsIdempotent(t *testing.T) {
+	w := newWorld(t)
+	d := wantOK(t, w.run(Build(), "skill", "install"))["data"].(map[string]any)
+	if len(d["targets"].([]any)) != 1 || d["changed"] != true {
+		t.Fatalf("install: %v", d)
+	}
+	b, err := os.ReadFile(filepath.Join(w.home, ".agents", "skills", "git-slot", "SKILL.md"))
+	if err != nil || string(b) != skill.Doc {
+		t.Fatalf("installed file differs from the embedded doc: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.home, ".claude")); err == nil {
+		t.Fatal("install created ~/.claude when it did not exist")
+	}
+	d = wantOK(t, w.run(Build(), "skill", "install"))["data"].(map[string]any)
+	if d["changed"] != false {
+		t.Fatalf("second install must report changed:false: %v", d)
+	}
+}
+
+func TestSkillInstallWithoutHomeIsPrecondition(t *testing.T) {
+	w := newWorld(t)
+	w.home = ""
+	wantError(t, w.run(Build(), "skill", "install", "--dry-run"), 5, envelope.CodePreconditionFailed)
+}
+
+func TestMissingAndUnknownCommandsAreUsage(t *testing.T) {
+	w := newWorld(t)
+	e := wantError(t, w.run(Build()), 2, envelope.CodeUsage)
+	if e["next_action"] != "git-slot --help" {
+		t.Fatalf("next_action: %v", e)
+	}
+	for _, args := range [][]string{{"assign", "x"}, {"frobnicate"}, {"skill", "nope"}, {"--bogus", "version"}, {"version", "--bogus"}, {"version", "extra"}, {"version", "--json", "--pretty"}, {"-C"}} {
+		wantError(t, w.run(Build(), args...), 2, envelope.CodeUsage)
+	}
+}
+
+func TestPrettyErrorKeepsStdoutEmpty(t *testing.T) {
+	r := newWorld(t).run(Build(), "frobnicate", "--pretty")
+	if r.code != 2 || r.out != "" || !strings.Contains(r.err, "error [usage]") || strings.ContainsRune(r.err, 0x1b) {
+		t.Fatalf("--pretty error: %+v", r)
+	}
+}
+
+func TestHelpTiersOffTerminalAreEnvelopes(t *testing.T) {
+	w := newWorld(t)
+	for args, want := range map[string]string{
+		"--help":                 "git-slot schema",
+		"skill --help":           "install",
+		"skill install -h":       "Examples:",
+		"schema --help":          "Arguments:",
+		"--help skill install":   "--dry-run",
+		"version --help --json":  "git-slot version",
+		"skill install --help x": "Guardrails:",
+	} {
+		d := wantOK(t, w.run(Build(), strings.Fields(args)...))["data"].(map[string]any)
+		if !strings.Contains(d["text"].(string), want) {
+			t.Errorf("%q help lacks %q:\n%s", args, want, d["text"])
+		}
+	}
+	r := w.run(Build(), "--help", "--pretty")
+	if r.code != 0 || !strings.HasPrefix(r.out, "git-slot keeps") {
+		t.Fatalf("--help --pretty prints text: %q", r.out)
+	}
+}
+
+func TestYesIsANoOpEverywhere(t *testing.T) {
+	w := newWorld(t)
+	for _, args := range [][]string{{"version", "-y"}, {"--yes", "schema"}, {"skill", "install", "--dry-run", "-y"}} {
+		wantOK(t, w.run(Build(), args...))
+	}
+}
+
+func TestGlobalsAnywhereAndDashDashEndsThem(t *testing.T) {
+	w := newWorld(t)
+	w.tty = true
+	if m := envelopeOf(t, w.run(Build(), "skill", "install", "--json", "--dry-run")); m["ok"] != true {
+		t.Fatal("--json after the verb must apply")
+	}
+	if r := w.run(Build(), "schema", "--json", "--", "--json"); r.code != 2 {
+		t.Fatalf("a word after -- is an argument, not a global: %+v", r)
+	}
+}

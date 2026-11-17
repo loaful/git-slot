@@ -1,0 +1,295 @@
+// Package envelope owns the output contract of every git-slot invocation: a
+// closed set of error codes, the exit code each maps to (spec §3.2), and the
+// one function that writes stdout. It is the only package that may touch the
+// process's stdout and stderr; an AST test in package cli enforces that.
+package envelope
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Version is the envelope schema version, the "v" field. The shape changes
+// only by addition.
+const Version = 1
+
+// Code is a closed enum of error codes. Callers branch on it, so a new value
+// is a contract change: add it to codeTable with its exit class and
+// description, and never renumber an existing one.
+type Code string
+
+const (
+	CodeInternal             Code = "internal"
+	CodeGitFailed            Code = "git_failed"
+	CodeCancelled            Code = "cancelled"
+	CodeUsage                Code = "usage"
+	CodeInvalidInput         Code = "invalid_input"
+	CodeConfirmationRequired Code = "confirmation_required"
+	CodeConfirmationMismatch Code = "confirmation_mismatch"
+	CodeUnknownConfigKey     Code = "unknown_config_key"
+	CodeInvalidConfig        Code = "invalid_config"
+	CodeNotFound             Code = "not_found"
+	CodeResourceLocked       Code = "resource_locked"
+	CodePreconditionFailed   Code = "precondition_failed"
+)
+
+// CodeInfo is one row of `git-slot schema errors`.
+type CodeInfo struct {
+	Code        Code   `json:"code"`
+	Exit        int    `json:"exit"`
+	Retryable   bool   `json:"retryable"`
+	Description string `json:"description"`
+}
+
+var codeTable = []CodeInfo{
+	{CodeInternal, 1, false, "unexpected failure inside git-slot; details or a crash dump say where"},
+	{CodeCancelled, 1, true, "a deadline or cancellation stopped a git command before it finished; retry, or allow more time"},
+	{CodeGitFailed, 1, false, "a git command failed; details.argv and details.stderr say which and why"},
+	{CodeUsage, 2, false, "unknown command or flag, a missing argument, or a malformed value; next_action is the help page"},
+	{CodeInvalidInput, 2, false, "a value failed its input kind (branch, slot, rev, path, digest, name); details.kind and details.reason say why"},
+	{CodeConfirmationRequired, 2, false, "a destructive verb ran without its --confirm <target>; -y/--yes never counts"},
+	{CodeConfirmationMismatch, 2, false, "--confirm named a different target than the command acts on"},
+	{CodeUnknownConfigKey, 2, false, "a config file has a top-level key git-slot does not accept; only max_slots and the 8 hook tables exist"},
+	{CodeInvalidConfig, 2, false, "a config file is not valid TOML or a value has the wrong type or range"},
+	{CodeNotFound, 4, false, "the named slot, branch, directory, or file does not exist"},
+	{CodeResourceLocked, 5, true, "another git-slot process holds the lock; retry after details.retry_after_ms"},
+	{CodePreconditionFailed, 5, false, "the environment does not allow the operation (for example HOME is unset)"},
+}
+
+// ExitClass is one published exit status and what it means.
+type ExitClass struct {
+	Exit    int    `json:"exit"`
+	Name    string `json:"name"`
+	Meaning string `json:"meaning"`
+}
+
+// exitClasses is spec §3.2. A code's exit must be one of these; tool-specific
+// classes 6 and 7 are fixed by the spec, never renumbered.
+var exitClasses = []ExitClass{
+	{0, "ok", "success, a preview (--dry-run), or an idempotent no-op (changed: false)"},
+	{1, "runtime", "runtime failure, or a rollback that did not complete"},
+	{2, "usage", "bad arguments, a hostile or malformed id, or a destructive verb without --confirm"},
+	{3, "auth", "the remote refused authentication"},
+	{4, "not_found", "the target does not exist"},
+	{5, "conflict", "a conflict or failed precondition (dirty, locked, pool full, ...)"},
+	{6, "hook_unapproved", "a project hook has not been approved"},
+	{7, "incomplete", "the target state was reached but an attachment (hook, submodule) did not complete"},
+}
+
+// ExitClasses lists exit statuses 0..7 in order.
+func ExitClasses() []ExitClass { return append([]ExitClass(nil), exitClasses...) }
+
+// Codes lists every error code, sorted by exit then name.
+func Codes() []CodeInfo {
+	out := append([]CodeInfo(nil), codeTable...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Exit != out[j].Exit {
+			return out[i].Exit < out[j].Exit
+		}
+		return out[i].Code < out[j].Code
+	})
+	return out
+}
+
+func info(c Code) (CodeInfo, bool) {
+	for _, row := range codeTable {
+		if row.Code == c {
+			return row, true
+		}
+	}
+	return CodeInfo{}, false
+}
+
+// ExitCode maps a code to its exit status; an undeclared code is a runtime
+// failure (1).
+func ExitCode(c Code) int {
+	if row, ok := info(c); ok {
+		return row.Exit
+	}
+	return 1
+}
+
+// Error is a failure with a code from the closed enum.
+type Error struct {
+	Code      Code   `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Hint      string `json:"hint,omitempty"`
+	// NextAction is the exact command that moves the caller forward.
+	NextAction string `json:"next_action,omitempty"`
+	Details    any    `json:"details,omitempty"`
+	// Changed says the command changed state before it failed; it is
+	// written at the envelope's top level.
+	Changed bool `json:"-"`
+}
+
+func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
+
+// New builds an Error; Retryable comes from the code's table row.
+func New(code Code, format string, args ...any) *Error {
+	row, _ := info(code)
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...), Retryable: row.Retryable}
+}
+
+// WithHint sets the hint and returns the same error.
+func (e *Error) WithHint(h string) *Error { e.Hint = h; return e }
+
+// WithNextAction sets the runnable next step and returns the same error.
+func (e *Error) WithNextAction(cmd string) *Error { e.NextAction = cmd; return e }
+
+// WithDetails sets details and returns the same error.
+func (e *Error) WithDetails(d any) *Error { e.Details = d; return e }
+
+// MarkChanged records that state changed before the failure.
+func (e *Error) MarkChanged() *Error { e.Changed = true; return e }
+
+// As converts any error to an *Error; an untyped error is internal.
+func As(err error) *Error {
+	var e *Error
+	if errors.As(err, &e) {
+		return e
+	}
+	return &Error{Code: CodeInternal, Message: err.Error()}
+}
+
+// Meta describes the invocation that produced the envelope.
+type Meta struct {
+	// Command is the verb's id ("skill.install"); "" before one resolved.
+	Command  string `json:"command"`
+	AsOf     string `json:"as_of"`
+	Complete bool   `json:"complete"`
+	TraceID  string `json:"trace_id,omitempty"`
+}
+
+// MetaFor stamps the command id and time.
+func MetaFor(command string, now time.Time, complete bool) Meta {
+	return Meta{Command: command, AsOf: now.UTC().Format(time.RFC3339), Complete: complete}
+}
+
+type success struct {
+	OK       bool     `json:"ok"`
+	V        int      `json:"v"`
+	Data     any      `json:"data"`
+	Meta     Meta     `json:"meta"`
+	Warnings []string `json:"warnings"`
+}
+
+type failure struct {
+	OK       bool     `json:"ok"`
+	V        int      `json:"v"`
+	Error    *Error   `json:"error"`
+	Changed  bool     `json:"changed"`
+	Exit     int      `json:"exit"`
+	Data     any      `json:"data,omitempty"`
+	Meta     Meta     `json:"meta"`
+	Warnings []string `json:"warnings"`
+}
+
+// Format selects the machine envelope or human text.
+type Format int
+
+const (
+	FormatJSON Format = iota
+	FormatText
+)
+
+// Renderer turns a verb's data into human text.
+type Renderer func(data any) string
+
+// Response is one invocation's outcome. Err with Data is a partial result:
+// the target was reached but something attached to it failed.
+type Response struct {
+	Meta     Meta
+	Data     any
+	Warnings []string
+	Err      *Error
+}
+
+// Streams are the two output channels; Process returns the real ones.
+type Streams struct {
+	Out, Err io.Writer
+	// OutTTY says stdout is a terminal, which selects text by default.
+	OutTTY bool
+}
+
+// Write prints r and returns the exit status. JSON mode writes exactly one
+// envelope to stdout and nothing to stderr. Text mode writes data to stdout
+// and every diagnostic to stderr, so a failure leaves stdout empty.
+func Write(s Streams, f Format, r Response, render Renderer) int {
+	warnings := r.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	if f == FormatJSON {
+		enc := json.NewEncoder(s.Out)
+		enc.SetEscapeHTML(false)
+		if r.Err != nil {
+			exit := ExitCode(r.Err.Code)
+			_ = enc.Encode(failure{V: Version, Error: r.Err, Changed: r.Err.Changed, Exit: exit, Data: r.Data, Meta: r.Meta, Warnings: warnings})
+			return exit
+		}
+		// A success the caller never received is not a success.
+		if err := enc.Encode(success{OK: true, V: Version, Data: r.Data, Meta: r.Meta, Warnings: warnings}); err != nil {
+			return 1
+		}
+		return 0
+	}
+	if r.Err != nil {
+		fmt.Fprintf(s.Err, "error [%s]: %s\n", r.Err.Code, r.Err.Message)
+		if r.Err.Details != nil {
+			fmt.Fprint(s.Err, ensureNL(indentJSON(r.Err.Details)))
+		}
+		if r.Err.Hint != "" {
+			fmt.Fprintf(s.Err, "hint: %s\n", r.Err.Hint)
+		}
+		if r.Err.NextAction != "" {
+			fmt.Fprintf(s.Err, "next: %s\n", r.Err.NextAction)
+		}
+		for _, w := range warnings {
+			fmt.Fprintf(s.Err, "warning: %s\n", w)
+		}
+		return ExitCode(r.Err.Code)
+	}
+	fmt.Fprint(s.Out, ensureNL(safe(render, r.Data)))
+	for _, w := range warnings {
+		fmt.Fprintf(s.Err, "warning: %s\n", w)
+	}
+	return 0
+}
+
+// safe runs a renderer and falls back to indented JSON if it panics, so a
+// renderer that meets unexpected data cannot turn a success into a crash.
+func safe(render Renderer, v any) (s string) {
+	if render == nil {
+		return indentJSON(v)
+	}
+	defer func() {
+		if recover() != nil {
+			s = indentJSON(v)
+		}
+	}()
+	return render(v)
+}
+
+func indentJSON(v any) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Sprint(v)
+	}
+	return b.String()
+}
+
+func ensureNL(s string) string {
+	if s == "" || strings.HasSuffix(s, "\n") {
+		return s
+	}
+	return s + "\n"
+}
