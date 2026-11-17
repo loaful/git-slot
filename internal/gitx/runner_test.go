@@ -1,0 +1,137 @@
+package gitx
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/est7/git-slot/internal/envelope"
+)
+
+// testEnv isolates git from the user's and system config.
+func testEnv(t *testing.T) []string {
+	t.Helper()
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_SLOT_STATE_DIR=" + t.TempDir(),
+	}
+}
+
+func script(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "fake-git")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func ctx(t *testing.T) context.Context {
+	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return c
+}
+
+func TestRunnerSetsPromptLocaleAndDropsRedirection(t *testing.T) {
+	r := Runner{
+		Dir:     t.TempDir(),
+		Environ: append(testEnv(t), "GIT_DIR=/elsewhere", "GIT_WORK_TREE=/elsewhere", "GIT_INDEX_FILE=/x", "LC_ALL=en_US.UTF-8", "GIT_TERMINAL_PROMPT=1", "KEEP_ME=yes"),
+		program: script(t, "env; cat\n"),
+	}
+	out, err := r.Run(ctx(t), newCmd("rev-parse", "--show-toplevel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	count := map[string]int{}
+	for _, l := range lines {
+		k, _, _ := strings.Cut(l, "=")
+		count[k]++
+		switch k {
+		case "GIT_TERMINAL_PROMPT":
+			if l != "GIT_TERMINAL_PROMPT=0" {
+				t.Errorf("want GIT_TERMINAL_PROMPT=0, got %s", l)
+			}
+		case "LC_ALL":
+			if l != "LC_ALL=C" {
+				t.Errorf("want LC_ALL=C, got %s", l)
+			}
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE":
+			t.Errorf("redirection variable leaked: %s", l)
+		}
+	}
+	if count["GIT_TERMINAL_PROMPT"] != 1 || count["LC_ALL"] != 1 || count["KEEP_ME"] != 1 {
+		t.Fatalf("env counts %v in %q", count, out)
+	}
+}
+
+func TestRunnerRefusesForbiddenArgvBeforeExec(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	r := Runner{Dir: t.TempDir(), Environ: testEnv(t), program: script(t, "touch "+marker+"\n")}
+	_, err := r.Run(ctx(t), newCmd("stash"))
+	var e *envelope.Error
+	if !errors.As(err, &e) || e.Code != envelope.CodeInternal || !strings.Contains(e.Message, "I2") {
+		t.Fatalf("want internal I2 refusal, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("a refused argv still executed")
+	}
+}
+
+func git(t *testing.T, env []string, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir, cmd.Env = dir, env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestRunnerCommonDirFromLinkedWorktree(t *testing.T) {
+	env := testEnv(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	git(t, env, root, "init", "-q", "-b", "main", repo)
+	git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "root")
+	wt := filepath.Join(root, "wt")
+	git(t, env, repo, "worktree", "add", "-q", "--detach", wt)
+
+	for _, dir := range []string{repo, wt} {
+		r := Runner{Dir: dir, Environ: env}
+		got, err := r.CommonDir(ctx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(repo, ".git"); got != want {
+			t.Errorf("CommonDir from %s = %s, want %s", dir, got, want)
+		}
+	}
+	top, err := Runner{Dir: wt, Environ: env}.TopLevel(ctx(t))
+	if err != nil || top != wt {
+		t.Fatalf("TopLevel = %q, %v; want %s", top, err, wt)
+	}
+}
+
+func TestRunnerGitFailureIsTyped(t *testing.T) {
+	r := Runner{Dir: t.TempDir(), Environ: append(testEnv(t), "GIT_CEILING_DIRECTORIES=/")}
+	_, err := r.CommonDir(ctx(t))
+	var e *envelope.Error
+	if !errors.As(err, &e) || e.Code != envelope.CodeGitFailed {
+		t.Fatalf("want git_failed, got %v", err)
+	}
+	d, _ := e.Details.(map[string]any)
+	if d["argv"] == nil || !strings.Contains(d["stderr"].(string), "not a git repository") {
+		t.Fatalf("details must carry argv and stderr: %+v", e.Details)
+	}
+}

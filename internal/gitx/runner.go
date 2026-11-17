@@ -1,0 +1,114 @@
+package gitx
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/est7/git-slot/internal/envelope"
+)
+
+// Runner runs guarded git commands in one directory.
+type Runner struct {
+	// Dir is the working directory (git's -C); never a global option.
+	Dir string
+	// Environ is the base environment; nil means the process environment.
+	Environ []string
+	// program is "git" except in tests.
+	program string
+}
+
+// dropped are variables that would redirect git away from Dir or override
+// what the runner pins.
+var dropped = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_TERMINAL_PROMPT", "LC_ALL"}
+
+// environ is the base environment minus redirection, plus the two pins:
+// git never prompts (an agent cannot answer) and speaks in the C locale (its
+// messages are parsed).
+func (r Runner) environ() []string {
+	base := r.Environ
+	if base == nil {
+		base = os.Environ()
+	}
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		keep := true
+		for _, d := range dropped {
+			if k == d {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+}
+
+const maxStderr = 4 << 10
+
+// Run checks c and runs it with stdin closed, returning stdout. A refused
+// argv is a programming error (internal); a failing git is git_failed with
+// the argv, exit status, and bounded stderr in details.
+func (r Runner) Run(ctx context.Context, c Cmd) ([]byte, error) {
+	if err := check(c); err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "%v", err)
+	}
+	program := r.program
+	if program == "" {
+		program = "git"
+	}
+	cmd := exec.CommandContext(ctx, program, c.Argv()...)
+	cmd.Dir = r.Dir
+	cmd.Env = r.environ()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err == nil {
+		return stdout.Bytes(), nil
+	}
+	details := map[string]any{"argv": append([]string{"git"}, c.Argv()...), "dir": r.Dir, "stderr": bounded(stderr.String())}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		details["exit_code"] = exit.ExitCode()
+		return nil, envelope.New(envelope.CodeGitFailed, "git %s failed: %s", c.sub, firstLine(stderr.String())).WithDetails(details)
+	}
+	return nil, envelope.New(envelope.CodeGitFailed, "git %s could not run: %v", c.sub, err).WithDetails(details)
+}
+
+func bounded(s string) string {
+	if len(s) <= maxStderr {
+		return s
+	}
+	return s[:maxStderr] + "…(truncated)"
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	return line
+}
+
+// CommonDir is the absolute git common dir, shared by every worktree of the
+// repository: where git-slot keeps its locks.
+func (r Runner) CommonDir(ctx context.Context) (string, error) {
+	return r.path(ctx, "--git-common-dir")
+}
+
+// TopLevel is the absolute root of the worktree that contains Dir.
+func (r Runner) TopLevel(ctx context.Context) (string, error) {
+	return r.path(ctx, "--show-toplevel")
+}
+
+func (r Runner) path(ctx context.Context, which string) (string, error) {
+	out, err := r.Run(ctx, newCmd("rev-parse", "--path-format=absolute", which))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(strings.TrimSpace(string(out))), nil
+}
