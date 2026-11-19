@@ -193,7 +193,7 @@ func (r *Repo) checkSlotRoot(s Slot) error {
 // lists the orphan dirs. Every error the step returns after its first
 // deletion says it changed the slot.
 func (r *Repo) submoduleTeardown(ctx context.Context, s Slot, orphanProblems []Problem) (teardown func() error, orphans []string, err error) {
-	subs, missing, err := r.walkSubs(ctx, s, true)
+	subs, missing, uncloned, err := r.walkSubs(ctx, s, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -202,6 +202,11 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot, orphanProblems []P
 			WithHint("restore that module store, or move the directory out of the slot").
 			WithNextAction(sanitize.Command("cat", filepath.Join(sm.dir, ".git"))).
 			WithDetails(map[string]any{"member": sm.rel})
+	}
+	for _, sm := range uncloned {
+		if err := provenUncloned(s, sm); err != nil {
+			return nil, nil, err
+		}
 	}
 	var tops []string
 	orphanRels := []string{}
@@ -310,6 +315,31 @@ func (r *Repo) submoduleTeardown(ctx context.Context, s Slot, orphanProblems []P
 		}
 		return nil
 	}, orphans, nil
+}
+
+// provenUncloned refuses a submodule the slot never cloned whose path is
+// anything but absent or an empty directory: git tracks nothing inside an
+// uncloned gitlink directory, so the slot reads clean while worktree
+// remove would delete those files (I2). A symlink there is refused too.
+func provenUncloned(s Slot, sm *sub) error {
+	if _, err := os.Lstat(sm.dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := insideWithoutSymlinks(s.Path, sm.dir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(sm.dir)
+	if err == nil && len(entries) == 0 {
+		return nil
+	}
+	details := map[string]any{"member": sm.rel, "path": sm.dir}
+	if err != nil {
+		details["read_error"] = err.Error()
+	}
+	return envelope.New(envelope.CodePreconditionFailed, "submodule %s of %s was never cloned, but its directory holds files git does not track; removing the slot would delete them", sm.rel, ID(s.N)).
+		WithHint("move those files out of the slot, or empty the directory, then remove the slot").
+		WithNextAction(sanitize.Command("ls", "-la", sm.dir)).
+		WithDetails(details)
 }
 
 // provenCheckout refuses a submodule checkout with an operation in

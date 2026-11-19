@@ -793,3 +793,126 @@ func TestSubmoduleGitlinkIsTheTextBaseline(t *testing.T) {
 		t.Fatalf("park at every gitlink lists only the parent: exit %d %q", park.code, park.out)
 	}
 }
+
+// wantUnclonedRefusal: remove (dry run and real) of slot 1 refuses with
+// precondition_failed naming member, the slot stays locked free, and file
+// keeps its content.
+func wantUnclonedRefusal(t *testing.T, w *subWorld, member, file, content string) {
+	t.Helper()
+	for _, args := range [][]string{{"remove", "1", "--confirm", "1", "--dry-run"}, {"remove", "1", "--confirm", "1"}} {
+		e := wantError(t, w.do(args...), 5, envelope.CodePreconditionFailed)
+		d := e["details"].(map[string]any)
+		if d["member"] != member || !strings.HasPrefix(fmt.Sprint(e["next_action"]), "ls -la ") {
+			t.Fatalf("%v: refusal must name %s and list it: %v", args, member, e)
+		}
+		if b, err := os.ReadFile(file); err != nil || string(b) != content {
+			t.Fatalf("%v lost %s: %q %v", args, file, b, err)
+		}
+		if strings.TrimSpace(w.mark(1)) != "git-slot:free" {
+			t.Fatalf("%v: slot 1 is no longer locked free: %q", args, w.mark(1))
+		}
+	}
+}
+
+// TestSubmoduleRemoveRefusesFilesInUnclonedDir: an active submodule the
+// slot skipped (no local store, origin unreachable) leaves a gitlink
+// directory git does not track; a file in it makes remove refuse (dry run
+// too) with nothing changed. Once the directory is empty again, remove
+// goes.
+func TestSubmoduleRemoveRefusesFilesInUnclonedDir(t *testing.T) {
+	w := newSubWorld(t)
+	if err := os.RemoveAll(filepath.Join(w.repo, ".git", "modules", "bee")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(w.b, w.b+".away"); err != nil {
+		t.Fatal(err)
+	}
+	data(t, w.do("assign", "feat"))
+	data(t, w.do("park", "feat"))
+	precious := filepath.Join(w.slot(1), "libs/b", "precious.txt")
+	w.write(precious, "mine\n")
+	if ls := rows2(t, w); ls["state"] != "free" {
+		t.Fatalf("a file in an uncloned checkout must leave the slot free: %v", ls)
+	}
+	wantUnclonedRefusal(t, w, "libs/b", precious, "mine\n")
+
+	if err := os.Remove(precious); err != nil {
+		t.Fatal(err)
+	}
+	gone := data(t, w.do("remove", "1", "--confirm", "1"))
+	if gone["changed"] != true || fmt.Sprint(gone["submodules_uninitialized"]) != "[libs/b]" {
+		t.Fatalf("remove with an empty uncloned checkout: %v", gone)
+	}
+	if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+		t.Fatalf("slot 1 survived remove: %v", err)
+	}
+}
+
+// TestSubmoduleRemoveRefusesFilesInInactiveUnclonedDir: submodules slot 0
+// does not activate are never cloned; a file in such a directory, at the
+// parent or inside an initialized submodule, makes remove refuse, and so
+// does a symlink in its place. An empty one removes cleanly.
+func TestSubmoduleRemoveRefusesFilesInInactiveUnclonedDir(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.repo, "config", "submodule.bee.active", "false")
+	w.git(filepath.Join(w.repo, "libs/a"), "config", "submodule.deep/n.active", "false")
+	data(t, w.do("assign", "a1"))
+	data(t, w.do("park", "a1"))
+	b := filepath.Join(w.slot(1), "libs/b")
+	n := filepath.Join(w.slot(1), "libs/a/deep/n")
+	for _, dir := range []string{b, n} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("an inactive submodule must stay an empty directory: %v %v", entries, err)
+		}
+	}
+
+	precious := filepath.Join(b, "notes", "precious.txt")
+	w.write(precious, "mine\n")
+	if ls := rows2(t, w); ls["state"] != "free" {
+		t.Fatalf("slot with a file in an inactive submodule dir: %v", ls)
+	}
+	wantUnclonedRefusal(t, w, "libs/b", precious, "mine\n")
+	if err := os.RemoveAll(filepath.Join(b, "notes")); err != nil {
+		t.Fatal(err)
+	}
+
+	nested := filepath.Join(n, "precious.txt")
+	w.write(nested, "deep\n")
+	wantUnclonedRefusal(t, w, "libs/a/deep/n", nested, "deep\n")
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+
+	// A symlink in the submodule's place: git itself refuses to read the
+	// slot, so remove stops before any proof, and nothing changes.
+	outside := filepath.Join(w.root, "outside-b")
+	keep := filepath.Join(outside, "keep.txt")
+	w.write(keep, "outside\n")
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, b); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.do("remove", "1", "--confirm", "1"); r.code == 0 || envelopeOf(t, r)["changed"] != false {
+		t.Fatalf("remove through a symlinked submodule dir: exit %d %s", r.code, r.out)
+	}
+	if got, err := os.ReadFile(keep); err != nil || string(got) != "outside\n" || strings.TrimSpace(w.mark(1)) != "git-slot:free" {
+		t.Fatalf("remove reached through the symlink: %q %v, mark %q", got, err, w.mark(1))
+	}
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty again: nothing to lose, remove goes.
+	gone := data(t, w.do("remove", "1", "--confirm", "1"))
+	if gone["changed"] != true {
+		t.Fatalf("remove with empty inactive submodule dirs: %v", gone)
+	}
+	if _, err := os.Stat(w.slot(1)); !os.IsNotExist(err) {
+		t.Fatalf("slot 1 survived remove: %v", err)
+	}
+}

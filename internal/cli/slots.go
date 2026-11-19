@@ -110,6 +110,7 @@ func slotVerbs() []*registry.Verb {
 				"its ignored files (build caches) go with it",
 				"a slot with submodules goes too: its submodule directories (active or not) are emptied and its module stores deleted, after proving each holds nothing that exists only there: no change, staged blob, or operation (dirty), no local branch, and no HEAD, tag, or other ref at a commit neither a remote-tracking ref nor slot 0 reaches (precondition_failed); a tag whose exact object origin or slot 0 has under the same name holds nothing",
 				"refuses (precondition_failed) a slot directory that is a symlink, resolves outside the pool, or whose .git is not its own, and any submodule path through a symlink",
+				"refuses (precondition_failed) a submodule directory the slot never cloned (active or not) that holds any file, since git tracks nothing there; an empty one goes",
 				hookGuardrail("pre-remove, post-remove (run from slot 0)"),
 			},
 			Examples: []string{"git-slot remove 3 --dry-run", "git-slot remove 3 --confirm 3"},
