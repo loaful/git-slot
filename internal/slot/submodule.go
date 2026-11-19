@@ -279,17 +279,20 @@ func (s *sub) dangling() bool {
 // before their own submodules, each at the gitlink its container's HEAD
 // records. missing are active submodules whose directory, or git dir, is gone.
 func (r *Repo) walk(ctx context.Context, s Slot) (subs []*sub, missing []*sub, err error) {
-	return r.walkSubs(ctx, s, false)
+	subs, missing, _, err = r.walkSubs(ctx, s, false)
+	return subs, missing, err
 }
 
 // walkSubs is walk; inactive adds the materialized submodules slot 0's
 // config does not activate (and their own), for remove, which deletes every
 // store whatever activates it. An inactive submodule is missing only when
 // its .git names a git dir that is gone; an absent one was never cloned.
-func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs []*sub, missing []*sub, err error) {
+// uncloned are the walked submodules with no git dir at their path, which
+// may be absent, empty, or hold files git does not track.
+func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs, missing, uncloned []*sub, err error) {
 	root, err := r.rootFrame(ctx, s)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var visit func(f frame) error
 	visit = func(f frame) error {
@@ -316,6 +319,7 @@ func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs []*sub
 				continue
 			}
 			if absent || !sm.materialized() {
+				uncloned = append(uncloned, sm)
 				continue
 			}
 			subs = append(subs, sm)
@@ -325,7 +329,7 @@ func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs []*sub
 		}
 		return nil
 	}
-	return subs, missing, visit(root)
+	return subs, missing, uncloned, visit(root)
 }
 
 // halfCheckout detects the interrupted-clone signature: a git dir whose
