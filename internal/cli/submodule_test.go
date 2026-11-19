@@ -383,7 +383,13 @@ func TestSubmoduleActivationFollowsSlot0Config(t *testing.T) {
 
 func rows2(t *testing.T, w *subWorld) map[string]any { return rows(t, w.do("ls"))[0] }
 
-func TestSubmoduleCloneFailureIsExit7AndRetries(t *testing.T) {
+// TestSubmoduleInaccessibleCloneIsSkippedAndRetries: a submodule with no
+// store in the slot or slot 0 whose origin cannot be cloned (no access,
+// unreachable) is skipped: assign exits 0 with the submodule listed as
+// uninitialized and skipped, says nothing about it on stderr or in text,
+// and the slot reads attached, parks, and reads free. Once origin answers,
+// assign clones it.
+func TestSubmoduleInaccessibleCloneIsSkippedAndRetries(t *testing.T) {
 	w := newSubWorld(t)
 	// Slot 0 never cloned bee, and its origin is unreachable.
 	if err := os.RemoveAll(filepath.Join(w.repo, ".git", "modules", "bee")); err != nil {
@@ -395,26 +401,54 @@ func TestSubmoduleCloneFailureIsExit7AndRetries(t *testing.T) {
 	}
 	r := w.do("assign", "feat")
 	m := envelopeOf(t, r)
-	if r.code != 7 || m["error"].(map[string]any)["code"] != string(envelope.CodeSubmodulesIncomplete) || m["meta"].(map[string]any)["complete"] != false {
-		t.Fatalf("clone failure: exit %d %v", r.code, m)
+	if r.code != 0 || m["ok"] != true || m["meta"].(map[string]any)["complete"] != true || len(m["warnings"].([]any)) != 0 {
+		t.Fatalf("inaccessible submodule: exit %d %v", r.code, m)
 	}
 	d := m["data"].(map[string]any)
 	if u := d["submodules_uninitialized"].([]any); len(u) != 1 || u[0] != "libs/b" {
 		t.Fatalf("uninitialized %v", u)
 	}
-	if row := subRows(t, d)["libs/b"]; row["state"] != "uninitialized" || !strings.Contains(row["reason"].(string), "b.git") {
+	if row := subRows(t, d)["libs/b"]; row["state"] != "uninitialized" || row["skipped"] != true || !strings.Contains(row["reason"].(string), "b.git") {
 		t.Fatalf("libs/b row: %v", row)
+	}
+	pretty := w.do("--pretty", "assign", "feat")
+	if pretty.code != 0 || pretty.err != "" || strings.Contains(pretty.out, "libs/b") {
+		t.Fatalf("a skipped submodule must stay silent in text: exit %d out %q err %q", pretty.code, pretty.out, pretty.err)
 	}
 	if b, _ := w.head(filepath.Join(w.slot(1), "libs/a")); b != "feat" {
 		t.Fatalf("libs/a not anchored after the other clone failed: %q", b)
 	}
-	if ls := rows2(t, w); ls["state"] != "attached" {
-		t.Fatalf("slot with an uncloned submodule: %v", ls)
+	if ls := rows2(t, w); ls["state"] != "attached" || len(ls["problems"].([]any)) != 0 || len(ls["submodules"].([]any)) != 0 {
+		t.Fatalf("slot with a skipped submodule: %v", ls)
+	}
+	data(t, w.do("park", "feat"))
+	if ls := rows2(t, w); ls["state"] != "free" || len(ls["problems"].([]any)) != 0 {
+		t.Fatalf("parked slot with a skipped submodule: %v", ls)
 	}
 
+	// Files in the uncloned checkout are local data, not an access problem:
+	// the clone that fails on them is loud, even with origin unreachable.
+	precious := filepath.Join(w.slot(1), "libs/b", "precious.txt")
+	w.write(precious, "mine\n")
+	r = w.do("assign", "feat")
+	e := wantError(t, r, 7, envelope.CodeSubmodulesIncomplete)
+	if fmt.Sprint(e["details"].(map[string]any)["submodules_uninitialized"]) != "[libs/b]" {
+		t.Fatalf("a non-empty checkout must stay incomplete: %v", e)
+	}
+	if row := subRows(t, envelopeOf(t, r)["data"].(map[string]any))["libs/b"]; row["skipped"] == true {
+		t.Fatalf("a non-empty checkout was skipped: %v", row)
+	}
 	if err := os.Rename(hidden, w.b); err != nil {
 		t.Fatal(err)
 	}
+	wantError(t, w.do("assign", "feat"), 7, envelope.CodeSubmodulesIncomplete)
+	if b, err := os.ReadFile(precious); err != nil || string(b) != "mine\n" {
+		t.Fatalf("the file in the checkout was lost: %q %v", b, err)
+	}
+	if err := os.Remove(precious); err != nil {
+		t.Fatal(err)
+	}
+
 	res := data(t, w.do("assign", "feat"))
 	if row := subRows(t, res)["libs/b"]; row["state"] != "anchored" || row["action"] != "created" {
 		t.Fatalf("retry from origin: %v", row)
@@ -422,6 +456,39 @@ func TestSubmoduleCloneFailureIsExit7AndRetries(t *testing.T) {
 	if u := w.git(filepath.Join(w.slot(1), "libs/b"), "remote", "get-url", "origin"); u != w.b {
 		t.Fatalf("origin clone url %s", u)
 	}
+}
+
+// TestSubmoduleCloneWithoutTheGitlinkIsExit7: a clone origin answered but
+// whose gitlink it does not have is not an access problem: assign holds
+// the branch and fails loudly with submodules_incomplete (exit 7).
+func TestSubmoduleCloneWithoutTheGitlinkIsExit7(t *testing.T) {
+	w := newSubWorld(t)
+	addUnfetchable(w)
+	r := w.do("assign", "feature")
+	e := wantError(t, r, 7, envelope.CodeSubmodulesIncomplete)
+	if fmt.Sprint(e["details"].(map[string]any)["submodules_uninitialized"]) != "[libs/c]" {
+		t.Fatalf("libs/c must be the incomplete one: %v", e)
+	}
+	d := envelopeOf(t, r)["data"].(map[string]any)
+	if row := subRows(t, d)["libs/c"]; row["state"] != "uninitialized" || row["skipped"] == true {
+		t.Fatalf("libs/c row: %v", row)
+	}
+	pretty := w.do("--pretty", "assign", "feature")
+	if pretty.code != 7 || !strings.Contains(pretty.err, "libs/c") {
+		t.Fatalf("an incomplete submodule must be loud: exit %d err %q", pretty.code, pretty.err)
+	}
+}
+
+// addUnfetchable declares libs/c, active in slot 0's config, with origin b
+// (which answers) and a gitlink b does not have: the parent's own commit.
+func addUnfetchable(w *subWorld) {
+	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.path", "libs/c")
+	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.url", w.b)
+	w.git(w.repo, "update-index", "--add", "--cacheinfo", "160000,"+w.git(w.repo, "rev-parse", "HEAD")+",libs/c")
+	w.git(w.repo, "add", ".gitmodules")
+	w.git(w.repo, "commit", "-q", "-m", "add libs/c at a commit its origin lacks")
+	w.git(w.repo, "push", "-q", "origin", "main")
+	w.git(w.repo, "config", "submodule.c.url", w.b)
 }
 
 // TestSubmoduleRemoveFreeSlot (D1): a free slot with initialized
@@ -673,5 +740,56 @@ func TestSubmoduleRemoveFreeSlotWithAnOrphanDir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(w.repo, ".git", "modules", "bee", "HEAD")); err != nil {
 		t.Fatalf("slot 0's store of libs/b went with the slot: %v", err)
+	}
+}
+
+// TestSubmoduleGitlinkIsTheTextBaseline: assign, park, and ls say nothing
+// about a submodule at the commit its parent records and clean; they speak
+// for one whose HEAD moved past that gitlink or that has changes.
+func TestSubmoduleGitlinkIsTheTextBaseline(t *testing.T) {
+	w := newSubWorld(t)
+	r := w.do("--pretty", "assign", "feat")
+	if r.code != 0 || strings.Contains(r.out, "libs/") {
+		t.Fatalf("assign at every gitlink must not list submodules: exit %d %q", r.code, r.out)
+	}
+	if ls := rows2(t, w); len(ls["submodules"].([]any)) != 0 {
+		t.Fatalf("ls at every gitlink lists submodules: %v", ls)
+	}
+	if r := w.do("--pretty", "ls", "--changes"); strings.Contains(r.out, "submodule") {
+		t.Fatalf("ls text at every gitlink names a submodule: %q", r.out)
+	}
+
+	a := filepath.Join(w.slot(1), "libs/a")
+	link := w.gitlink(w.slot(1), "HEAD", "libs/a")
+	ahead := w.commit(a, "kept on the branch, not yet recorded by the parent")
+	w.write(filepath.Join(w.slot(1), "libs/b", "b.txt"), "edited\n")
+	drift := map[string]map[string]any{}
+	for _, it := range rows2(t, w)["submodules"].([]any) {
+		d := it.(map[string]any)
+		drift[d["path"].(string)] = d
+	}
+	if d := drift["libs/a"]; d == nil || d["moved"] != true || d["dirty"] != false || d["head"] != ahead || d["gitlink"] != link {
+		t.Fatalf("libs/a past its gitlink: %v", drift)
+	}
+	if d := drift["libs/b"]; d == nil || d["moved"] != false || d["dirty"] != true {
+		t.Fatalf("libs/b with changes: %v", drift)
+	}
+	if _, ok := drift["libs/a/deep/n"]; ok || len(drift) != 2 {
+		t.Fatalf("only the drifted submodules are listed: %v", drift)
+	}
+	ls := w.do("--pretty", "ls")
+	if !strings.Contains(ls.out, "submodule libs/a: at "+ahead[:12]+", not "+link[:12]) || !strings.Contains(ls.out, "submodule libs/b: has changes") || strings.Contains(ls.out, "deep/n") {
+		t.Fatalf("ls text: %q", ls.out)
+	}
+	again := w.do("--pretty", "assign", "feat")
+	if again.code != 0 || !strings.Contains(again.out, "libs/a: at "+ahead[:12]) || !strings.Contains(again.out, "libs/b: has changes") || strings.Contains(again.out, "deep/n") {
+		t.Fatalf("assign text: exit %d %q", again.code, again.out)
+	}
+
+	w.git(filepath.Join(w.slot(1), "libs/b"), "checkout", "--", "b.txt")
+	w.git(a, "reset", "-q", "--keep", link)
+	park := w.do("--pretty", "park", "feat")
+	if park.code != 0 || strings.Contains(park.out, "libs/") || !strings.Contains(park.out, "  . (feat)") {
+		t.Fatalf("park at every gitlink lists only the parent: exit %d %q", park.code, park.out)
 	}
 }

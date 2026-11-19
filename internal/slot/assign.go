@@ -474,6 +474,9 @@ func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleRe
 	for _, st := range p.steps {
 		rep.changed = rep.changed || st.action != ActionNone || st.stripUpstream
 	}
+	if err := p.noteDirty(ctx); err != nil {
+		return nil, nil, err
+	}
 	return p.rows, rep, nil
 }
 
@@ -494,6 +497,25 @@ func (r *Repo) preview(ctx context.Context, res *AssignResult, s Slot, target st
 	w := r.report(res, p.rows, nil, rep)
 	res.Changed = changed
 	return w, nil
+}
+
+// noteDirty marks each anchored row whose submodule has changes.
+func (p *plan) noteDirty(ctx context.Context) error {
+	dirty := map[string]bool{}
+	for _, st := range p.steps {
+		gitDir, _ := gitDirOf(st.dir)
+		changes, _, err := memberChanges(ctx, st.git, gitDir)
+		if err != nil {
+			return err
+		}
+		dirty[st.rel] = len(changes) > 0
+	}
+	for i := range p.rows {
+		if p.rows[i].State == SubAnchored {
+			p.rows[i].Dirty = dirty[p.rows[i].Path]
+		}
+	}
+	return nil
 }
 
 // noteMaterialize records on each row how materialize brought it in.
@@ -517,9 +539,9 @@ func (r *Repo) report(res *AssignResult, rows, earlier []SubmoduleResult, rep *m
 	for _, row := range earlier {
 		before[row.Path] = row
 	}
-	reasons := map[string]string{}
+	uninit := map[string]Uninit{}
 	for _, u := range rep.uninit {
-		reasons[u.Path] = u.Reason
+		uninit[u.Path] = u
 	}
 	res.Submodules = []SubmoduleResult{}
 	res.SubmodulesInitialized, res.SubmodulesUninitialized = []string{}, []string{}
@@ -534,8 +556,8 @@ func (r *Repo) report(res *AssignResult, rows, earlier []SubmoduleResult, rep *m
 		}
 		switch row.State {
 		case SubUninitialized:
-			if why := reasons[row.Path]; why != "" {
-				row.Reason = why
+			if u, ok := uninit[row.Path]; ok {
+				row.Reason, row.Skipped = u.Reason, u.Skipped
 			}
 			res.SubmodulesUninitialized = append(res.SubmodulesUninitialized, row.Path)
 		case SubAnchored, SubUnanchored:

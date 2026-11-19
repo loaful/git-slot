@@ -23,6 +23,7 @@ var (
 	cursorStyle = lipgloss.NewStyle().Reverse(true)
 	dimStyle    = lipgloss.NewStyle().Faint(true)
 	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	driftStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
 	okStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
 	detailStyle = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, false, false).PaddingTop(0)
 )
@@ -123,7 +124,30 @@ func listLine(s Slot) string {
 	for _, p := range s.Problems {
 		line += fmt.Sprintf("\n             %s: %s\n             fix: %s", errStyle.Render(p.Code), p.Message, p.NextAction)
 	}
+	for _, sm := range s.Submodules {
+		line += "\n             " + driftStyle.Render("submodule "+sm.Path) + ": " + driftText(sm)
+	}
 	return line
+}
+
+// driftText says how a submodule differs from the commit its parent
+// records, the only baseline the interface compares with.
+func driftText(sm Submodule) string {
+	var notes []string
+	if sm.Moved {
+		notes = append(notes, "at "+abbrev(sm.Head)+", not "+abbrev(sm.Gitlink)+" as the parent records")
+	}
+	if sm.Dirty {
+		notes = append(notes, "has changes")
+	}
+	return strings.Join(notes, "; ")
+}
+
+func abbrev(sha string) string {
+	if len(sha) > shortHead {
+		return sha[:shortHead]
+	}
+	return sha
 }
 
 func detail(s Slot) string {
@@ -142,6 +166,9 @@ func detail(s Slot) string {
 		fmt.Fprintf(&b, "head: %s\n", s.Head)
 	}
 	fmt.Fprintf(&b, "path: %s\n", s.Path)
+	for _, sm := range s.Submodules {
+		fmt.Fprintf(&b, "%s: %s\n", driftStyle.Render("submodule "+sm.Path), driftText(sm))
+	}
 	for _, p := range s.Problems {
 		member := ""
 		if p.Member != "" && p.Member != "." {

@@ -92,7 +92,7 @@ var codeTable = []CodeInfo{
 	{CodeHookRejected, 5, false, "a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output"},
 	{CodePlanChanged, 5, true, "between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry"},
 	{CodeHookFailed, 7, false, "a post-* hook failed after the command reached its target (exit 7, changed: true); a post-create hook inside assign exits 5 instead, leaving the new slot free. details name the hook and meta.log_path holds its output"},
-	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned (data.submodules_uninitialized) or their interrupted checkout healed (state unanchored in data.submodules); rerunning assign retries"},
+	{CodeSubmodulesIncomplete, 7, false, "the slot holds the branch but some active submodules could not be cloned (data.submodules_uninitialized; one with no local copy whose origin refuses or does not answer is skipped instead) or their interrupted checkout healed (state unanchored in data.submodules); rerunning assign retries"},
 }
 
 // ExitClass is one published exit status and what it means.
