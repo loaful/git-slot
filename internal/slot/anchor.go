@@ -18,6 +18,10 @@ type SubmoduleResult struct {
 	State  string `json:"state"`
 	Branch string `json:"branch,omitempty"`
 	Head   string `json:"head,omitempty"`
+	// Gitlink is the commit its container records for it: the baseline
+	// Head is compared with (a Head past it keeps commits the parent has
+	// not recorded yet).
+	Gitlink string `json:"gitlink,omitempty"`
 	// Action is what assign did (or, in a dry run, will do) to its
 	// branch: created, switched, fast_forwarded, or none.
 	Action string `json:"action,omitempty"`
@@ -26,6 +30,15 @@ type SubmoduleResult struct {
 	// clone_origin.
 	Materialize string `json:"materialize,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	// Dirty: an anchored submodule that has uncommitted or untracked
+	// changes after assign (one already on the branch is never moved, so
+	// assign keeps its changes).
+	Dirty bool `json:"dirty,omitempty"`
+	// Skipped marks an uninitialized submodule assign left out on purpose:
+	// it has no module store in this slot or slot 0 and origin could not be
+	// cloned (no access, unreachable). It does not make assign incomplete;
+	// rerunning assign tries again.
+	Skipped bool `json:"skipped,omitempty"`
 }
 
 // The submodule states and actions in SubmoduleResult.
@@ -116,7 +129,7 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dr
 			if err != nil {
 				return err
 			}
-			row := SubmoduleResult{Path: sm.rel, Name: sm.name}
+			row := SubmoduleResult{Path: sm.rel, Name: sm.name, Gitlink: sm.gitlink}
 			if !d.active {
 				row.State = SubInactive
 				p.rows = append(p.rows, row)

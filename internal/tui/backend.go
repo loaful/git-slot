@@ -19,6 +19,19 @@ type Slot struct {
 	DetachedByUser bool      `json:"detached_by_user"`
 	Path           string    `json:"path"`
 	Problems       []Problem `json:"problems"`
+	// Submodules are the initialized submodules that differ from the
+	// commit their parent records; one at that commit and clean is absent.
+	Submodules []Submodule `json:"submodules"`
+}
+
+// Submodule is one submodule of `git-slot ls` data that differs from its
+// gitlink.
+type Submodule struct {
+	Path    string `json:"path"`
+	Head    string `json:"head"`
+	Gitlink string `json:"gitlink"`
+	Moved   bool   `json:"moved"`
+	Dirty   bool   `json:"dirty"`
 }
 
 // Problem is one reason a slot is broken, with the command that fixes it.

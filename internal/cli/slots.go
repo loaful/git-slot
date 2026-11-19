@@ -39,7 +39,8 @@ func slotVerbs() []*registry.Verb {
 				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it (asked of origin now; --dry-run asks without fetching), else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
 				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
-				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: the submodule's local branch, else its origin/<branch>, else created at the parent's recorded commit; kept when that branch contains the commit, fast-forwarded when behind; a diverged one (or a checked-out branch without the commit) is anchor_conflict and a changed one dirty (exit 5, nothing changed); a clean submodule on another branch is moved to it, one detached away from the recorded commit is refused; a failed clone is submodules_incomplete (exit 7) and rerunning retries it",
+				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: the submodule's local branch, else its origin/<branch>, else created at the parent's recorded commit; kept when that branch contains the commit, fast-forwarded when behind; a diverged one (or a checked-out branch without the commit) is anchor_conflict and a changed one dirty (exit 5, nothing changed); a clean submodule on another branch is moved to it, one detached away from the recorded commit is refused; a submodule with no local copy (this slot's store or slot 0's) whose origin cannot be cloned (no access, unreachable) is skipped: exit 0, state uninitialized with skipped: true, no warning; any other failed clone or heal is submodules_incomplete (exit 7); rerunning retries either",
+				"the text output names a submodule only when its HEAD is not the commit the parent records or it has changes, or it failed; data.submodules lists every one with head and gitlink",
 				"a .gitmodules submodule name that is not a plain relative path is refused (precondition_failed) before any write",
 				hookGuardrail("pre-create and post-create (only when it creates a slot), pre-assign, post-assign") + "; a failing post-create leaves the new slot free (hook_failed, exit 5)",
 			},
@@ -82,6 +83,7 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"state is derived on every call from git and the slot locks: busy, free, attached, or broken",
 				"each problem of a broken slot carries the next_action that fixes it",
+				"an attached slot's submodules[] lists only the initialized submodules whose HEAD is not the commit the parent records (moved) or that have changes (dirty); an uninitialized one never makes a slot broken",
 			},
 			Examples: []string{"git-slot ls", "git-slot ls --fields id,state,branch --json", "git-slot ls --changes"},
 			Run:      runLs, Text: textLs,
@@ -201,9 +203,12 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return out, postFailed(err, res.Changed)
 	}
 	out.LogPath = hooks.LogPath()
-	missing := append([]string{}, res.SubmodulesUninitialized...)
+	var missing []string
 	for _, sm := range res.Submodules {
-		if sm.State == slot.SubUnanchored {
+		// A skipped submodule (no local copy, origin refused or did not
+		// answer) is left out on purpose: data still lists it, but it does
+		// not make the assign incomplete.
+		if (sm.State == slot.SubUninitialized && !sm.Skipped) || sm.State == slot.SubUnanchored {
 			missing = append(missing, sm.Path)
 		}
 	}
@@ -234,16 +239,41 @@ func textAssign(d any) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s %s\n%s\n", slot.ID(r.Slot), verb, r.Branch, r.Path)
 	for _, sm := range r.Submodules {
-		line := "  " + sm.Path + ": " + sm.State
-		if sm.Action != "" && sm.Action != slot.ActionNone {
-			line += " (" + sm.Action + ")"
+		if line := assignedSubLine(sm); line != "" {
+			b.WriteString("  " + sm.Path + ": " + line + "\n")
 		}
-		if sm.Reason != "" {
-			line += ": " + sm.Reason
-		}
-		b.WriteString(line + "\n")
 	}
 	return b.String()
+}
+
+// assignedSubLine is what assign's text says about one submodule: nothing
+// when it sits at the commit its parent records and is clean (the parent's
+// gitlink is the baseline), and nothing for an inactive or skipped one.
+// It speaks only for a submodule whose HEAD moved away from the gitlink,
+// one with changes, one left unanchored, or a clone that failed.
+func assignedSubLine(sm slot.SubmoduleResult) string {
+	switch sm.State {
+	case slot.SubInactive:
+		return ""
+	case slot.SubUninitialized:
+		if sm.Skipped {
+			return ""
+		}
+		return "not cloned: " + sm.Reason
+	case slot.SubUnanchored:
+		return "unanchored: " + sm.Reason
+	}
+	var notes []string
+	if sm.Head != "" && sm.Gitlink != "" && sm.Head != sm.Gitlink {
+		notes = append(notes, "at "+short(sm.Head)+", not "+short(sm.Gitlink)+" as the parent records")
+	}
+	if sm.Dirty {
+		notes = append(notes, "has changes")
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return strings.Join(notes, "; ")
 }
 
 // LsData is `git-slot ls`'s data.
@@ -347,6 +377,9 @@ func textLs(d any) string {
 		for _, p := range row.Problems {
 			fmt.Fprintf(&b, "         %s: %s\n         fix: %s\n", p.Code, p.Message, p.NextAction)
 		}
+		for _, sm := range row.Submodules {
+			fmt.Fprintf(&b, "         submodule %s: %s\n", sm.Path, driftText(sm))
+		}
 		if row.Changes != nil && row.Changes.Count > 0 {
 			fmt.Fprintf(&b, "         %d changed: %s\n", row.Changes.Count, strings.Join(row.Changes.Paths, ", "))
 		}
@@ -355,6 +388,19 @@ func textLs(d any) string {
 		fmt.Fprintf(&b, "(%d of %d slots; pass --limit)\n", len(ls.Items), ls.Total)
 	}
 	return b.String()
+}
+
+// driftText says how a submodule differs from the commit its parent
+// records.
+func driftText(d slot.SubmoduleDrift) string {
+	var notes []string
+	if d.Moved {
+		notes = append(notes, "at "+short(d.Head)+", not "+short(d.Gitlink)+" as the parent records")
+	}
+	if d.Dirty {
+		notes = append(notes, "has changes")
+	}
+	return strings.Join(notes, "; ")
 }
 
 func runPath(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -486,11 +532,17 @@ func textPark(d any) string {
 		fmt.Fprintf(&b, "%s: %s, released at %s\n", r.SlotID, r.Outcome, short(r.Head))
 	}
 	for _, m := range r.Members {
+		if m.Path != "." && quietSubmodule(m) {
+			continue
+		}
 		line := "  " + m.Path
 		if m.Branch != "" {
 			line += " (" + m.Branch + ")"
 		}
 		line += " -> " + short(m.Target)
+		if m.Path != "." && m.Tip != m.Target && !m.Orphan {
+			line += ", was at " + short(m.Tip)
+		}
 		if m.Delivered != "" {
 			line += ", delivered: " + m.Delivered
 		} else if len(m.Unpushed) > 0 {
@@ -509,6 +561,13 @@ func textPark(d any) string {
 		fmt.Fprintf(&b, "%s: %s\n", verb, strings.Join(r.Discard, ", "))
 	}
 	return b.String()
+}
+
+// quietSubmodule: park's text leaves out a submodule whose tip already is
+// the commit the parent records for it (the gitlink is the baseline), with
+// nothing dropped and no orphan dir kept.
+func quietSubmodule(m slot.ParkMember) bool {
+	return m.Tip == m.Target && !m.Orphan && (m.Delivered != "" || len(m.Unpushed) == 0)
 }
 
 func short(sha string) string {

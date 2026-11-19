@@ -264,6 +264,10 @@ func (s *sub) materialized() bool {
 	return err == nil && isGitDir(gitDir)
 }
 
+// restorable: this slot's module store or slot 0's copy exists, so
+// materialize can bring the submodule in without origin.
+func (s *sub) restorable() bool { return isGitDir(s.store) || isGitDir(s.seed) }
+
 // dangling: the submodule's .git exists but names no git dir (its module
 // store was deleted).
 func (s *sub) dangling() bool {

@@ -499,9 +499,8 @@ func TestReviewfixDiscardRestoreNoRecurse(t *testing.T) {
 	w.git(w.repo, "commit", "-q", "-m", "add libs/c, which nobody can clone")
 	w.git(w.repo, "push", "-q", "origin", "main")
 	w.git(w.repo, "config", "submodule.c.url", gone)
-	e := wantError(t, w.do("assign", "feature"), 7, envelope.CodeSubmodulesIncomplete)
-	if fmt.Sprint(e["details"].(map[string]any)["submodules_uninitialized"]) != "[libs/c]" {
-		t.Fatalf("fixture: libs/c must be the uninitialized one: %v", e)
+	if d := data(t, w.do("assign", "feature")); fmt.Sprint(d["submodules_uninitialized"]) != "[libs/c]" {
+		t.Fatalf("fixture: libs/c must be the uninitialized one: %v", d)
 	}
 	w.git(w.repo, "config", "submodule.recurse", "true")
 	s := w.slot(1)
@@ -677,19 +676,11 @@ func TestReviewfixDryRunCreatesNoLockFiles(t *testing.T) {
 }
 
 // TestReviewfixAssignExit7HandsOffCd: assign that holds the branch but
-// could not clone a submodule (exit 7) still hands the slot's path to the
-// slot shell function.
+// could not check a submodule out at its gitlink (exit 7) still hands the
+// slot's path to the slot shell function.
 func TestReviewfixAssignExit7HandsOffCd(t *testing.T) {
 	w := newSubWorld(t)
-	gone := filepath.Join(w.root, "gone.git")
-	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.path", "libs/c")
-	w.git(w.repo, "config", "-f", ".gitmodules", "submodule.c.url", gone)
-	link := w.git(filepath.Join(w.repo, "libs/b"), "rev-parse", "HEAD")
-	w.git(w.repo, "update-index", "--add", "--cacheinfo", "160000,"+link+",libs/c")
-	w.git(w.repo, "add", ".gitmodules")
-	w.git(w.repo, "commit", "-q", "-m", "add libs/c, which nobody can clone")
-	w.git(w.repo, "push", "-q", "origin", "main")
-	w.git(w.repo, "config", "submodule.c.url", gone)
+	addUnfetchable(w)
 	cd := filepath.Join(w.root, "cd-file")
 	w.write(cd, "")
 	w.env["GIT_SLOT_CD_FILE"] = cd

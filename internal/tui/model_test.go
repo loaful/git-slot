@@ -566,3 +566,27 @@ func TestTuiRunOverPipes(t *testing.T) {
 		t.Fatalf("chose %+v %v; drew %q", c, ok, out.String())
 	}
 }
+
+// TestTuiShowsOnlySubmodulesOffTheirGitlink: the list and the detail name
+// a submodule only when ls reports it moved from its gitlink or dirty.
+func TestTuiShowsOnlySubmodulesOffTheirGitlink(t *testing.T) {
+	l := pool()
+	l.Items[1].Submodules = []Submodule{
+		{Path: "libs/a", Head: "aaaaaaaaaaaa1111", Gitlink: "bbbbbbbbbbbb2222", Moved: true},
+		{Path: "libs/b", Head: "cccccccccccc3333", Gitlink: "cccccccccccc3333", Dirty: true},
+	}
+	m := start(t, &fakeBackend{listing: l})
+	v := view(m)
+	for _, want := range []string{"submodule libs/a: at aaaaaaa, not bbbbbbb as the parent records", "submodule libs/b: has changes"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("list lacks %q:\n%s", want, v)
+		}
+	}
+	m, _ = press(t, m, "j", "j")
+	if d := view(m); !strings.Contains(d, "slot: slot-02") || strings.Count(d, "submodule libs/a") != 2 {
+		t.Errorf("detail of slot-02 lacks its drifted submodule:\n%s", d)
+	}
+	if v := view(start(t, &fakeBackend{listing: pool()})); strings.Contains(v, "submodule") {
+		t.Errorf("a pool at its gitlinks shows a submodule:\n%s", v)
+	}
+}

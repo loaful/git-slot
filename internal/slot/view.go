@@ -19,8 +19,26 @@ type Row struct {
 	DetachedByUser bool      `json:"detached_by_user"`
 	Path           string    `json:"path"`
 	Problems       []Problem `json:"problems"`
+	// Submodules lists the initialized submodules that differ from the
+	// baseline, the commit their container records (the gitlink): HEAD
+	// elsewhere, or changes. One at its gitlink and clean is not listed,
+	// nor is an uninitialized one. Read for attached slots; a free slot
+	// reports the same facts as not_at_gitlink and dirty problems.
+	Submodules []SubmoduleDrift `json:"submodules"`
 	// Changes is set with --changes, for slots that were read.
 	Changes *Changes `json:"changes,omitempty"`
+}
+
+// SubmoduleDrift is one submodule that differs from its gitlink.
+type SubmoduleDrift struct {
+	Path string `json:"path"`
+	Head string `json:"head"`
+	// Gitlink is the commit its container's HEAD records.
+	Gitlink string `json:"gitlink"`
+	// Moved: Head is not Gitlink (commits past it, or elsewhere).
+	Moved bool `json:"moved"`
+	// Dirty: it has uncommitted or untracked changes.
+	Dirty bool `json:"dirty"`
 }
 
 // Changes lists a slot's changed paths, at most MaxChangePaths of them.
@@ -46,13 +64,16 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 		if err != nil {
 			return nil, err
 		}
-		row := Row{ID: s.N, Slot: ID(s.N), State: st.Kind(), Path: s.Path, Problems: []Problem{}}
+		row := Row{ID: s.N, Slot: ID(s.N), State: st.Kind(), Path: s.Path, Problems: []Problem{}, Submodules: []SubmoduleDrift{}}
 		switch v := st.(type) {
 		case Free:
 			row.Head = v.Head
 			row.Problems = append(row.Problems, v.Orphans...)
 		case Attached:
 			row.Branch, row.Head, row.Op, row.DetachedByUser = v.Branch, v.Head, v.Op, v.DetachedByUser
+			if row.Submodules, err = r.drift(ctx, s); err != nil {
+				return nil, err
+			}
 		case Broken:
 			row.Branch, row.Head, row.Problems = v.Branch, v.Head, v.Problems
 		}
@@ -72,6 +93,32 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// drift lists s's initialized active submodules that differ from their
+// gitlink, parents before their own submodules.
+func (r *Repo) drift(ctx context.Context, s Slot) ([]SubmoduleDrift, error) {
+	subs, _, err := r.walk(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	out := []SubmoduleDrift{}
+	for _, sm := range subs {
+		_, head, err := sm.git.HeadBranch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		gitDir, _ := gitDirOf(sm.dir)
+		changes, _, err := memberChanges(ctx, sm.git, gitDir)
+		if err != nil {
+			return nil, err
+		}
+		d := SubmoduleDrift{Path: sm.rel, Head: head, Gitlink: sm.gitlink, Moved: head != sm.gitlink, Dirty: len(changes) > 0}
+		if d.Moved || d.Dirty {
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }
 
 // readable: the slot has a worktree git can run in, and nobody holds it.

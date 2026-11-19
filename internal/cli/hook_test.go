@@ -626,8 +626,8 @@ func TestHookTimeoutRejectsAndKills(t *testing.T) {
 
 // TestHookSubmoduleListsReachTheHooks: post-create and post-assign get
 // the slot's initialized and uninitialized active submodules, one
-// slot-relative path per line, including a clone that failed (assign then
-// still reaches its target: exit 7 submodules_incomplete, hooks ran).
+// slot-relative path per line, including a clone that failed (an
+// inaccessible one assign skips: exit 0, hooks ran).
 func TestHookSubmoduleListsReachTheHooks(t *testing.T) {
 	w := newSubWorld(t)
 	if err := os.RemoveAll(filepath.Join(w.repo, ".git", "modules", "bee")); err != nil {
@@ -644,8 +644,7 @@ func TestHookSubmoduleListsReachTheHooks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(w.env["GIT_SLOT_STATE_DIR"], "config.toml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := w.do("assign", "feat")
-	wantError(t, r, 7, envelope.CodeSubmodulesIncomplete)
+	data(t, w.do("assign", "feat"))
 	lines := func(name string) string {
 		b, err := os.ReadFile(filepath.Join(out, name))
 		if err != nil {
@@ -692,7 +691,7 @@ func TestHookRejectedDestructivePreflightKeepsEverything(t *testing.T) {
 // TestHookPreHooksKeepSubmoduleAndSquashOutcomes: a verb with pre-* hooks
 // plans through its gate (the preview, the fetch) before writing; with
 // hooks that approve everything, the outcomes stay those of a run without
-// hooks: a failed clone is still exit 7, a slot with submodules still
+// hooks: an inaccessible clone is still skipped, a slot with submodules still
 // goes, and a squash merge origin made while the local origin/main is
 // stale is still delivered (a no-fetch plan would refuse it).
 func TestHookPreHooksKeepSubmoduleAndSquashOutcomes(t *testing.T) {
@@ -708,10 +707,9 @@ func TestHookPreHooksKeepSubmoduleAndSquashOutcomes(t *testing.T) {
 	if err := os.Rename(sw.b, sw.b+".away"); err != nil {
 		t.Fatal(err)
 	}
-	r := sw.do("assign", "feat")
-	wantError(t, r, 7, envelope.CodeSubmodulesIncomplete)
-	if u := envelopeOf(t, r)["data"].(map[string]any)["submodules_uninitialized"].([]any); len(u) != 1 || u[0] != "libs/b" {
-		t.Fatalf("uninitialized: %v", u)
+	d := data(t, sw.do("assign", "feat"))
+	if u := d["submodules_uninitialized"].([]any); len(u) != 1 || u[0] != "libs/b" || subRows(t, d)["libs/b"]["skipped"] != true {
+		t.Fatalf("uninitialized: %v", d)
 	}
 	if err := os.Rename(sw.b+".away", sw.b); err != nil {
 		t.Fatal(err)

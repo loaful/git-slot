@@ -30,7 +30,7 @@ Go 1.27 CLI. `cmd/git-slot/main.go` is thin; everything lives under `internal/`.
 
 ## Invariants (rules for every change)
 
-- **I1 Anchor.** In an attached slot the parent and every initialized submodule are on the same local branch; each submodule's branch contains the gitlink the parent recorded; no member's branch tracks `origin/<default>`. New branches are created `--no-track`.
+- **I1 Anchor.** In an attached slot the parent and every initialized submodule are on the same local branch; each submodule's branch contains the gitlink the parent recorded; no member's branch tracks `origin/<default>`. New branches are created `--no-track`. An active submodule with no local store whose origin clone fails is skipped (exit 0, `skipped: true`), never `submodules_incomplete`; the parent's gitlink is the only baseline text output and `ls` compare a submodule with.
 - **I2 No loss.** No command drops uncommitted changes or commits that reached no remote, except `park --discard --confirm <slot>`. Never build `reset --hard`, `checkout/switch -f`, `branch -D/-d`, `worktree remove --force`, `submodule deinit`, or `stash`. Prove a destructive step safe before the first write, and refuse with nothing changed otherwise.
 - **I3 Warm.** Ignored files survive every switch and release: every switch passes `--no-overwrite-ignore`, `clean` never gets `-x`, and there is no list of ecosystem directories.
 - **I4 Release.** `park` leaves the parent detached at origin's freshly fetched default tip, each submodule at the gitlink that tip records, and deletes the branch in every member with a CAS `update-ref -d <ref> <proven-tip>`.

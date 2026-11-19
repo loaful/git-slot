@@ -23,6 +23,10 @@ type Uninit struct {
 	Path   string `json:"path"`
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
+	// Skipped: neither this slot's store nor slot 0's copy exists and
+	// origin refused or did not answer, so nothing local could be lost and
+	// assign leaves it out rather than failing (see SubmoduleResult.Skipped).
+	Skipped bool `json:"skipped"`
 }
 
 // matReport is what one materialize pass found and did.
@@ -86,13 +90,13 @@ func (r *Repo) materialize(ctx context.Context, s Slot) (*matReport, error) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				how, ok, changed, reason, err := r.materializeOne(ctx, sm, local, network)
+				how, ok, changed, reason, skipped, err := r.materializeOne(ctx, sm, local, network)
 				rep.add(func(m *matReport) {
 					m.how[sm.rel] = how
 					m.changed = m.changed || changed
 					m.err = firstErr(m.err, err)
 					if reason != "" {
-						m.uninit = append(m.uninit, Uninit{Path: sm.rel, Name: sm.name, Reason: reason})
+						m.uninit = append(m.uninit, Uninit{Path: sm.rel, Name: sm.name, Reason: reason, Skipped: skipped})
 					}
 				})
 				if ok {
@@ -125,75 +129,82 @@ func acquire(ctx context.Context, sem chan struct{}) (func(), error) {
 
 // materializeOne makes sm a checked-out repository; how says which way. ok
 // says it is one now;
-// reason says why it is not, when a clone failed; err is a failure that
-// stops assign.
-func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (how string, ok, changed bool, reason string, err error) {
+// reason says why it is not, when a clone failed; skipped says that failure
+// is only origin refusing or not answering the clone of a submodule with no
+// store in this slot or slot 0 (one the user cannot access), which nothing
+// local depends on; err is a failure that stops assign.
+func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (how string, ok, changed bool, reason string, skipped bool, err error) {
 	if sm.materialized() {
 		half, err := sm.halfCheckout(ctx)
 		if err != nil || !half {
-			return MatPresent, err == nil, false, "", err
+			return MatPresent, err == nil, false, "", false, err
 		}
 		release, err := acquire(ctx, local)
 		if err != nil {
-			return MatHeal, false, false, "", err
+			return MatHeal, false, false, "", false, err
 		}
 		defer release()
 		if err := sm.finishClone(ctx); err != nil {
-			return MatHeal, false, true, "the interrupted checkout could not be healed: " + envelope.As(err).Message, nil
+			return MatHeal, false, true, "the interrupted checkout could not be healed: " + envelope.As(err).Message, false, nil
 		}
-		return MatHeal, true, true, "", nil
+		return MatHeal, true, true, "", false, nil
 	}
 	if isGitDir(sm.store) {
 		release, err := acquire(ctx, local)
 		if err != nil {
-			return MatReattach, false, false, "", err
+			return MatReattach, false, false, "", false, err
 		}
 		defer release()
 		if err := sm.reattach(ctx); err != nil {
-			return MatReattach, false, true, "reattaching its module store failed: " + envelope.As(err).Message, nil
+			return MatReattach, false, true, "reattaching its module store failed: " + envelope.As(err).Message, false, nil
 		}
-		return MatReattach, true, true, "", nil
+		return MatReattach, true, true, "", false, nil
 	}
 	var seedErr error
 	if isGitDir(sm.seed) {
 		release, err := acquire(ctx, local)
 		if err != nil {
-			return MatCloneSeed, false, false, "", err
+			return MatCloneSeed, false, false, "", false, err
 		}
-		seedErr = r.clone(ctx, sm, sm.seed, network)
+		_, seedErr = r.clone(ctx, sm, sm.seed, network)
 		release()
 		if seedErr == nil {
-			return MatCloneSeed, true, true, "", nil
+			return MatCloneSeed, true, true, "", false, nil
 		}
 	}
 	release, err := acquire(ctx, network)
 	if err != nil {
-		return MatCloneOrigin, false, false, "", err
+		return MatCloneOrigin, false, false, "", false, err
 	}
 	defer release()
+	// Read before the clone, which may leave a partial store behind.
+	restorable := sm.restorable()
 	// This goroutine holds a network slot already; nil keeps ensureCommit
 	// from waiting for a second one (three such clones would deadlock).
-	if err := r.clone(ctx, sm, "", nil); err != nil {
+	if cloned, err := r.clone(ctx, sm, "", nil); err != nil {
 		msg := "cloning " + sm.url + " failed: " + envelope.As(err).Message
 		if seedErr != nil {
 			msg = "cloning slot 0's copy failed (" + envelope.As(seedErr).Message + "), then " + msg
 		}
-		return MatCloneOrigin, false, false, msg, nil
+		// A cancelled run says nothing about access.
+		skip := !cloned && ctx.Err() == nil && !restorable
+		return MatCloneOrigin, false, false, msg, skip, nil
 	}
-	return MatCloneOrigin, true, true, "", nil
+	return MatCloneOrigin, true, true, "", false, nil
 }
 
 // clone makes sm a new clone with its git dir at sm.store, checked out
 // detached at its gitlink: a hardlink clone of the local store seed, whose
 // borrowed remote and branches are dropped and whose origin becomes the
 // real URL, or (seed "") a clone of origin. A clone that cannot check out
-// its gitlink is removed again, so the next assign retries it.
-func (r *Repo) clone(ctx context.Context, sm *sub, seed string, network chan struct{}) (err error) {
+// its gitlink is removed again, so the next assign retries it. cloned says
+// the clone command itself succeeded (a later step failed when err is set).
+func (r *Repo) clone(ctx context.Context, sm *sub, seed string, network chan struct{}) (cloned bool, err error) {
 	if err := storeInside(sm.modules, sm.store); err != nil {
-		return err
+		return true, err
 	}
 	if err := os.MkdirAll(filepath.Dir(sm.store), 0o755); err != nil {
-		return envelope.New(envelope.CodeInternal, "create %s: %v", filepath.Dir(sm.store), err)
+		return true, envelope.New(envelope.CodeInternal, "create %s: %v", filepath.Dir(sm.store), err)
 	}
 	g := r.git.In(r.Main)
 	if seed != "" {
@@ -202,8 +213,15 @@ func (r *Repo) clone(ctx context.Context, sm *sub, seed string, network chan str
 		err = g.CloneRemote(ctx, sm.url, sm.store, sm.dir)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
+	return true, r.cloned(ctx, sm, seed, network)
+}
+
+// cloned finishes a fresh clone of sm: the seed's borrowed remote and
+// branches dropped, the gitlink fetched and checked out detached. On a
+// failure it removes the clone again.
+func (r *Repo) cloned(ctx context.Context, sm *sub, seed string, network chan struct{}) (err error) {
 	defer func() {
 		if err != nil {
 			_ = os.RemoveAll(sm.store)
