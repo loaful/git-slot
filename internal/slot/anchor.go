@@ -35,8 +35,9 @@ type SubmoduleResult struct {
 	// assign keeps its changes).
 	Dirty bool `json:"dirty,omitempty"`
 	// Skipped marks an uninitialized submodule assign left out on purpose:
-	// it has no module store in this slot or slot 0 and origin could not be
-	// cloned (no access, unreachable). It does not make assign incomplete;
+	// it has no module store in this slot or slot 0, its checkout was
+	// absent or empty, and origin could not be cloned (no access,
+	// unreachable). It does not make assign incomplete;
 	// rerunning assign tries again.
 	Skipped bool `json:"skipped,omitempty"`
 }

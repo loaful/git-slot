@@ -426,9 +426,29 @@ func TestSubmoduleInaccessibleCloneIsSkippedAndRetries(t *testing.T) {
 		t.Fatalf("parked slot with a skipped submodule: %v", ls)
 	}
 
+	// Files in the uncloned checkout are local data, not an access problem:
+	// the clone that fails on them is loud, even with origin unreachable.
+	precious := filepath.Join(w.slot(1), "libs/b", "precious.txt")
+	w.write(precious, "mine\n")
+	r = w.do("assign", "feat")
+	e := wantError(t, r, 7, envelope.CodeSubmodulesIncomplete)
+	if fmt.Sprint(e["details"].(map[string]any)["submodules_uninitialized"]) != "[libs/b]" {
+		t.Fatalf("a non-empty checkout must stay incomplete: %v", e)
+	}
+	if row := subRows(t, envelopeOf(t, r)["data"].(map[string]any))["libs/b"]; row["skipped"] == true {
+		t.Fatalf("a non-empty checkout was skipped: %v", row)
+	}
 	if err := os.Rename(hidden, w.b); err != nil {
 		t.Fatal(err)
 	}
+	wantError(t, w.do("assign", "feat"), 7, envelope.CodeSubmodulesIncomplete)
+	if b, err := os.ReadFile(precious); err != nil || string(b) != "mine\n" {
+		t.Fatalf("the file in the checkout was lost: %q %v", b, err)
+	}
+	if err := os.Remove(precious); err != nil {
+		t.Fatal(err)
+	}
+
 	res := data(t, w.do("assign", "feat"))
 	if row := subRows(t, res)["libs/b"]; row["state"] != "anchored" || row["action"] != "created" {
 		t.Fatalf("retry from origin: %v", row)

@@ -2,6 +2,7 @@ package slot
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -131,8 +132,9 @@ func acquire(ctx context.Context, sem chan struct{}) (func(), error) {
 // says it is one now;
 // reason says why it is not, when a clone failed; skipped says that failure
 // is only origin refusing or not answering the clone of a submodule with no
-// store in this slot or slot 0 (one the user cannot access), which nothing
-// local depends on; err is a failure that stops assign.
+// store in this slot or slot 0 and an absent or empty checkout (one the
+// user cannot access, with nothing local in it); err is a failure that
+// stops assign.
 func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (how string, ok, changed bool, reason string, skipped bool, err error) {
 	if sm.materialized() {
 		half, err := sm.halfCheckout(ctx)
@@ -177,8 +179,9 @@ func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan 
 		return MatCloneOrigin, false, false, "", false, err
 	}
 	defer release()
-	// Read before the clone, which may leave a partial store behind.
-	restorable := sm.restorable()
+	// Read before the clone, which may leave a partial store or checkout
+	// behind: a skip needs no local copy and a checkout with nothing in it.
+	untouched := !sm.restorable() && emptyCheckout(sm.dir)
 	// This goroutine holds a network slot already; nil keeps ensureCommit
 	// from waiting for a second one (three such clones would deadlock).
 	if cloned, err := r.clone(ctx, sm, "", nil); err != nil {
@@ -186,11 +189,26 @@ func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan 
 		if seedErr != nil {
 			msg = "cloning slot 0's copy failed (" + envelope.As(seedErr).Message + "), then " + msg
 		}
-		// A cancelled run says nothing about access.
-		skip := !cloned && ctx.Err() == nil && !restorable
+		// A cancelled run says nothing about access; a clone into a
+		// checkout that already holds files fails for that, not for access.
+		skip := !cloned && ctx.Err() == nil && untouched
 		return MatCloneOrigin, false, false, msg, skip, nil
 	}
 	return MatCloneOrigin, true, true, "", false, nil
+}
+
+// emptyCheckout: dir is absent, or a real directory (not a symlink) with
+// nothing in it, so nothing local lives there.
+func emptyCheckout(dir string) bool {
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	return err == nil && len(entries) == 0
 }
 
 // clone makes sm a new clone with its git dir at sm.store, checked out
