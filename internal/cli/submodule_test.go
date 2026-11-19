@@ -851,7 +851,7 @@ func TestSubmoduleRemoveRefusesFilesInUnclonedDir(t *testing.T) {
 // TestSubmoduleRemoveRefusesFilesInInactiveUnclonedDir: submodules slot 0
 // does not activate are never cloned; a file in such a directory, at the
 // parent or inside an initialized submodule, makes remove refuse, and so
-// does a symlink in its place. An empty or absent one removes cleanly.
+// does a symlink in its place. An empty one removes cleanly.
 func TestSubmoduleRemoveRefusesFilesInInactiveUnclonedDir(t *testing.T) {
 	w := newSubWorld(t)
 	w.git(w.repo, "config", "submodule.bee.active", "false")
