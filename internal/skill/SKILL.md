@@ -70,7 +70,8 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 - `git-slot schema [target]` — describe every command, flag, input kind, and exit code as JSON (read-only)
   - `<target>` (name): a command id such as skill.install, a group name, or errors
 - `git-slot skill show` — print the embedded SKILL.md (read-only)
-- `git-slot skill install [--dry-run]` — write SKILL.md to ~/.agents/skills/git-slot and, when ~/.claude/skills exists, ~/.claude/skills/git-slot (mutating, --dry-run)
+- `git-slot skill install [--dir <path>] [--dry-run]` — write SKILL.md to <dir>/git-slot, skills-switch's catalog when it exists, or ~/.agents/skills/git-slot (and ~/.claude/skills/git-slot when that exists) (mutating, --dry-run)
+  - `--dir`: skills directory: write only <dir>/git-slot/SKILL.md (a relative dir resolves against -C or the working directory)
   - `--dry-run`: list the targets and whether each would change; write nothing
 - `git-slot hook ls` — list every configured hook with its phase, source (user or project), command, digest, and whether it is approved (read-only)
 - `git-slot hook run <phase> <slot>` — run one phase's hooks against a slot, fed what that phase's dry run reports for it (mutating)

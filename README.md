@@ -33,7 +33,7 @@ Every command and flag is described by `git-slot schema`; `git-slot <command> --
 | `tui` (or bare `git-slot` at a terminal) | browse the pool; cd into, assign, park, or remove a slot | `git-slot` |
 | `shell-init <bash\|zsh\|fish>` | print the `slot` shell function | `eval "$(git-slot shell-init zsh)"` |
 | `schema [verb\|group\|errors]` | describe every command, flag, input kind, and exit code; needs no repo, config, HOME, or network | `git-slot schema errors` |
-| `skill [show\|install [--dry-run]]` | print or install the embedded SKILL.md | `git-slot skill install --dry-run` |
+| `skill [show\|install [--dir <path>] [--dry-run]]` | print or install the embedded SKILL.md: into `<dir>/git-slot` with `--dir`; else into skills-switch's catalog `~/.agents/resources/skills/local/shared/git-slot` when that exists (`next_action` is the `skills-switch ... skills enable` command, which install never runs); else `~/.agents/skills/git-slot`, plus `~/.claude/skills/git-slot` when `~/.claude/skills` exists | `git-slot skill install --dry-run` |
 | `version` | print the build version | `git-slot version --json` |
 
 Global flags go anywhere before `--`: `-C <dir>` (run as if started there), `--json`, `--pretty` (human text even off a terminal), `--no-input` (never prompt or open the TUI), `-h/--help`, and `-y/--yes`, which is accepted and ignored: it never confirms anything.

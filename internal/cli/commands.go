@@ -4,6 +4,7 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -48,14 +49,19 @@ func Build() *registry.Registry {
 				Run:      runSkillShow, Text: textSkillShow,
 			},
 			{
-				Path: []string{"skill", "install"}, Summary: "write SKILL.md to ~/.agents/skills/git-slot and, when ~/.claude/skills exists, ~/.claude/skills/git-slot",
+				Path: []string{"skill", "install"}, Summary: "write SKILL.md to <dir>/git-slot, skills-switch's catalog when it exists, or ~/.agents/skills/git-slot (and ~/.claude/skills/git-slot when that exists)",
 				Mutating: true, Idempotent: true,
-				Flags: []registry.Flag{{Name: "dry-run", Kind: registry.FlagBool, Help: "list the targets and whether each would change; write nothing"}},
+				Flags: []registry.Flag{
+					{Name: "dir", Kind: registry.FlagString, Input: sanitize.Path, Help: "skills directory: write only <dir>/git-slot/SKILL.md (a relative dir resolves against -C or the working directory)"},
+					{Name: "dry-run", Kind: registry.FlagBool, Help: "list the targets and whether each would change; write nothing"},
+				},
 				Guardrails: []string{
-					"writes only <skills dir>/git-slot/SKILL.md under $HOME, atomically",
+					"writes only <skills dir>/git-slot/SKILL.md, atomically",
+					"without --dir: only ~/.agents/resources/skills/local/shared/git-slot when that catalog exists, else ~/.agents/skills/git-slot plus ~/.claude/skills/git-slot when ~/.claude/skills exists",
+					"never enables the skill; in catalog mode data.next_action is the skills-switch command that does",
 					"rerunning when the files already match reports changed: false",
 				},
-				Examples: []string{"git-slot skill install --dry-run", "git-slot skill install"},
+				Examples: []string{"git-slot skill install --dry-run", "git-slot skill install", "git-slot skill install --dir ./skills"},
 				Run:      runSkillInstall,
 			},
 		}...),
@@ -129,15 +135,34 @@ type SkillInstall struct {
 	Targets []skill.Target `json:"targets"`
 	Changed bool           `json:"changed"`
 	DryRun  bool           `json:"dry_run"`
+	// NextAction, set only in catalog mode, is the skills-switch command
+	// that enables the installed copy; install never runs it.
+	NextAction string `json:"next_action,omitempty"`
 }
 
 func runSkillInstall(env *registry.Env, in registry.Input) (registry.Result, error) {
 	dry := in.Bool("dry-run")
-	targets, err := skill.Install(env.Home, dry)
+	dir := in.Str("dir")
+	if dir != "" && !filepath.IsAbs(dir) {
+		// Relative to where git-slot runs, -C included (like git -C).
+		base, err := env.WorkDir()
+		if err != nil {
+			return registry.Result{}, err
+		}
+		dir = filepath.Join(base, dir)
+	}
+	files, catalog, err := skill.Targets(env.Home, dir)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	targets, err := skill.Install(files, dry)
 	if err != nil {
 		return registry.Result{}, err
 	}
 	out := SkillInstall{Targets: targets, DryRun: dry}
+	if catalog {
+		out.NextAction = skill.EnableCommand(env.Home)
+	}
 	var paths []string
 	for _, t := range targets {
 		out.Changed = out.Changed || t.Changed

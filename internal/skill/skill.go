@@ -55,30 +55,53 @@ type Target struct {
 	Changed bool   `json:"changed"`
 }
 
-// Targets lists where `skill install` writes: ~/.agents/skills/git-slot
-// always, and ~/.claude/skills/git-slot when ~/.claude/skills exists.
-func Targets(home string) ([]string, error) {
-	if home == "" {
-		return nil, envelope.New(envelope.CodePreconditionFailed, "HOME is unset, so there is no skills directory to install into")
-	}
-	dirs := []string{filepath.Join(home, ".agents", "skills")}
-	if fi, err := os.Stat(filepath.Join(home, ".claude", "skills")); err == nil && fi.IsDir() {
-		dirs = append(dirs, filepath.Join(home, ".claude", "skills"))
-	}
-	out := make([]string, len(dirs))
-	for i, d := range dirs {
-		out[i] = filepath.Join(d, Name, "SKILL.md")
-	}
-	return out, nil
+// CatalogDir is skills-switch's catalog of local shared skills under home.
+func CatalogDir(home string) string {
+	return filepath.Join(home, ".agents", "resources", "skills", "local", "shared")
 }
 
-// Install writes Doc to every target whose content differs; with dryRun it
-// only reports what it would change.
-func Install(home string, dryRun bool) ([]Target, error) {
-	paths, err := Targets(home)
-	if err != nil {
-		return nil, err
+// EnableCommand is the skills-switch command that projects the catalog copy
+// into Claude Code and Codex; installing never runs it.
+func EnableCommand(home string) string {
+	return "skills-switch --resources " + filepath.Join(home, ".agents", "resources") + " skills enable local-shared/" + Name + "/" + Name + " --scope global --client claude --client codex"
+}
+
+// Targets lists where `skill install` writes, and whether that is the
+// skills-switch catalog:
+//   - dir set: only <dir>/git-slot;
+//   - else, when the catalog directory exists: only <catalog>/git-slot;
+//   - else ~/.agents/skills/git-slot, plus ~/.claude/skills/git-slot when
+//     ~/.claude/skills exists.
+func Targets(home, dir string) (paths []string, catalog bool, err error) {
+	var dirs []string
+	switch {
+	case dir != "":
+		dirs = []string{filepath.Clean(dir)}
+	case home == "":
+		return nil, false, envelope.New(envelope.CodePreconditionFailed, "HOME is unset, so there is no skills directory to install into; pass --dir")
+	case isDir(CatalogDir(home)):
+		dirs, catalog = []string{CatalogDir(home)}, true
+	default:
+		dirs = []string{filepath.Join(home, ".agents", "skills")}
+		if isDir(filepath.Join(home, ".claude", "skills")) {
+			dirs = append(dirs, filepath.Join(home, ".claude", "skills"))
+		}
 	}
+	paths = make([]string, len(dirs))
+	for i, d := range dirs {
+		paths[i] = filepath.Join(d, Name, "SKILL.md")
+	}
+	return paths, catalog, nil
+}
+
+func isDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// Install writes Doc to every path whose content differs; with dryRun it
+// only reports what it would change.
+func Install(paths []string, dryRun bool) ([]Target, error) {
 	out := make([]Target, 0, len(paths))
 	wrote := false
 	for _, p := range paths {
