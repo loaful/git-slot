@@ -165,6 +165,83 @@ func TestSkillInstallWritesOnlyAgentsWithoutClaudeDirAndIsIdempotent(t *testing.
 	}
 }
 
+// TestSkillInstallCatalogModeWritesOnlyTheCatalog: when skills-switch's
+// catalog exists, install writes there alone (never ~/.agents/skills or
+// ~/.claude/skills) and names the enable command as next_action.
+func TestSkillInstallCatalogModeWritesOnlyTheCatalog(t *testing.T) {
+	w := newWorld(t)
+	catalog := filepath.Join(w.home, ".agents", "resources", "skills", "local", "shared")
+	for _, d := range []string{catalog, filepath.Join(w.home, ".claude", "skills")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := filepath.Join(catalog, "git-slot", "SKILL.md")
+	next := "skills-switch --resources " + filepath.Join(w.home, ".agents", "resources") + " skills enable local-shared/git-slot/git-slot --scope global --client claude --client codex"
+	d := wantOK(t, w.run(Build(), "skill", "install", "--dry-run"))["data"].(map[string]any)
+	if tg := d["targets"].([]any); len(tg) != 1 || tg[0].(map[string]any)["path"] != want || d["changed"] != true || d["next_action"] != next {
+		t.Fatalf("catalog dry run: %v", d)
+	}
+	if _, err := os.Stat(want); err == nil {
+		t.Fatal("--dry-run wrote the catalog copy")
+	}
+	d = wantOK(t, w.run(Build(), "skill", "install"))["data"].(map[string]any)
+	if tg := d["targets"].([]any); len(tg) != 1 || tg[0].(map[string]any)["path"] != want || d["next_action"] != next {
+		t.Fatalf("catalog install: %v", d)
+	}
+	if b, err := os.ReadFile(want); err != nil || string(b) != skill.Doc {
+		t.Fatalf("catalog copy differs from the embedded doc: %v", err)
+	}
+	for _, p := range []string{filepath.Join(w.home, ".agents", "skills"), filepath.Join(w.home, ".claude", "skills", "git-slot")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("catalog mode wrote %s", p)
+		}
+	}
+	if d = wantOK(t, w.run(Build(), "skill", "install"))["data"].(map[string]any); d["changed"] != false || d["next_action"] != next {
+		t.Fatalf("second catalog install: %v", d)
+	}
+}
+
+// TestSkillInstallDirWritesOnlyThatDir: --dir wins over the catalog and the
+// fallback, needs no HOME, and a relative dir resolves against -C.
+func TestSkillInstallDirWritesOnlyThatDir(t *testing.T) {
+	w := newWorld(t)
+	for _, d := range []string{filepath.Join(w.home, ".agents", "resources", "skills", "local", "shared"), filepath.Join(w.home, ".claude", "skills")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	abs := filepath.Join(t.TempDir(), "skills")
+	d := wantOK(t, w.run(Build(), "skill", "install", "--dir", abs))["data"].(map[string]any)
+	want := filepath.Join(abs, "git-slot", "SKILL.md")
+	if tg := d["targets"].([]any); len(tg) != 1 || tg[0].(map[string]any)["path"] != want || d["changed"] != true {
+		t.Fatalf("--dir install: %v", d)
+	}
+	if _, ok := d["next_action"]; ok {
+		t.Fatalf("--dir is not catalog mode, yet next_action is set: %v", d)
+	}
+	if b, err := os.ReadFile(want); err != nil || string(b) != skill.Doc {
+		t.Fatalf("--dir copy differs from the embedded doc: %v", err)
+	}
+	for _, p := range []string{filepath.Join(w.home, ".agents", "resources", "skills", "local", "shared", "git-slot"), filepath.Join(w.home, ".agents", "skills"), filepath.Join(w.home, ".claude", "skills", "git-slot")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("--dir also wrote %s", p)
+		}
+	}
+
+	proj := t.TempDir()
+	w.home = ""
+	d = wantOK(t, w.run(Build(), "-C", proj, "skill", "install", "--dir", "out/skills"))["data"].(map[string]any)
+	rel := filepath.Join(proj, "out", "skills", "git-slot", "SKILL.md")
+	if tg := d["targets"].([]any); len(tg) != 1 || tg[0].(map[string]any)["path"] != rel {
+		t.Fatalf("relative --dir under -C: %v", d)
+	}
+	if _, err := os.Stat(rel); err != nil {
+		t.Fatalf("relative --dir did not write %s: %v", rel, err)
+	}
+	wantError(t, w.run(Build(), "skill", "install", "--dir", "-x"), 2, envelope.CodeInvalidInput)
+}
+
 func TestSkillInstallWithoutHomeIsPrecondition(t *testing.T) {
 	w := newWorld(t)
 	w.home = ""
