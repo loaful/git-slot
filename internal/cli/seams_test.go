@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/registry"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // seamRegistry declares verbs shaped like the ones later Slices add

@@ -3,8 +3,8 @@ package slot
 import (
 	"context"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // Row is one slot in `git-slot ls`.

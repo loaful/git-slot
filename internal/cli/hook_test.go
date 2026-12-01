@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // hookWorld is a repoWorld with a dump script: every hook command in these

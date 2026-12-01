@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/est7/git-slot/internal/config"
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/hook"
-	"github.com/est7/git-slot/internal/lock"
-	"github.com/est7/git-slot/internal/registry"
-	"github.com/est7/git-slot/internal/sanitize"
-	"github.com/est7/git-slot/internal/slot"
+	"github.com/loaful/git-slot/internal/config"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/hook"
+	"github.com/loaful/git-slot/internal/lock"
+	"github.com/loaful/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/slot"
 )
 
 // A mutating verb runs its hooks in this order (spec 3.1):

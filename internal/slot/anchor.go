@@ -3,9 +3,9 @@ package slot
 import (
 	"context"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/gitx"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/gitx"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // SubmoduleResult is one submodule in assign's data.

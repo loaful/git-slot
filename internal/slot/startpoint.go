@@ -3,8 +3,8 @@ package slot
 import (
 	"context"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // StartPoint is where a new branch starts, a closed sum: Explicit or

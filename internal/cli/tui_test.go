@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/registry"
-	"github.com/est7/git-slot/internal/tui"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/tui"
 )
 
 // fakeTerminal sends its keys once the interface has drawn ready (the

@@ -5,7 +5,7 @@ package main
 import (
 	"os"
 
-	"github.com/est7/git-slot/internal/cli"
+	"github.com/loaful/git-slot/internal/cli"
 )
 
 func main() { os.Exit(cli.Main()) }

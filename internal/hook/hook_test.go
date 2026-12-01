@@ -14,8 +14,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/est7/git-slot/internal/config"
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/config"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 func now() time.Time { return time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC) }

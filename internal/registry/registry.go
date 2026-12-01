@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/est7/git-slot/internal/config"
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/config"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // Program is the binary's name in help, schema, and next_action commands.

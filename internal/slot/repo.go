@@ -17,9 +17,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/gitx"
-	"github.com/est7/git-slot/internal/lock"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/gitx"
+	"github.com/loaful/git-slot/internal/lock"
 )
 
 // Repo is one repository's pool, opened from any of its worktrees.

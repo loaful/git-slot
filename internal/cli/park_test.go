@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/lock"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/lock"
 )
 
 // memberDirs are the subWorld slot's members: the parent and its three

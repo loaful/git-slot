@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/registry"
 )
 
 // Process is everything an invocation reads from the operating system.

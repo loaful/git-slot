@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // TestMain points the process at throwaway state and git config, so nothing

@@ -1,4 +1,4 @@
-module github.com/est7/git-slot
+module github.com/loaful/git-slot
 
 go 1.27
 

@@ -3,8 +3,8 @@ package cli
 import (
 	"strings"
 
-	"github.com/est7/git-slot/internal/registry"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // ShellInit is `git-slot shell-init`'s data.

@@ -13,9 +13,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/est7/git-slot/internal/config"
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/config"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // Runner runs the hooks one command verified. Its zero value runs nothing.

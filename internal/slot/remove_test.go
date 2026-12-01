@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 func TestSubmoduleTeardownGuardRefusesSymlinksAndEscapes(t *testing.T) {

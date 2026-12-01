@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/registry"
 )
 
 // TestMain isolates the whole package: the process env points at

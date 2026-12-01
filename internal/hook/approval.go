@@ -21,9 +21,9 @@ import (
 	"sort"
 	"time"
 
-	"github.com/est7/git-slot/internal/config"
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/lock"
+	"github.com/loaful/git-slot/internal/config"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/lock"
 )
 
 // RepoIdentity is the repository part of a project hook's digest: the git
