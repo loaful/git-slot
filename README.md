@@ -4,7 +4,7 @@
 
 ## Quick start
 
-Prerequisites: Go 1.27, your Go bin directory, such as `$(go env GOPATH)/bin` or `$GOBIN`, on `PATH`, and a repository clone with a reachable `origin` remote. Without an `origin` default branch, pass `--from <rev>` when creating a new branch with `assign`.
+Prerequisites: Go 1.27, your Go bin directory, such as `$(go env GOPATH)/bin` or `$GOBIN`, on `PATH`, and a repository clone with a reachable `origin` remote. Use `--from <rev>` for a branch with no local or cached matching branch and no default start point.
 
 ```sh
 go install github.com/loaful/git-slot/cmd/git-slot@latest
@@ -85,7 +85,7 @@ Project hooks in `<repo>/.config/git-slot.toml` do not run until approved with `
 
 - Your repository is small, cold builds are fast, and you have no submodules. Plain `git worktree add` adds zero extra concepts.
 - You want worktree directories named after branches, or you want built-in merge workflows, custom aliases, and LLM commit message generation. Worktrunk fits that workflow better.
-- Your repository has neither an `origin` remote nor a local `refs/remotes/origin/HEAD`. `git-slot` has no `remote` or `base` config key; without either, creating a new branch with `assign` requires `--from <rev>` while existing local branches reuse their commit, and `park` returns `base_unset`.
+- Your repository has neither an `origin` remote nor a local `refs/remotes/origin/HEAD`. `git-slot` has no `remote` or `base` config key; without either, use `--from <rev>` for a branch with no local or cached matching branch (`refs/remotes/origin/<branch>`) and no default start point, and `park` returns `base_unset`.
 
 ## Slot lifecycle
 
@@ -311,7 +311,7 @@ Running the contract test-family runner also requires Bash and `-race`:
 bash scripts/check-families.sh
 ```
 
-The full release gate builds `./bin/git-slot` and runs the black-box CLI contract verifier, which requires the local `agent-cli-design` skill script at `~/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh`, `perl`, `python3`, and Bash 4.2+ on `PATH` (tested on Bash 5.3; macOS default Bash 3.2 fails):
+The full release gate builds `./bin/git-slot` and runs the black-box CLI contract verifier, which requires the local `agent-cli-design` skill script at `~/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh`, `perl`, `python3`, and Bash 4.4+ on `PATH` (for empty-array expansion under `set -u`; verified on Bash 5.3, macOS default Bash 3.2 fails):
 
 ```sh
 make gate
