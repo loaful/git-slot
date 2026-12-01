@@ -4,7 +4,7 @@
 
 ## Quick start
 
-Prerequisites: Go 1.27, your Go bin directory, such as `$(go env GOPATH)/bin` or `$GOBIN`, on `PATH`, and a repository clone with a reachable `origin` remote. Without an `origin` default branch, pass `--from <rev>` to `assign`.
+Prerequisites: Go 1.27, your Go bin directory, such as `$(go env GOPATH)/bin` or `$GOBIN`, on `PATH`, and a repository clone with a reachable `origin` remote. Without an `origin` default branch, pass `--from <rev>` when creating a new branch with `assign`.
 
 ```sh
 go install github.com/loaful/git-slot/cmd/git-slot@latest
@@ -41,9 +41,9 @@ On `assign`, `git-slot` materializes every active submodule that slot 0's config
 
 `git-slot` puts the parent and every initialized submodule on the same local branch with `--no-track`, never tracking `origin/<default>`. Each submodule branch must contain its gitlink, the submodule commit recorded by the parent. `git-slot` keeps a branch that already contains the gitlink, fast-forwards one that is behind, and refuses with `anchor_conflict` when it diverged.
 
-An active submodule with no usable local store and an absent or empty checkout directory does not block the repository when cloning `origin` fails, unless the command was cancelled. `assign` skips it with exit code 0. Any other clone or checkout-heal failure leaves the slot attached and exits 7 so rerunning `assign` can retry.
+An active submodule with no usable local store and an absent or empty checkout directory does not block the repository when the clone command itself fails before post-clone checkout, unless the command was cancelled. `assign` skips that submodule, and exits 0 when no other incomplete outcome occurs. Any other clone or checkout-heal failure leaves the slot attached and exits 7 so rerunning `assign` can retry.
 
-In text output from `assign`, and in `ls` and the TUI, clean submodules at their gitlink stay quiet so only moved or dirty submodules appear. JSON output from `assign` still lists every declared submodule, and `park --json` lists every initialized member.
+Healthy submodules at their gitlink stay quiet in human output. `assign` still reports clone or heal failures, and `ls` and the TUI report submodule problems separately from moved or dirty drift. JSON output from `assign` lists every declared submodule, and `park --json` lists the parent and initialized active submodules for an attached slot's plan, or an empty `members` list for a `free`-slot no-op.
 
 ### Zero sidecar state and flock mutual exclusion
 
@@ -55,13 +55,15 @@ Concurrency uses non-blocking `flock` locks in `<git-common-dir>/git-slot/locks`
 
 No command drops uncommitted changes or unpushed commits except `park --discard --confirm <slot>`. Every git invocation passes through one allowlist and denylist guard in `internal/gitx` that bans `reset --hard`, `checkout`/`switch -f`, `branch -d`/`-D`, `worktree remove --force`, `submodule deinit`, and `stash`.
 
-Ordinary `park` does not push or merge. Before writing, it checks that every initialized member is clean and verifies that the branch's work is already delivered, either reachable from an `origin` ref or release target, or matching a commit in the target by offline stable `git patch-id` comparison. For submodules, that submodule's `origin` must also hold the release commit.
+Ordinary `park` does not push or merge. Before changing the slot's checkout, local branch, or worktree mark, it resolves and fetches `origin`'s default tip when reachable, which updates remote-tracking refs. It then checks that every initialized member is clean and verifies that the branch's work is already delivered, either reachable from an `origin` ref or release target, or matching a commit in the target by offline stable `git patch-id` comparison. For submodules, that submodule's `origin` must also hold the release commit.
 
 `park` detaches the parent at origin's freshly fetched default tip, or falls back offline to local `refs/remotes/origin/HEAD` with `start_point.source = "local"` and warning `stale_base_source`. It detaches each submodule at that tip's gitlink, then deletes each local branch with compare-and-swap `git update-ref -d <ref> <proven-tip>` so a branch that moved concurrently stays intact and `park` exits 7 with `changed` set to `true`. `--discard --confirm <slot>` takes the separate abandon path that drops working changes and unpushed commits while keeping ignored files.
 
 ### Agent-native contract and SHA-256 approved hooks
 
-Off a terminal, or with `--json`, commands print one v1 JSON envelope on stdout and nothing on stderr, except `--pretty` selects human text and `shell-init` prints raw shell code unless `--json` is passed. Exit codes `0..7` are fixed, `git-slot schema` describes every command offline with no repository, config, `HOME`, or network, and the registry validates every argument against a typed allowlist before I/O. Destructive commands require `--confirm <target>` naming the exact slot or digest; `-y` and `--yes` are accepted and ignored.
+Off a terminal, commands print one v1 JSON envelope on stdout and nothing on stderr by default. Passing `--json` requests the envelope at a terminal, passing `--pretty` alone selects human text even off a terminal, and combining `--json` with `--pretty` exits 2. `shell-init` prints raw shell code on stdout and diagnostics on stderr unless `--json` is passed.
+
+Exit codes `0..7` are fixed, `git-slot schema` describes every command offline with no repository, config, `HOME`, or network, and the registry validates every argument against a typed allowlist before I/O. Destructive commands require `--confirm <target>` naming the exact slot or digest; `-y` and `--yes` are accepted and ignored.
 
 Project hooks in `<repo>/.config/git-slot.toml` do not run until approved with `git-slot hook approve --confirm <digest>`, where the digest is a SHA-256 hash over the repository's resolved git common directory, phase, hook name, and command text. Any unapproved project hook stops a mutating command before its first write with exit code 6 and error code `hook_unapproved`. Because `git-slot` reads no other tool's config or environment variables, downstream policy belongs in a `pre-*` hook reading the stdin JSON plan.
 
@@ -83,7 +85,7 @@ Project hooks in `<repo>/.config/git-slot.toml` do not run until approved with `
 
 - Your repository is small, cold builds are fast, and you have no submodules. Plain `git worktree add` adds zero extra concepts.
 - You want worktree directories named after branches, or you want built-in merge workflows, custom aliases, and LLM commit message generation. Worktrunk fits that workflow better.
-- Your repository has neither an `origin` remote nor a local `refs/remotes/origin/HEAD`. `git-slot` has no `remote` or `base` config key; without either, `assign` requires `--from <rev>` and `park` returns `base_unset`.
+- Your repository has neither an `origin` remote nor a local `refs/remotes/origin/HEAD`. `git-slot` has no `remote` or `base` config key; without either, creating a new branch with `assign` requires `--from <rev>` while existing local branches reuse their commit, and `park` returns `base_unset`.
 
 ## Slot lifecycle
 
@@ -102,7 +104,7 @@ Any slot -> [broken]  when git state breaks pool rules (ls prints next_action)
 - **Slot 0 and slots 1..N.** Slot 0 is the main worktree, located by `git-slot path 0`. Nothing assigns, parks, or removes it. Slots 1..N are linked worktrees in `<repo>.slots/slot-NN`.
 - **Derived state.** `ls` inspects git and the slot locks on every call. A slot is `busy` while another `git-slot` holds its flock, `free` when detached, clean, and marked `git-slot:free`, `attached` when holding a branch or a user-detached HEAD with `detached_by_user: true`, or `broken` when git state breaks pool rules. `park --discard --confirm <slot>` can also release a `broken` slot whose only problems are `gitlink_not_in_branch` or `upstream_default`.
 - **Slot selection on `assign`.** `assign <branch>` returns the slot already holding `<branch>` with `changed: false`, else picks the lowest `free` slot, else creates a new slot up to `max_slots`. New branches start from the existing local branch, else `origin/<branch>`, else `--from <rev>`, else origin's freshly fetched default branch, falling back offline to local `origin/HEAD` with warning `stale_base_source`.
-- **Submodule rules.** Active submodules follow the parent's branch `--no-track` and anchor to the parent's gitlink commit. Unreachable uncloned submodules with an absent or empty checkout directory are skipped with `state: "uninitialized"` and `skipped: true`. A submodule dropped by origin's default tip keeps its directory on a `free` slot and appears in `ls` as `orphan_dir`.
+- **Submodule rules.** Active submodules follow the parent's branch `--no-track` and anchor to the parent's gitlink commit. Unreachable uncloned submodules with an absent or empty checkout directory whose clone command fails before post-clone checkout are skipped with `state: "uninitialized"` and `skipped: true`. A submodule dropped by origin's default tip keeps its directory on a `free` slot and appears in `ls` as `orphan_dir`.
 - **Worktree lock protection and removal.** Every slot carries a git worktree lock so `git worktree remove` refuses to delete it. `git-slot remove <slot> --confirm <slot>` deletes a `free` slot, its submodules, its orphan directories, and its ignored files, including build caches, once it proves nothing unique lives in any submodule checkout, module store, or uncloned submodule directory.
 
 ## Install
@@ -133,7 +135,7 @@ Requires Go 1.27 and git. User-level state lives in `~/.git-slot`, or `$GIT_SLOT
 | `path <slot\|branch\|0>` | Print the directory of slot `0`, a slot (`3`, `slot-03`), or a branch | `cd "$(git-slot path 3 --pretty)"` |
 | `remove <slot> [--confirm <slot>] [--dry-run] [--no-hooks]` | Delete a `free` slot, its submodules, its orphan dirs, and its ignored files after proving nothing unique exists there; `--confirm <slot>` is required except with `--dry-run` | `git-slot remove 3 --confirm 3` |
 | `hook ls` | List configured hooks with phase, source, command, digest, and approval state | `git-slot hook ls` |
-| `hook run <phase> <slot>` | Run one phase's hooks against a slot using current slot data (for `create` phases) or that phase's dry-run plan/result; writes nothing to git | `git-slot hook run post-create 3` |
+| `hook run <phase> <slot>` | Prepare input (current slot data for `create` phases, or dry-run plan/result for `assign`, `park`, and `remove`) and run one phase's hooks against a slot; `git-slot` itself changes nothing, though the hook may write | `git-slot hook run post-create 3` |
 | `hook approve --confirm <digest>` | Approve one project hook by its 64-hex SHA-256 digest from `hook ls` | `git-slot hook approve --confirm <digest>` |
 | `tui` (or bare `git-slot` at an interactive terminal) | Browse the pool and cd into, assign, park, abandon, or remove a slot | `git-slot` |
 | `shell-init <bash\|zsh\|fish>` | Print the `slot` shell function | `eval "$(git-slot shell-init zsh)"` |
@@ -145,8 +147,8 @@ Requires Go 1.27 and git. User-level state lives in `~/.git-slot`, or `$GIT_SLOT
 Global flags work anywhere before `--`:
 
 - `-C <path>`: run as if started in `<path>`, like `git -C`
-- `--json`: print one JSON envelope on stdout even at a terminal; overrides `shell-init` raw text mode
-- `--pretty`: print human text on stdout and diagnostics on stderr even off a terminal
+- `--json`: print one JSON envelope on stdout even at a terminal; overrides `shell-init` raw text mode; mutually exclusive with `--pretty` (combining both exits 2)
+- `--pretty`: print human text on stdout and diagnostics on stderr even off a terminal; mutually exclusive with `--json` (combining both exits 2)
 - `--no-input`: prohibit interactive UI; explicit `tui` fails with exit code 2 (`tty_required`), bare `git-slot` fails with exit code 2 (`usage`), and non-interactive verbs run normally
 - `-h`, `--help`: show help for the command
 - `-y`, `--yes`: accepted and ignored; never confirms a destructive action
@@ -168,7 +170,7 @@ Run `git-slot schema errors` for the complete list of error codes, exit classes,
 
 ## JSON envelope
 
-Off a terminal, or when `--json` is passed, commands print one JSON object on stdout and nothing on stderr. Two exceptions apply. `--pretty` forces human text even off a terminal, and commands whose schema sets `"output": "text"`, namely `shell-init`, print raw text for `eval` on stdout and write errors to stderr with empty stdout unless `--json` is passed.
+Off a terminal, commands print one JSON object on stdout and nothing on stderr by default. Passing `--json` requests the same envelope at a terminal, passing `--pretty` alone selects human text even off a terminal, and combining `--json` with `--pretty` fails with exit code 2 (`usage`). Commands whose schema sets `"output": "text"`, namely `shell-init`, print raw text for `eval` on stdout and write errors to stderr with empty stdout unless `--json` is passed.
 
 Success envelope example:
 
@@ -261,8 +263,8 @@ deps = "make deps"                             # named hooks run in lexical name
 - **Approval.** User hooks need no approval and run before project hooks. A project hook runs only after `git-slot hook approve --confirm <digest>`, where the digest is SHA-256 over the resolved git common directory, phase, name, and command text. Editing a command changes its digest and requires a new approval. Approvals live in `<state-dir>/approvals.json`.
 - **Pre-flight check.** Before running hooks or making its first write, a command checks every project hook across every phase it could run. Any unapproved hook stops execution with exit code 6, `hook_unapproved`, and `details.unapproved[]`.
 - **Execution contract.** Each hook runs as `/bin/sh -c <command>` in its own process session with eight environment variables: `GIT_SLOT_EVENT`, `GIT_SLOT_PHASE`, `GIT_SLOT_ID`, `GIT_SLOT_PATH`, `GIT_SLOT_MAIN`, `GIT_SLOT_BRANCH`, `GIT_SLOT_SUBMODULES_INITIALIZED`, and `GIT_SLOT_SUBMODULES_UNINITIALIZED`. Execution shares `--timeout` on `assign` and `park`, defaulting to `2m`, and uses a fixed 2-minute bound on `remove` and `hook run`.
-- **Mutating commands versus `hook run`.** During `assign`, `park`, and `remove`, `pre-*` hooks receive the dry-run plan as JSON on stdin while no lock is held. If the slot or origin changes before `git-slot` acquires the write lock, the command aborts with retryable `plan_changed` and exit code 5. `post-*` hooks receive the applied result, or the newly created slot's data for `post-create`. Standalone `git-slot hook run <phase> <slot>` writes nothing to git and performs no write-lock check: it feeds current slot data for `pre-create` and `post-create`, or the dry-run plan for `pre-*` and dry-run result for `post-*` on `assign`, `park`, and `remove`.
-- **Failures and logs.** A failing `pre-*` hook exits 5 with `hook_rejected` before any write. A failing `post-*` hook after a mutating command reached its target exits 7 with `hook_failed`, with two exit-5 `hook_failed` exceptions: a failing `post-create` hook inside `assign`, which leaves the new slot `free`, and any failing `post-*` hook under standalone `hook run`. Hook stdout and stderr go to `<state-dir>/logs/<command>-<UTC time>-*.log`, reported in `meta.log_path`. `git-slot` never prunes old hook logs; clean them with `find ~/.git-slot/logs -name '*.log' -mtime +30 -delete`.
+- **Mutating commands versus `hook run`.** During `assign`, `park`, and `remove`, `pre-*` hooks receive the dry-run plan as JSON on stdin while no lock is held. If the slot or origin changes before `git-slot` acquires the write lock, the command aborts with retryable `plan_changed` and exit code 5. `post-*` hooks receive the applied result, or the newly created slot's data for `post-create`. Standalone `git-slot hook run <phase> <slot>` does not apply the planned slot operation or run a write-lock check: `git-slot` prepares the stdin payload (current slot data for `pre-create` and `post-create`, or the dry-run plan for `pre-*` and dry-run result for `post-*` on `assign`, `park`, and `remove`) and runs the configured hooks, which may themselves modify git or the filesystem.
+- **Failures and logs.** A failing `pre-*` hook exits 5 with `hook_rejected` before `git-slot` runs the planned slot mutation, though the hook itself may have side effects. A failing `post-*` hook after a mutating command reached its target exits 7 with `hook_failed`, with two exit-5 `hook_failed` exceptions: a failing `post-create` hook inside `assign`, which leaves the new slot `free`, and any failing `post-*` hook under standalone `hook run`. Hook stdout and stderr go to `<state-dir>/logs/<command>-<UTC time>-*.log`, reported in `meta.log_path`. `git-slot` never prunes old hook logs; clean them with `find ~/.git-slot/logs -name '*.log' -mtime +30 -delete`.
 - **Skipping hooks.** `--no-hooks` skips all hooks and approval checks. `--dry-run` runs no hooks.
 
 ## Shell integration
@@ -296,14 +298,20 @@ The TUI calls the same `ls`, `assign`, `park`, and `remove` verbs as the CLI. Ex
 
 ## Development
 
-Standard contributor checks need only Go 1.27 and git:
+Core Go checks require Go 1.27 and git, plus a C toolchain when running with Go's `-race` detector:
 
 ```sh
-test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+go test -race ./...
+```
+
+Running the contract test-family runner also requires Bash and `-race`:
+
+```sh
 bash scripts/check-families.sh
 ```
 
-The full release gate also builds `./bin/git-slot` and runs the black-box CLI contract verifier, which requires the local `agent-cli-design` skill script at `~/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh` and Bash 4+ on `PATH`, since macOS default Bash 3.2 is too old:
+The full release gate builds `./bin/git-slot` and runs the black-box CLI contract verifier, which requires the local `agent-cli-design` skill script at `~/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh`, `perl`, `python3`, and Bash 4.2+ on `PATH` (tested on Bash 5.3; macOS default Bash 3.2 fails):
 
 ```sh
 make gate
