@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // testEnv isolates git from the user's and system config.

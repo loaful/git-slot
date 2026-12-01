@@ -22,7 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // DefaultWait is how long a command waits for a lock unless --wait says

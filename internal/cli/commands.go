@@ -9,14 +9,14 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/registry"
-	"github.com/est7/git-slot/internal/sanitize"
-	"github.com/est7/git-slot/internal/skill"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/skill"
 )
 
 // version is set at build time with -ldflags "-X
-// github.com/est7/git-slot/internal/cli.version=<v>".
+// github.com/loaful/git-slot/internal/cli.version=<v>".
 var version = "0.1.0-dev"
 
 // Build declares every git-slot command. A new verb is one more entry here

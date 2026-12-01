@@ -8,8 +8,8 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/gitx"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/gitx"
 )
 
 // How many submodules materialize at once: clones from a local store are

@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // subWorld is a repoWorld whose parent has two submodules, each with its

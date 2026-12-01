@@ -10,9 +10,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/gitx"
-	"github.com/est7/git-slot/internal/sanitize"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/gitx"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // The submodule problem codes (invariant I1 and the Free rule). A

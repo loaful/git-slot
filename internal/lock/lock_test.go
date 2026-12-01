@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 const helperEnv = "GIT_SLOT_LOCK_HELPER_PATH"

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/skill"
+	"github.com/loaful/git-slot/internal/skill"
 )
 
 var update = flag.Bool("update", false, "rewrite internal/skill/SKILL.md's generated sections from the registry")

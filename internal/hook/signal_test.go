@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/git-slot/internal/config"
+	"github.com/loaful/git-slot/internal/config"
 )
 
 const helperEnv = "GIT_SLOT_HOOK_HELPER_DIR"

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // repoWorld is a world whose cwd is a clone of a local bare origin (default
@@ -510,7 +510,7 @@ func TestDetachedOperationMarkersKeepTheBranch(t *testing.T) {
 func TestPlainLifecycleBinary(t *testing.T) {
 	w := newRepoWorld(t)
 	bin := filepath.Join(t.TempDir(), "git-slot")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/est7/git-slot/cmd/git-slot").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/loaful/git-slot/cmd/git-slot").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	run := func(args ...string) result {

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/registry"
-	"github.com/est7/git-slot/internal/tui"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/registry"
+	"github.com/loaful/git-slot/internal/tui"
 )
 
 // TuiResult is `git-slot tui`'s data: the slot chosen for cd, if any.

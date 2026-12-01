@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // TestAnchorUniformNoTrackRule walks rule 2 of assign through a reused

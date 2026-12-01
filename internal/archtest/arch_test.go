@@ -15,7 +15,7 @@ import (
 	"testing"
 )
 
-const module = "github.com/est7/git-slot"
+const module = "github.com/loaful/git-slot"
 
 // stdoutOwner is the one package allowed to name the process's stdout and
 // stderr (envelope.Process).

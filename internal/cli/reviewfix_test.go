@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // The TestReviewfix* tests are the regression tests of the s8 review: each

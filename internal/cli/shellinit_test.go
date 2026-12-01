@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 func shellInit(t *testing.T, shell string) string {
@@ -222,7 +222,7 @@ func TestShellInitBashSessionWithTheRealBinary(t *testing.T) {
 	}
 	w := newRepoWorld(t)
 	bin := filepath.Join(t.TempDir(), "bin")
-	if out, err := exec.Command("go", "build", "-o", filepath.Join(bin, "git-slot"), "github.com/est7/git-slot/cmd/git-slot").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", filepath.Join(bin, "git-slot"), "github.com/loaful/git-slot/cmd/git-slot").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	tmp := t.TempDir()

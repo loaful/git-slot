@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/git-slot/internal/envelope"
-	"github.com/est7/git-slot/internal/skill"
+	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/skill"
 )
 
 func TestSchemaListsExactlyTheFoundationVerbs(t *testing.T) {
