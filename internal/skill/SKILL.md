@@ -38,26 +38,28 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 ## Commands
 
 <!-- BEGIN GENERATED: commands -->
-- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd] [--no-hooks]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
+- `git-slot assign <branch> [--from <rev>] [--slot <slot>] [--new-branch] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd] [--no-hooks]` — give a branch a slot: the slot already holding it, else the lowest free slot, else a new one (mutating, --dry-run)
   - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
   - `--from`: start a new branch here instead of origin's default branch
   - `--slot`: use this free slot instead of the lowest one
+  - `--new-branch`: only create a new branch: refuse branch_exists when a local branch, origin's namesake, or a worktree holding it exists
   - `--dry-run`: report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
   - `--no-cd`: do not hand the slot's path to the `slot` shell function (GIT_SLOT_CD_FILE)
   - `--no-hooks`: run no hook (user or project) and skip their approval check
-- `git-slot park <target> [--discard] [--confirm <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-hooks]` — release a slot back to free: deliver its work (the default) or abandon it with --discard (mutating, --dry-run, needs --confirm)
+- `git-slot park <target> [--discard] [--confirm <slot>] [--lease <lease>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-hooks]` — release a slot back to free: deliver its work (the default) or abandon it with --discard (mutating, --dry-run, needs --confirm)
   - `<target>` (target): a slot (3, slot-03) or the branch a slot holds
   - `--discard`: abandon: drop the slot's changes and unpushed commits (ignored files stay); needs --confirm
   - `--confirm`: with --discard, repeat the slot the target resolves to (3, slot-03); -y/--yes does not
+  - `--lease`: park only the occupancy assign returned this lease for; another occupancy, or a free slot, is lease_mismatch
   - `--dry-run`: report the plan (members, release targets, delivery, paths an abandon discards) or the refusal; change nothing and fetch nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
   - `--no-hooks`: run no hook (user or project) and skip their approval check
 - `git-slot ls [--changes] [--fields <fields>] [--limit <n>]` — list the pool's slots with their derived state, branch, head, path, and problems (read-only)
   - `--changes`: add each slot's changed paths (at most 20, with count and truncated)
-  - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,op,path,problems,slot,state,submodules
+  - `--fields`: keep only these item fields: branch,changes,detached_by_user,head,id,lease,op,path,problems,slot,state,submodules
   - `--limit`: list at most this many slots; total and truncated say how many exist
 - `git-slot path <target>` — print the directory of a slot, of the slot holding a branch, or of slot 0 (the main worktree) (read-only)
   - `<target>` (target): 0, a slot (3, slot-03), or a branch name
@@ -127,13 +129,16 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
 | `anchor_conflict` | 5 | false | a submodule's branch and the commit the parent records for it have diverged (details.member); nothing was changed |
 | `base_unset` | 5 | false | no start point for a new branch: origin did not answer and origin/HEAD is not set locally; pass --from <rev> |
 | `branch_checked_out` | 5 | false | the branch is checked out in another worktree (details.path): slot 0, a worktree outside the pool, or a slot other than --slot |
+| `branch_exists` | 5 | false | assign --new-branch found the branch already there (details.reason: a local branch, origin's namesake, or a worktree that holds it); nothing was changed |
 | `dirty` | 5 | false | a member (the parent or a submodule, details.member) has uncommitted changes or an operation in progress; nothing was changed |
 | `hook_rejected` | 5 | false | a pre-* hook exited non-zero (or timed out); the command stopped before its first write. details name the hook and meta.log_path holds its output |
+| `lease_mismatch` | 5 | false | park --lease named an occupancy the slot no longer holds (it was released, reassigned, or removed and recreated) or never held; nothing was changed and no hook ran. details.state says what the slot is now |
 | `main_worktree` | 5 | false | slot 0 is the main worktree: it is never assigned, parked, or removed |
 | `plan_changed` | 5 | true | between the pre-* hooks and the lock the plan they approved changed (another process moved the slot or branch); nothing was changed, retry |
 | `pool_full` | 5 | false | every slot is taken and max_slots is reached; park or remove a slot, or raise max_slots |
 | `precondition_failed` | 5 | false | the environment does not allow the operation (for example HOME is unset, or the directory is not in a git repository) |
 | `resource_locked` | 5 | true | another git-slot process holds the lock; retry after details.retry_after_ms |
+| `slot_broken` | 5 | false | park --lease matched the slot's occupancy, but the slot is broken (details.problems, each with its next_action); nothing was changed |
 | `slot_not_free` | 5 | false | the slot is busy, attached to a branch, or broken; details.state and details.problems say which |
 | `start_point_conflict` | 5 | false | --from names a different commit than the branch the slot takes (the local branch, else origin/<branch>); drop --from to reuse it |
 | `unpushed_commits` | 5 | false | park would drop commits that reached no origin (details.members names each member and its commits); nothing was changed. Push them, or abandon them with --discard --confirm <slot> |

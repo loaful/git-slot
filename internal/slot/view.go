@@ -15,10 +15,13 @@ type Row struct {
 	Branch string `json:"branch"`
 	Head   string `json:"head"`
 	// Op is the git operation in progress, "" for none.
-	Op             Op        `json:"op"`
-	DetachedByUser bool      `json:"detached_by_user"`
-	Path           string    `json:"path"`
-	Problems       []Problem `json:"problems"`
+	Op             Op   `json:"op"`
+	DetachedByUser bool `json:"detached_by_user"`
+	// Lease names the slot's occupancy, from its mark: "" for a free or
+	// busy slot and for a mark without one (a legacy mark).
+	Lease    string    `json:"lease"`
+	Path     string    `json:"path"`
+	Problems []Problem `json:"problems"`
 	// Submodules lists the initialized submodules that differ from the
 	// baseline, the commit their container records (the gitlink): HEAD
 	// elsewhere, or changes. One at its gitlink and clean is not listed,
@@ -70,12 +73,12 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 			row.Head = v.Head
 			row.Problems = append(row.Problems, v.Orphans...)
 		case Attached:
-			row.Branch, row.Head, row.Op, row.DetachedByUser = v.Branch, v.Head, v.Op, v.DetachedByUser
+			row.Branch, row.Head, row.Op, row.DetachedByUser, row.Lease = v.Branch, v.Head, v.Op, v.DetachedByUser, v.Lease
 			if row.Submodules, err = r.drift(ctx, s); err != nil {
 				return nil, err
 			}
 		case Broken:
-			row.Branch, row.Head, row.Problems = v.Branch, v.Head, v.Problems
+			row.Branch, row.Head, row.Problems, row.Lease = v.Branch, v.Head, v.Problems, v.Lease
 		}
 		if withChanges && readable(s, st) {
 			paths, err := r.git.In(s.Path).Changes(ctx)

@@ -42,6 +42,7 @@ func (w *subWorld) unpushedSubmoduleBump() string {
 func TestReviewfixParkRefusesUnpushedSubmoduleCommit(t *testing.T) {
 	w := newSubWorld(t)
 	data(t, w.do("assign", "feature"))
+	held := w.mark(1)
 	sub := w.unpushedSubmoduleBump()
 	dir := filepath.Join(w.slot(1), "libs/b")
 
@@ -62,8 +63,8 @@ func TestReviewfixParkRefusesUnpushedSubmoduleCommit(t *testing.T) {
 	if br := w.git(w.slot(1), "branch", "--show-current"); br != "feature" {
 		t.Fatalf("the parent left its branch: %q", br)
 	}
-	if got := w.mark(1); got != "git-slot:attached\n" {
-		t.Fatalf("mark changed: %q", got)
+	if got := w.mark(1); got != held {
+		t.Fatalf("mark changed from %q to %q", held, got)
 	}
 	if !hasObject(dir, sub) {
 		t.Fatalf("the unpushed commit %s is gone", sub)
@@ -359,6 +360,7 @@ func TestReviewfixHookPlanDetectsTargetMovement(t *testing.T) {
 		t.Run(tc.verb, func(t *testing.T) {
 			w := newHookWorld(t)
 			tc.setup(w)
+			held := w.mark(1)
 			old := w.git(w.repo, "rev-parse", "HEAD")
 			w.git(w.repo, "switch", "-q", "-c", "future")
 			future := w.commit(w.repo, "a release the hook never saw")
@@ -390,7 +392,7 @@ func TestReviewfixHookPlanDetectsTargetMovement(t *testing.T) {
 					t.Fatalf("plan_changed assign created the slot: %v", err)
 				}
 			case "park":
-				if br := w.git(w.slot(1), "branch", "--show-current"); br != "feature" || w.mark(1) != "git-slot:attached\n" {
+				if br := w.git(w.slot(1), "branch", "--show-current"); br != "feature" || w.mark(1) != held {
 					t.Fatalf("plan_changed park changed the slot: branch %q mark %q", br, w.mark(1))
 				}
 			}

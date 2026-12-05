@@ -27,6 +27,7 @@ func slotVerbs() []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "from", Kind: registry.FlagString, Input: sanitize.Rev, Help: "start a new branch here instead of origin's default branch"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.Slot, Help: "use this free slot instead of the lowest one"},
+				{Name: "new-branch", Kind: registry.FlagBool, Help: "only create a new branch: refuse branch_exists when a local branch, origin's namesake, or a worktree holding it exists"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
@@ -39,6 +40,8 @@ func slotVerbs() []*registry.Verb {
 				"the branch is the local one when it exists, else a new one at origin/<branch> when origin has it (asked of origin now; --dry-run asks without fetching), else a new one at --from or origin's default branch (asked of origin; offline, the local origin/HEAD with warning stale_base_source; a refused login is remote_auth, exit 3); a new branch never tracks an upstream",
 				"every success echoes start_point {ref, sha, source}; --wait bounds the wait for pool.lock and for the slot that holds the branch",
 				"pool_full (exit 5) when max_slots slots exist and none is free",
+				"data.attached is true once the slot's mark says attached, and data.lease names that occupancy: minted when a slot is attached, the same on every rerun for that occupancy, never minted by --dry-run; an error after the slot changed (exit 1, 5, or 7) still returns data, so attached says whether the slot is held",
+				"--new-branch refuses branch_exists (exit 5, nothing changed) when the branch exists locally, at origin (asked now; offline, the local origin/<branch>), or in any worktree, checked before any slot, checkout, mark, or hook and again under the locks; without it, an existing branch is taken as it is",
 				"active submodules (slot 0's config decides) are cloned into the slot and put on the same branch --no-track: the submodule's local branch, else its origin/<branch>, else created at the parent's recorded commit; kept when that branch contains the commit, fast-forwarded when behind; a diverged one (or a checked-out branch without the commit) is anchor_conflict and a changed one dirty (exit 5, nothing changed); a clean submodule on another branch is moved to it, one detached away from the recorded commit is refused; a submodule with no local copy (this slot's store or slot 0's) whose origin cannot be cloned (no access, unreachable) is skipped: exit 0, state uninitialized with skipped: true, no warning; any other failed clone or heal is submodules_incomplete (exit 7); rerunning retries either",
 				"the text output names a submodule only when its HEAD is not the commit the parent records or it has changes, or it failed; data.submodules lists every one with head and gitlink",
 				"a .gitmodules submodule name that is not a plain relative path is refused (precondition_failed) before any write",
@@ -55,6 +58,7 @@ func slotVerbs() []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "discard", Kind: registry.FlagBool, Help: "abandon: drop the slot's changes and unpushed commits (ignored files stay); needs --confirm"},
 				{Name: "confirm", Kind: registry.FlagString, Input: sanitize.Slot, Help: "with --discard, repeat the slot the target resolves to (3, slot-03); -y/--yes does not"},
+				{Name: "lease", Kind: registry.FlagString, Input: sanitize.Lease, Help: "park only the occupancy assign returned this lease for; another occupancy, or a free slot, is lease_mismatch"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the plan (members, release targets, delivery, paths an abandon discards) or the refusal; change nothing and fetch nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},
@@ -64,7 +68,8 @@ func slotVerbs() []*registry.Verb {
 			Guardrails: []string{
 				"parking a free slot reports changed: false; slot 0, a broken slot (slot_not_free), and a busy one (resource_locked after --wait) are refused, except that --discard releases a slot whose only problems are gitlink_not_in_branch or upstream_default",
 				"before touching any worktree or branch, it fetches origin's default tip R' (and each submodule's origin branches and the commit R' records for it) and checks the whole slot: every member (parent and initialized submodule) clean with no operation in progress, and each member's commits on an origin ref, inside the commit it is released at (for a submodule, only when that submodule's origin has that commit), or squash-merged there (same stable patch-id); a submodule is also refused when origin is not proven to have the commit it would be released at, however published its tip is; otherwise dirty or unpushed_commits (exit 5) names each member and its commits, and no worktree, branch, or mark changes",
-				"then it detaches every submodule at the commit R' records and the parent at R', deletes each member's branch only while it is still at the checked tip, and marks the slot free",
+				"then it detaches every submodule at the commit R' records and the parent at R', deletes each member's branch only while it is still at the checked tip, and marks the slot free; data.released is true once the mark is free, also on exit 7",
+				"--lease <L> is compared with the slot's mark under the slot lock before any fetch, hook, or write, and again after the pre-park hooks: a slot released, reassigned, removed and recreated, or free since is lease_mismatch (exit 5, nothing changed, no post-park hook); a broken slot under the lease is slot_broken (exit 5); the lease survives branch switches inside the slot, and a match applies the ordinary park rules",
 				"--discard --confirm <slot> first drops untracked files and then tracked changes in every member (git clean -fd, never -x, under the ignore rules the plan saw, then git restore: ignored files such as build caches stay, and a file the restored .gitignore stops ignoring is kept and named in a warning), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
 				"a submodule R' no longer declares keeps its directory, reported as orphan_dir in ls; cleanliness checks skip it",
 				"a switch that would overwrite an ignored file refuses (git_failed) and switches back what moved",
@@ -161,7 +166,7 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	defer hooks.Close()
 	req := slot.AssignRequest{
-		Branch: in.Arg("branch"), From: in.Str("from"), Slot: slotFlag(in),
+		Branch: in.Arg("branch"), From: in.Str("from"), Slot: slotFlag(in), NewBranch: in.Bool("new-branch"),
 		DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"), MaxSlots: hc.cfg.MaxSlots,
 	}
 	failed := func(err error) (registry.Result, error) { return registry.Result{LogPath: hooks.LogPath()}, err }
@@ -195,6 +200,10 @@ func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	res, warnings, err := repo.Assign(ctx, req)
 	if err != nil {
+		if res.Attached || envelope.As(err).Changed {
+			// The slot changed: data says whether it is attached.
+			return registry.Result{Data: res, Warnings: warnings, Incomplete: true, LogPath: hooks.LogPath()}, err
+		}
 		return failed(err)
 	}
 	out := registry.Result{Data: res, Warnings: warnings}
@@ -434,7 +443,7 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 	failed := func(err error) (registry.Result, error) { return registry.Result{LogPath: hooks.LogPath()}, err }
 	confirm := parkConfirmation(env, in)
 	req := slot.ParkRequest{
-		Target: in.Arg("target"), Discard: in.Bool("discard"), DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"),
+		Target: in.Arg("target"), Discard: in.Bool("discard"), DryRun: in.Bool("dry-run"), Wait: in.Duration("wait"), Lease: in.Str("lease"),
 		Gate: func(p slot.ParkPlan, _ error) error { return confirm(p) },
 	}
 	if hooks.Has(config.PrePark) {
@@ -478,8 +487,9 @@ func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	res, warnings, err := repo.Park(ctx, req)
 	if err != nil {
-		if envelope.As(err).ExitStatus() == envelope.ExitIncomplete {
-			// Released, with a branch kept: the result stands (exit 7).
+		if res.Released || envelope.As(err).Changed {
+			// Released with a branch kept (exit 7), or changed before the
+			// release: data.released says which.
 			return registry.Result{Data: res, Warnings: warnings, Incomplete: true, LogPath: hooks.LogPath()}, err
 		}
 		return failed(err)
