@@ -337,6 +337,10 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 		if err := r.exclusive(ctx, nil, b, true); err != nil {
 			return AssignResult{}, nil, err
 		}
+		// A worktree may have started b while origin was asked.
+		if err := r.unheld(ctx, b); err != nil {
+			return AssignResult{}, nil, err
+		}
 		t, warnings, err = r.newTarget(ctx, req.From, !req.DryRun)
 	} else {
 		t, warnings, err = r.branchTarget(ctx, req, !req.DryRun)
@@ -415,6 +419,13 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 			return err
 		}
 		var err error
+		if req.NewBranch {
+			// switch -c refuses an existing ref, not a worktree on an
+			// unborn b, so the holders are read once more first.
+			if err := r.unheld(ctx, b); err != nil {
+				return err
+			}
+		}
 		if t.local {
 			err = g.SwitchTo(ctx, b)
 		} else {
@@ -860,6 +871,16 @@ func (r *Repo) exclusive(ctx context.Context, p *pool, b string, ask bool) error
 		return err
 	}
 	return branchExists(b, SourceOriginBranch, "", sha)
+}
+
+// unheld is exclusive's local half on a fresh scan: no worktree holds b
+// (born or unborn) and no local branch is named b.
+func (r *Repo) unheld(ctx context.Context, b string) error {
+	p, err := r.scan(ctx)
+	if err != nil {
+		return err
+	}
+	return r.exclusive(ctx, &p, b, false)
 }
 
 // branchExists is --new-branch's refusal. reason is branch (a local
