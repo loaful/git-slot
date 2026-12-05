@@ -448,15 +448,21 @@ func (r Runner) ConfigList(ctx context.Context) ([]KV, error) {
 }
 
 // Gitmodules reads the .gitmodules that commit records. found is false
-// when the commit has none; a tree that cannot be read (a partial clone's
-// missing object under Proof) is an error, not "none".
+// when the commit has none, or is not here (a dry run plans a commit it
+// did not fetch); a commit that is here but whose tree cannot be read (a
+// partial clone's missing object under Proof) is an error, not "none".
 func (r Runner) Gitmodules(ctx context.Context, commit string) (entries []KV, found bool, err error) {
-	ls, err := r.Run(ctx, newCmd("ls-tree", "-z", "--full-tree", commit, ".gitmodules"))
-	if err != nil {
+	_, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", commit+":.gitmodules"))
+	if status == 1 {
+		if _, here, err := r.Commit(ctx, commit); err != nil || !here {
+			return nil, false, err
+		}
+		ls, err := r.Run(ctx, newCmd("ls-tree", "-z", "--full-tree", commit, ".gitmodules"))
+		if err != nil || len(ls) == 0 {
+			return nil, false, err
+		}
+	} else if err != nil {
 		return nil, false, err
-	}
-	if len(ls) == 0 {
-		return nil, false, nil
 	}
 	out, err := r.Run(ctx, newCmd("config", "--null", "--list", "--blob="+commit+":.gitmodules"))
 	if err != nil {
