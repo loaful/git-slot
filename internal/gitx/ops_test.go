@@ -139,14 +139,15 @@ func TestRunnerOpsSquashOracle(t *testing.T) {
 		}
 		return sha
 	}
-	paths := func(from, to string) string {
+	pathsOf := func(from, to string, trees bool) string {
 		t.Helper()
-		ps, err := r.ChangedPaths(ctx(t), from, to)
+		ps, err := r.ChangedPaths(ctx(t), from, to, trees)
 		if err != nil {
-			t.Fatalf("ChangedPaths(%s, %s): %v", from, to, err)
+			t.Fatalf("ChangedPaths(%s, %s, %v): %v", from, to, trees, err)
 		}
 		return strings.Join(ps, ",")
 	}
+	paths := func(from, to string) string { t.Helper(); return pathsOf(from, to, false) }
 	base := commit("base", map[string]string{"f.txt": "a\n", "b.bin": "\x00\x01", "sp.txt": "value = \"x\"\n"})
 	git(t, env, repo, "switch", "-q", "-c", "feat")
 	commit("feat one", map[string]string{"f.txt": "a\nb\n"})
@@ -184,6 +185,23 @@ func TestRunnerOpsSquashOracle(t *testing.T) {
 		t.Fatalf("a mode change: %q", got)
 	}
 
+	// A file that became a directory: leaves alone name only the new file,
+	// trees name the path itself too; an unrelated changed directory is
+	// named at its own path, not at its siblings'.
+	git(t, env, repo, "switch", "-q", "-c", "gone", base)
+	git(t, env, repo, "rm", "-q", "f.txt")
+	gone := commit("drop f.txt", nil)
+	if err := os.MkdirAll(filepath.Join(repo, "f.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	asDir := commit("f.txt is a directory", map[string]string{"f.txt/child": "c\n"})
+	if got := paths(gone, asDir); got != "f.txt/child" {
+		t.Fatalf("leaves only: %q", got)
+	}
+	if got := pathsOf(gone, asDir, true); got != "f.txt,f.txt/child" {
+		t.Fatalf("with trees: %q", got)
+	}
+
 	// Criss-cross merges leave two best common ancestors.
 	git(t, env, repo, "switch", "-q", "-c", "x1", base)
 	x1 := commit("x1", map[string]string{"x1.txt": "1\n"})
@@ -205,7 +223,7 @@ func TestRunnerOpsSquashOracle(t *testing.T) {
 	if none, _, err := r.Unpushed(ctx(t), base, squashed); err != nil || len(none) != 0 {
 		t.Fatalf("Unpushed(base, also main) = %v %v", none, err)
 	}
-	if _, err := r.ChangedPaths(ctx(t), base, strings.Repeat("e", 40)); envelopeCode(err) != "git_failed" {
+	if _, err := r.ChangedPaths(ctx(t), base, strings.Repeat("e", 40), false); envelopeCode(err) != "git_failed" {
 		t.Fatalf("an unknown commit: %v", err)
 	}
 }

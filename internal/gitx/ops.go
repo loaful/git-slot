@@ -224,11 +224,17 @@ func (r Runner) MergeBases(ctx context.Context, a, b string) ([]string, error) {
 
 // ChangedPaths lists every path whose tree entry differs between commits
 // from and to: its mode, its object id (a gitlink's commit included), or
-// its presence. It recurses into trees and detects no renames. diff-tree is
+// its presence. It recurses into trees and detects no renames; with trees,
+// a tree that differs is listed at its own path too (so a file in one
+// commit and a directory in the other differ at that path). diff-tree is
 // plumbing and compares object ids alone, so no diff config, attribute,
 // textconv, or merge driver is read, and nothing is written.
-func (r Runner) ChangedPaths(ctx context.Context, from, to string) ([]string, error) {
-	out, err := r.Run(ctx, newCmd("diff-tree", "-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", from, to))
+func (r Runner) ChangedPaths(ctx context.Context, from, to string, trees bool) ([]string, error) {
+	args := []string{"-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", from, to}
+	if trees {
+		args = append([]string{"-r", "-t"}, args[1:]...)
+	}
+	out, err := r.Run(ctx, newCmd("diff-tree", args...))
 	if err != nil {
 		return nil, err
 	}

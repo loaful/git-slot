@@ -514,7 +514,8 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 		if m.unresolved != "" {
 			also = ""
 		}
-		commits, truncated, err := m.git.Unpushed(ctx, m.tip, also)
+		proof := m.git.Proof()
+		commits, truncated, err := proof.Unpushed(ctx, m.tip, also)
 		if err != nil {
 			return plan, nil, err
 		}
@@ -523,7 +524,7 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 		case len(commits) == 0:
 			pm.Delivered = DeliveredReachable
 		case also != "":
-			exact, err := exactDelivered(ctx, m.git, also, m.tip)
+			exact, err := exactDelivered(ctx, proof, also, m.tip)
 			if err != nil {
 				return plan, nil, err
 			}
@@ -586,7 +587,8 @@ func (m *parkMember) operation(st Attached) Op {
 }
 
 // exactDelivered reports whether target holds tip's work exactly although
-// not its commits: tip and target have one merge base (several, or none,
+// not its commits (g is a Proof runner: original objects only, nothing
+// fetched): tip and target have one merge base (several, or none,
 // is ambiguous and kept), tip's net change since it is not empty (an empty
 // or self-reverted branch proves nothing), and every path that change
 // touches has the identical entry in target. It compares tree entries by
@@ -598,11 +600,13 @@ func exactDelivered(ctx context.Context, g gitx.Runner, target, tip string) (boo
 	if err != nil || len(bases) != 1 {
 		return false, err
 	}
-	changed, err := g.ChangedPaths(ctx, bases[0], tip)
+	changed, err := g.ChangedPaths(ctx, bases[0], tip, false)
 	if err != nil || len(changed) == 0 {
 		return false, err
 	}
-	differ, err := g.ChangedPaths(ctx, tip, target)
+	// With trees: a path the branch changed that target holds as a tree
+	// differs, while a changed sibling elsewhere in target does not.
+	differ, err := g.ChangedPaths(ctx, tip, target, true)
 	if err != nil {
 		return false, err
 	}
