@@ -302,3 +302,47 @@ func TestSquashSubmoduleReplacedReleaseCommitIsRefused(t *testing.T) {
 		t.Fatalf("a refused park changed the slot:\n%s", got)
 	}
 }
+
+// TestSquashSubmoduleShownGitlinksFetchNothing: a local replace ref points
+// origin's main at a commit whose tree a partial clone lacks. Checking
+// that the checkout would show what park proved reads that view too, and
+// fetches nothing for it, not even for --dry-run.
+func TestSquashSubmoduleShownGitlinksFetchNothing(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.origin, "config", "uploadpack.allowFilter", "true")
+	w.git(w.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+	if err := os.RemoveAll(w.repo); err != nil {
+		t.Fatal(err)
+	}
+	w.git(w.root, "clone", "-q", "--filter=tree:0", "file://"+w.origin, w.repo)
+	w.git(w.repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+	data(t, w.do("assign", "feat"))
+	w.commitFiles(w.slot(1), "parent work", map[string]string{"p.txt": "p\n"})
+	other := filepath.Join(w.root, "other")
+	w.git(w.root, "clone", "-q", w.origin, other)
+	w.git(other, "switch", "-q", "-c", "side")
+	w.commitFiles(other, "side", map[string]string{"s.txt": "s\n"})
+	w.git(other, "push", "-q", "origin", "side")
+	w.git(w.repo, "fetch", "-q", "--no-recurse-submodules", "origin")
+	side := w.git(w.repo, "rev-parse", "origin/side")
+	tree := w.git(other, "rev-parse", "HEAD^{tree}")
+	missing := func() bool {
+		cmd := exec.Command("git", "-C", w.repo, "cat-file", "-e", tree)
+		cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		return cmd.Run() != nil
+	}
+	w.git(w.repo, "replace", w.git(w.repo, "rev-parse", "origin/main"), side)
+	if !missing() {
+		t.Fatal("fixture: the partial clone must lack the replacement's tree")
+	}
+	before := w.snapshot(1, w.slot(1))
+	if r := w.do("park", "feat", "--dry-run"); r.code == 0 {
+		t.Fatalf("a dry run planned on a view it could not read: %s", r.out)
+	}
+	if !missing() {
+		t.Fatal("the dry run fetched the replacement's tree")
+	}
+	if got := w.snapshot(1, w.slot(1)); got != before {
+		t.Fatalf("the dry run changed the slot:\n%s", got)
+	}
+}

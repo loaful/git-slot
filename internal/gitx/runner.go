@@ -25,6 +25,9 @@ type Runner struct {
 	gitDir bool
 	// proof: reads that prove delivery see only the original objects.
 	proof bool
+	// noFetch: a partial clone's missing object fails instead of being
+	// fetched (implied by proof).
+	noFetch bool
 }
 
 // dropped are variables that would redirect git away from Dir or override
@@ -65,13 +68,21 @@ func (r Runner) environ() []string {
 	}
 	if r.proof {
 		// Replace refs and grafts substitute local objects and ancestry for
-		// what origin holds, and a partial clone would fetch (write) what
-		// it lacks; a proof reads neither and fails on a missing object.
-		// exec keeps the last value of a repeated key.
-		out = append(out, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull, "GIT_NO_LAZY_FETCH=1")
+		// what origin holds; a proof reads neither. exec keeps the last
+		// value of a repeated key.
+		out = append(out, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull)
+	}
+	if r.proof || r.noFetch {
+		// A partial clone would fetch (write) what it lacks.
+		out = append(out, "GIT_NO_LAZY_FETCH=1")
 	}
 	return out
 }
+
+// NoFetch returns a Runner that reads git's ordinary view of objects
+// (replace refs included) but fails on a partial clone's missing object
+// instead of fetching it.
+func (r Runner) NoFetch() Runner { r.noFetch = true; return r }
 
 // Proof returns a Runner whose reads prove delivery: no replace refs, no
 // grafts, and no lazy fetch of a partial clone's missing objects.
