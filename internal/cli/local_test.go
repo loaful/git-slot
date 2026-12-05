@@ -175,11 +175,12 @@ func TestSubmoduleParkLocalReleasesAtSlot0Gitlinks(t *testing.T) {
 	}
 }
 
-// TestPlainVersionPublishesLocalRelease: callers detect the feature.
+// TestPlainVersionPublishesLocalRelease: callers detect the features
+// slices 2 and 3 add.
 func TestPlainVersionPublishesLocalRelease(t *testing.T) {
 	w := newRepoWorld(t)
 	caps := fmt.Sprint(data(t, w.do("version"))["capabilities"])
-	if !strings.Contains(caps, "local_release") {
+	if caps != "[lease_fence exclusive_assign committed_phase exact_delivery local_release]" {
 		t.Fatalf("capabilities: %s", caps)
 	}
 }

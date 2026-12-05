@@ -72,7 +72,7 @@ Each time `assign` attaches a free or new slot it mints a 128-bit `lease` for th
 
 `assign <branch> --new-branch` creates the branch or refuses `branch_exists` (exit 5, nothing changed) when a local branch, origin's namesake, or a worktree holding it exists. It checks before any slot, checkout, mark, or hook, and again under the locks.
 
-`assign` reports `data.attached` and `park` reports `data.released`, each true only once the slot's mark is committed. Any error after the slot changed (exit 1, 5, or 7) still returns `data`, so a caller can tell whether the slot is held. `version --json` lists `capabilities` (`lease_fence`, `exclusive_assign`, `committed_phase`, `local_release`); gate on those, not on the version string.
+`assign` reports `data.attached` and `park` reports `data.released`, each true only once the slot's mark is committed. Any error after the slot changed (exit 1, 5, or 7) still returns `data`, so a caller can tell whether the slot is held. `version --json` lists `capabilities` (`lease_fence`, `exclusive_assign`, `committed_phase`, `exact_delivery`, `local_release`); gate on those, not on the version string.
 
 ### Branch selection and submodules
 

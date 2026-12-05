@@ -363,7 +363,7 @@ func (sm *sub) inSeedRefs(ctx context.Context, commit string) (bool, error) {
 	if !isGitDir(sm.seed) {
 		return false, nil
 	}
-	g := sm.git.InGitDir(sm.seed)
+	g := sm.git.InGitDir(sm.seed).Proof()
 	if _, found, err := g.Commit(ctx, commit); err != nil || !found {
 		return false, err
 	}

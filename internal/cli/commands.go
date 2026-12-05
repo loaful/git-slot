@@ -94,9 +94,11 @@ type VersionInfo struct {
 //   - exclusive_assign: assign --new-branch refuses branch_exists.
 //   - committed_phase: assign's data.attached and park's data.released
 //     say whether the mark was committed, on errors too.
+//   - exact_delivery: park counts unpushed work as squash-delivered only
+//     on exact tree-entry evidence at the release commit.
 //   - local_release: with no origin remote, park releases onto slot 0's
 //     attached branch and keeps branch refs.
-var capabilities = []string{"lease_fence", "exclusive_assign", "committed_phase", "local_release"}
+var capabilities = []string{"lease_fence", "exclusive_assign", "committed_phase", "exact_delivery", "local_release"}
 
 func runVersion(*registry.Env, registry.Input) (registry.Result, error) {
 	info := VersionInfo{Name: registry.Program, Version: version, Go: runtime.Version(), EnvelopeVersion: envelope.Version,
