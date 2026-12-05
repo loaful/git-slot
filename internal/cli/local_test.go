@@ -184,3 +184,84 @@ func TestPlainVersionPublishesLocalRelease(t *testing.T) {
 		t.Fatalf("capabilities: %s", caps)
 	}
 }
+
+// TestParkLocalStaleTrackingRefProvesNothing: origin's config is gone but
+// its tracking refs are left, one of them at feat's tip. With no origin,
+// only slot 0's branch counts: feat is not in it, so park keeps the slot.
+func TestParkLocalStaleTrackingRefProvesNothing(t *testing.T) {
+	w := newRepoWorld(t)
+	data(t, w.do("assign", "feat"))
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	w.git(w.slot(1), "push", "-q", "origin", "feat")
+	w.git(w.repo, "config", "--remove-section", "remote.origin")
+	if w.git(w.repo, "for-each-ref", "refs/remotes/origin/feat") == "" {
+		t.Fatal("fixture: the tracking ref must stay")
+	}
+	w.wantKept(t, "feat")
+}
+
+// TestSubmoduleParkLocalRequiresTheRecordedGitlink: libs/b's work is on
+// its own origin and the parent's topic is merged, but slot 0's main then
+// went back to an older libs/b. Released at that gitlink, libs/b's work
+// is not in it, so park keeps the slot.
+func TestSubmoduleParkLocalRequiresTheRecordedGitlink(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.repo, "config", "--remove-section", "remote.origin")
+	data(t, w.do("assign", "feat", "--from", "main"))
+	sub := filepath.Join(w.slot(1), "libs", "b")
+	old := w.git(sub, "rev-parse", "HEAD")
+	w.commitFiles(sub, "child work", map[string]string{"c.txt": "c\n"})
+	w.git(sub, "push", "-q", "origin", "feat")
+	w.git(w.slot(1), "add", "libs/b")
+	w.commit(w.slot(1), "record libs/b")
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	w.git(w.repo, "update-index", "--cacheinfo", "160000,"+old+",libs/b")
+	w.commit(w.repo, "libs/b back")
+	e := wantError(t, w.do("park", "feat"), 5, envelope.CodeUnpushedCommits)
+	if !strings.Contains(fmt.Sprint(e["details"]), "libs/b") {
+		t.Fatalf("unpushed_commits does not name libs/b: %v", e)
+	}
+	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" {
+		t.Fatalf("slot on %q", b)
+	}
+}
+
+// TestHookParkLocalBaseAncestryReadsOriginalObjects: slot 0's main moves
+// to a sibling that lacks the merge while park runs; a local replace ref
+// makes that sibling look like a descendant of it. The recheck reads the
+// original ancestry, so park switches the slot back.
+func TestHookParkLocalBaseAncestryReadsOriginalObjects(t *testing.T) {
+	w := newLocalWorld(t)
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	merged := w.git(w.repo, "rev-parse", "main")
+	w.git(w.repo, "switch", "-q", "-c", "sibling", "main^1")
+	sibling := w.commitFiles(w.repo, "sibling", map[string]string{"s.txt": "s\n"})
+	w.git(w.repo, "switch", "-q", "-c", "synthetic", merged)
+	synthetic := w.commitFiles(w.repo, "synthetic", map[string]string{"s.txt": "s\n"})
+	w.git(w.repo, "switch", "-q", "main")
+	w.git(w.repo, "replace", sibling, synthetic)
+	once := filepath.Join(w.root, "fired")
+	hook := filepath.Join(w.repo, ".git", "hooks", "post-checkout")
+	writeExact(t, hook, fmt.Sprintf("#!/bin/sh\n[ -e '%s' ] && exit 0\n: > '%s'\ngit update-ref refs/heads/main %s\n", once, once, sibling))
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, w.do("park", "feat"), 5, envelope.CodePlanChanged)
+	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" {
+		t.Fatalf("slot on %q, want feat", b)
+	}
+}
+
+// TestParkLocalIgnoresARemoteNamedDifferently: a remote named Origin is
+// not origin (remote names are case-sensitive), so park releases locally.
+func TestParkLocalIgnoresARemoteNamedDifferently(t *testing.T) {
+	w := newLocalWorld(t)
+	w.git(w.repo, "remote", "add", "Origin", w.origin)
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	res := data(t, w.do("park", "feat"))
+	if sp, _ := res["start_point"].(map[string]any); sp == nil || sp["source"] != "slot0" || res["released"] != true {
+		t.Fatalf("park with only Origin: %v", res)
+	}
+}

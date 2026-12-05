@@ -75,7 +75,7 @@ var forbidden = []string{
 	"merge-base O O", "merge-base --all HEAD main", "merge-base --all O O O", "merge-base HEAD main", "merge-base O O O", "merge-base --octopus O O",
 	"rev-list --max-count=21 O --not --remotes", "rev-list --max-count=21 O --not --remotes=upstream", "rev-list --max-count=21 O --not --remotes=*",
 	"rev-list --max-count=22 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin --all", "rev-list --max-count=21 O --not --remotes=origin HEAD",
-	"rev-list --max-count=21 O --remotes=origin", "rev-list O --not O", "rev-list O --not O O", "rev-list O O", "rev-list HEAD --not O", "rev-list O --not --remotes origin",
+	"rev-list --max-count=21 O --remotes=origin", "rev-list --max-count=21 O --not O O", "rev-list --max-count=21 HEAD", "rev-list --max-count=21 O --not HEAD", "rev-list --max-count=21 O O", "rev-list O --not O", "rev-list O --not O O", "rev-list O O", "rev-list HEAD --not O", "rev-list O --not --remotes origin",
 	"rev-list --max-count=1 O --not --branches --tags --remotes=origin",
 	"diff-tree -p O O", "diff-tree -p --full-index HEAD main", "diff-tree -p --full-index --output=/tmp/x O O", "diff-tree -p --full-index --ext-diff O O",
 	"diff-tree -p --full-index --textconv O O", "diff-tree --stdin -p", "diff-tree --stdin -p --full-index --binary", "diff-tree --stdin -p --full-index O",
@@ -172,7 +172,7 @@ var safeNeighbours = []string{
 	"clone --quiet --no-checkout --separate-git-dir=/x/modules/a git@host:a/b.git p",
 	// s4: park.
 	"merge-base --all O O",
-	"rev-list --max-count=21 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin O",
+	"rev-list --max-count=21 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin O", "rev-list --max-count=21 O --not O", "rev-list --max-count=21 O",
 	"diff-tree -r -z --no-renames --name-only --ignore-submodules=none O O",
 	"diff-tree -r -t -z --no-renames --name-only --ignore-submodules=none O O",
 	"switch --quiet --no-recurse-submodules --no-overwrite-ignore --detach O",

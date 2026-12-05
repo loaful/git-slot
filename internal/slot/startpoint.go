@@ -111,7 +111,9 @@ func (r *Repo) originConfigured(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	for _, kv := range kvs {
-		if strings.HasPrefix(strings.ToLower(kv.Key), "remote.origin.") {
+		// git prints section and variable in lowercase and keeps the
+		// subsection's case: a remote named Origin is not origin.
+		if strings.HasPrefix(kv.Key, "remote.origin.") {
 			return true, nil
 		}
 	}

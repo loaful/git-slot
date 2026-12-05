@@ -515,7 +515,16 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 			also = ""
 		}
 		proof := m.git.Proof()
-		commits, truncated, err := proof.Unpushed(ctx, m.tip, also)
+		var commits []string
+		var truncated bool
+		if plan.StartPoint.Source == SourceSlot0 {
+			// No origin: only the commit the member is released at keeps
+			// its work (a leftover tracking ref, or a submodule's own
+			// origin, proves nothing about that target).
+			commits, truncated, err = proof.Beyond(ctx, m.tip, orTarget(also, m.target))
+		} else {
+			commits, truncated, err = proof.Unpushed(ctx, m.tip, also)
+		}
 		if err != nil {
 			return plan, nil, err
 		}
@@ -677,9 +686,22 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		if !local {
 			return nil
 		}
+		// Slot 0's branch is read again after the slot is marked free, so
+		// a move before the mark is seen; on one, the mark is put back and
+		// every member switched back.
+		prev, _, err := readMark(s.adminDir)
+		if err != nil {
+			return err
+		}
+		if err := writeMark(s.adminDir, MarkFree); err != nil {
+			return err
+		}
 		moved := r.baseMoved(ctx, plan)
 		if moved == nil {
 			return nil
+		}
+		if err := writeMark(s.adminDir, prev); err != nil {
+			return changed(err)
 		}
 		return r.parentBack(ctx, parentM, moved)
 	})
@@ -690,9 +712,6 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		return nil, err
 	}
 	if local {
-		if err := writeMark(s.adminDir, MarkFree); err != nil {
-			return nil, changed(err)
-		}
 		return kept, nil
 	}
 	var failed []any
@@ -724,7 +743,7 @@ func (r *Repo) baseMoved(ctx context.Context, plan ParkPlan) error {
 	now, err := r.slot0Target(ctx)
 	if err == nil && now.Ref == plan.StartPoint.Ref {
 		var contains bool
-		if contains, err = r.git.IsAncestor(ctx, plan.StartPoint.SHA, now.SHA); err == nil && contains {
+		if contains, err = r.git.Proof().IsAncestor(ctx, plan.StartPoint.SHA, now.SHA); err == nil && contains {
 			return nil
 		}
 	}
@@ -737,6 +756,15 @@ func (r *Repo) baseMoved(ctx context.Context, plan ParkPlan) error {
 	return envelope.New(envelope.CodePlanChanged, "slot 0's %s no longer contains %s, where park was releasing %s; the slot was switched back", strings.TrimPrefix(plan.StartPoint.Ref, "refs/heads/"), short(plan.StartPoint.SHA), plan.SlotID).
 		WithHint("slot 0's branch moved back while park ran; check it, then park again").
 		WithDetails(d)
+}
+
+// orTarget is a member's proved release commit, else the one it would be
+// released at.
+func orTarget(proved, target string) string {
+	if proved != "" {
+		return proved
+	}
+	return target
 }
 
 // parentBack returns the parent to where it was before park detached it,
