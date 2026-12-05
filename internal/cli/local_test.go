@@ -354,3 +354,53 @@ func TestHookParkLocalRollbackKeepsAnAbsentLock(t *testing.T) {
 		t.Fatalf("slot on %q", b)
 	}
 }
+
+// TestHookSubmoduleParkLocalRecoveryNamesEveryMember: after park detaches
+// the parent, both the parent's admin dir and libs/b's store turn
+// read-only, so neither switches back. next_action names both, and
+// running it once the dirs are writable puts every member back on feat.
+func TestHookSubmoduleParkLocalRecoveryNamesEveryMember(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.repo, "config", "--remove-section", "remote.origin")
+	data(t, w.do("assign", "feat", "--from", "main"))
+	lease := w.mark(1)
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	admin := filepath.Join(w.repo, ".git", "worktrees", "slot-01")
+	sub := filepath.Join(w.slot(1), "libs", "b")
+	store := w.git(sub, "rev-parse", "--absolute-git-dir")
+	t.Cleanup(func() { _ = os.Chmod(admin, 0o755); _ = os.Chmod(store, 0o755) })
+	once := filepath.Join(w.root, "fired")
+	hook := filepath.Join(w.repo, ".git", "hooks", "post-checkout")
+	writeExact(t, hook, fmt.Sprintf("#!/bin/sh\n[ -e '%s' ] && exit 0\n: > '%s'\nchmod a-w '%s' '%s'\n", once, once, admin, store))
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := w.do("park", "feat")
+	e := wantError(t, r, 1, envelope.CodeRollbackIncomplete)
+	if m := envelopeOf(t, r); m["changed"] != true {
+		t.Fatalf("changed: %v", m)
+	}
+	next, _ := e["next_action"].(string)
+	if !strings.Contains(next, "-C "+w.slot(1)+" switch --no-guess feat") || !strings.Contains(next, "-C "+sub+" switch --no-guess feat") {
+		t.Fatalf("next_action does not finish both members: %q", next)
+	}
+	for _, d := range []string{admin, store} {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("/bin/sh", "-c", next)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("next_action: %v\n%s", err, out)
+	}
+	for _, d := range []string{w.slot(1), sub} {
+		if b := w.git(d, "branch", "--show-current"); b != "feat" {
+			t.Fatalf("%s on %q after recovery", d, b)
+		}
+	}
+	if w.mark(1) != lease {
+		t.Fatalf("mark %q, want %q", w.mark(1), lease)
+	}
+}

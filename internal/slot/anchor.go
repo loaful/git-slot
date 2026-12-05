@@ -480,6 +480,16 @@ func (r *Repo) rollback(ctx context.Context, done []*step, cause error) error {
 	if len(recover) == 0 {
 		return cause
 	}
+	// A cause that is itself an unfinished put-back (the parent step's)
+	// keeps its commands first, so next_action finishes every member.
+	if e := envelope.As(cause); e.Code == envelope.CodeRollbackIncomplete {
+		if d, ok := e.Details.(map[string]any); ok {
+			before, _ := d["recover"].([]string)
+			was, _ := d["failed"].([]any)
+			recover = append(append([]string{}, before...), recover...)
+			failures = append(append([]any{}, was...), failures...)
+		}
+	}
 	next := recover[0]
 	for _, c := range recover[1:] {
 		next += " && " + c
