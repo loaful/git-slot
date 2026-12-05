@@ -15,10 +15,13 @@ type Row struct {
 	Branch string `json:"branch"`
 	Head   string `json:"head"`
 	// Op is the git operation in progress, "" for none.
-	Op             Op        `json:"op"`
-	DetachedByUser bool      `json:"detached_by_user"`
-	Path           string    `json:"path"`
-	Problems       []Problem `json:"problems"`
+	Op             Op   `json:"op"`
+	DetachedByUser bool `json:"detached_by_user"`
+	// Lease names the slot's occupancy, from its mark: "" for a free or
+	// busy slot and for a mark without one (a legacy mark).
+	Lease    string    `json:"lease"`
+	Path     string    `json:"path"`
+	Problems []Problem `json:"problems"`
 	// Submodules lists the initialized submodules that differ from the
 	// baseline, the commit their container records (the gitlink): HEAD
 	// elsewhere, or changes. One at its gitlink and clean is not listed,
@@ -60,7 +63,7 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 	}
 	rows := make([]Row, 0, len(p.slots))
 	for _, s := range p.slots {
-		st, err := r.stateOf(ctx, s)
+		s, st, err := r.rowState(ctx, s)
 		if err != nil {
 			return nil, err
 		}
@@ -70,12 +73,12 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 			row.Head = v.Head
 			row.Problems = append(row.Problems, v.Orphans...)
 		case Attached:
-			row.Branch, row.Head, row.Op, row.DetachedByUser = v.Branch, v.Head, v.Op, v.DetachedByUser
+			row.Branch, row.Head, row.Op, row.DetachedByUser, row.Lease = v.Branch, v.Head, v.Op, v.DetachedByUser, v.Lease
 			if row.Submodules, err = r.drift(ctx, s); err != nil {
 				return nil, err
 			}
 		case Broken:
-			row.Branch, row.Head, row.Problems = v.Branch, v.Head, v.Problems
+			row.Branch, row.Head, row.Problems, row.Lease = v.Branch, v.Head, v.Problems, v.Lease
 		}
 		if withChanges && readable(s, st) {
 			paths, err := r.git.In(s.Path).Changes(ctx)
@@ -93,6 +96,62 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// rowAttempts bounds how often List rereads a slot that changed while it
+// was read before it reports the slot busy.
+const rowAttempts = 3
+
+// rowState derives s's state for ls without taking its lock (so ls never
+// makes an assign skip a free slot). The scan s came from and the mark are
+// read again after inspecting it; when either changed, another process
+// parked or assigned the slot meanwhile and the state could pair one
+// occupancy's branch with another's lease, so the slot is read again.
+// A lease is random and a new occupancy always mints one, so an unchanged
+// mark means one occupancy throughout, and an unchanged registration means
+// the branch and head the state reports are that occupancy's.
+func (r *Repo) rowState(ctx context.Context, s Slot) (Slot, State, error) {
+	for attempt := 1; ; attempt++ {
+		before, _, err := readMark(s.adminDir)
+		if err != nil {
+			return s, nil, err
+		}
+		st, err := r.stateOf(ctx, s)
+		if err != nil {
+			return s, nil, err
+		}
+		if _, busy := st.(Busy); busy {
+			return s, st, nil
+		}
+		p, err := r.scan(ctx)
+		if err != nil {
+			return s, nil, err
+		}
+		now, ok := p.find(s.N)
+		if !ok {
+			// Removed meanwhile: report it as it was read.
+			return s, st, nil
+		}
+		after, _, err := readMark(now.adminDir)
+		if err != nil {
+			return s, nil, err
+		}
+		if sameRegistration(s, now) && before == after {
+			return s, st, nil
+		}
+		if attempt == rowAttempts {
+			return now, Busy{}, nil
+		}
+		s = now
+	}
+}
+
+// sameRegistration: git registers both reads of a slot alike (or neither).
+func sameRegistration(a, b Slot) bool {
+	if a.wt == nil || b.wt == nil {
+		return a.wt == nil && b.wt == nil && a.adminDir == b.adminDir
+	}
+	return a.adminDir == b.adminDir && a.wt.Head == b.wt.Head && a.wt.Branch == b.wt.Branch && a.wt.Prunable == b.wt.Prunable
 }
 
 // drift lists s's initialized active submodules that differ from their

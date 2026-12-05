@@ -2,6 +2,8 @@ package slot
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -52,6 +54,9 @@ type Attached struct {
 	// DetachedByUser: HEAD is detached but the mark says attached, so the
 	// slot is still somebody's (spec 2.1 tier 3).
 	DetachedByUser bool
+	// Lease names the occupancy, read from the mark; "" when the mark
+	// carries none (a legacy mark, or a crash before assign wrote it).
+	Lease string
 }
 
 // Broken: none of the above; each Problem says what and how to fix it.
@@ -59,6 +64,8 @@ type Broken struct {
 	Branch   string
 	Head     string
 	Problems []Problem
+	// Lease is the mark's lease, as in Attached.
+	Lease string
 }
 
 func (Busy) Kind() Kind     { return KindBusy }
@@ -120,10 +127,40 @@ type Problem struct {
 }
 
 // The intent marks: the only reasons git-slot writes into a worktree lock.
+// An attached mark carries the occupancy's lease after a space
+// ("git-slot:attached lease=<32 hex>"); a legacy one has none.
 const (
 	MarkFree     = "git-slot:free"
 	MarkAttached = "git-slot:attached"
 )
+
+// leasePrefix introduces the lease inside an attached mark.
+const leasePrefix = " lease="
+
+// attachedMark is the attached mark that carries lease.
+func attachedMark(lease string) string { return MarkAttached + leasePrefix + lease }
+
+// parseMark splits a lock reason into its intent mark and lease. A reason
+// that is neither mark, or an attached mark whose lease is malformed, is
+// returned whole as a foreign mark with no lease.
+func parseMark(reason string) (mark, lease string) {
+	if l, ok := strings.CutPrefix(reason, MarkAttached+leasePrefix); ok {
+		if sanitize.Check(sanitize.Lease, l) == "" {
+			return MarkAttached, l
+		}
+		return reason, ""
+	}
+	return reason, ""
+}
+
+// newLease mints the lease of a new occupancy: 128 random bits in hex.
+func newLease() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "mint a lease: %v", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 // member is one repository checked out in a slot: the parent, and one per
 // initialized active submodule. Each member reports its own violations,
@@ -233,8 +270,16 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 		}}}, nil
 	}
 	head := s.wt.Head
+	// The mark is read on every tier, so a slot that holds a branch reports
+	// the lease of its own occupancy, never a predecessor's: assign writes
+	// the lease only after the switch, and park frees the mark last.
+	reason, locked, err := readMark(s.adminDir)
+	if err != nil {
+		return nil, err
+	}
+	mark, lease := parseMark(reason)
 	if _, err := os.Stat(s.Path); s.wt.Prunable || errors.Is(err, os.ErrNotExist) {
-		return Broken{Head: head, Problems: []Problem{{
+		return Broken{Head: head, Lease: lease, Problems: []Problem{{
 			Code: ProblemMissing, Member: ".",
 			Message:    "git registers " + s.Path + " but the directory is gone",
 			NextAction: sanitize.Command("git", "-C", main, "worktree", "unlock", s.Path) + " && " + sanitize.Command("git", "-C", main, "worktree", "prune"),
@@ -264,18 +309,14 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 			problems = append(problems, ps...)
 		}
 		if len(problems) > 0 {
-			return Broken{Branch: branch, Head: head, Problems: problems}, nil
+			return Broken{Branch: branch, Head: head, Problems: problems, Lease: lease}, nil
 		}
-		return Attached{Branch: branch, Head: head, Op: op}, nil
+		return Attached{Branch: branch, Head: head, Op: op, Lease: lease}, nil
 	}
 
 	// Tier 3: detached; the intent mark decides.
-	mark, locked, err := readMark(s.adminDir)
-	if err != nil {
-		return nil, err
-	}
 	if locked && mark == MarkAttached {
-		return Attached{Head: head, Op: op, DetachedByUser: true}, nil
+		return Attached{Head: head, Op: op, DetachedByUser: true, Lease: lease}, nil
 	}
 	var problems []Problem
 	switch {
@@ -316,7 +357,7 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 		}
 	}
 	if len(problems) > len(orphans) {
-		return Broken{Head: head, Problems: problems}, nil
+		return Broken{Head: head, Problems: problems, Lease: lease}, nil
 	}
 	return Free{Head: head, Orphans: orphans}, nil
 }

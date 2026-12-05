@@ -128,8 +128,8 @@ func TestPlainLifecycle(t *testing.T) {
 	if up := w.git(w.repo, "branch", "--list", "--format=%(upstream)", "feat"); up != "" {
 		t.Fatalf("new branch tracks %q; I1 wants no upstream", up)
 	}
-	if m := w.mark(1); m != "git-slot:attached\n" {
-		t.Fatalf("mark = %q", m)
+	if l, _ := first["lease"].(string); len(l) != 32 || first["attached"] != true || w.mark(1) != "git-slot:attached lease="+l+"\n" {
+		t.Fatalf("mark = %q, assign attached %v lease %v", w.mark(1), first["attached"], first["lease"])
 	}
 
 	again := data(t, w.do("assign", "feat"))
@@ -464,6 +464,7 @@ func TestLockConcurrentAssignsOfOneBranchLeaveOneHolder(t *testing.T) {
 func TestDetachedByUserSlotIsNotReassigned(t *testing.T) {
 	w := newRepoWorld(t)
 	data(t, w.do("assign", "a"))
+	held := w.mark(1)
 	w.commit(w.slot(1), "work on a")
 	w.git(w.slot(1), "checkout", "-q", "--detach", "HEAD~1")
 	row := rows(t, w.do("ls"))[0]
@@ -476,8 +477,8 @@ func TestDetachedByUserSlotIsNotReassigned(t *testing.T) {
 	}
 	wantError(t, w.do("assign", "c", "--slot", "1"), 5, envelope.CodeSlotNotFree)
 	wantError(t, w.do("remove", "1", "--confirm", "1"), 5, envelope.CodeSlotNotFree)
-	if m := w.mark(1); m != "git-slot:attached\n" {
-		t.Fatalf("mark changed to %q", m)
+	if m := w.mark(1); m != held {
+		t.Fatalf("mark changed from %q to %q", held, m)
 	}
 }
 
@@ -557,23 +558,24 @@ func TestPlainIdempotentAssignRepairsMarkAndUpstream(t *testing.T) {
 		t.Fatalf("branch tracking origin/main: %v", row)
 	}
 	m := wantOK(t, w.do("assign", "a"))
-	if d := m["data"].(map[string]any); d["changed"] != false || d["slot"] != float64(1) {
+	d := m["data"].(map[string]any)
+	if d["changed"] != false || d["slot"] != float64(1) || d["attached"] != true {
 		t.Fatalf("repairing assign: %v", d)
 	}
 	if ws := fmt.Sprint(m["warnings"]); !strings.Contains(ws, "git-slot:attached") || !strings.Contains(ws, "upstream") {
 		t.Fatalf("repair warnings: %v", ws)
 	}
-	if up := w.git(w.repo, "branch", "--list", "--format=%(upstream)", "a"); up != "" || w.mark(1) != "git-slot:attached\n" {
-		t.Fatalf("after repair: upstream %q, mark %q", up, w.mark(1))
+	if up := w.git(w.repo, "branch", "--list", "--format=%(upstream)", "a"); up != "" || w.mark(1) != "git-slot:attached lease="+d["lease"].(string)+"\n" {
+		t.Fatalf("after repair: upstream %q, mark %q, lease %v", up, w.mark(1), d["lease"])
 	}
 	if row := rows(t, w.do("ls"))[0]; row["state"] != "attached" {
 		t.Fatalf("after repair: %v", row)
 	}
 	// An unlocked attached slot gets its lock back.
 	w.git(w.repo, "worktree", "unlock", w.slot(1))
-	data(t, w.do("assign", "a"))
-	if m := w.mark(1); m != "git-slot:attached\n" {
-		t.Fatalf("relock: mark %q", m)
+	relocked := data(t, w.do("assign", "a"))
+	if m := w.mark(1); m != "git-slot:attached lease="+relocked["lease"].(string)+"\n" {
+		t.Fatalf("relock: mark %q, lease %v", m, relocked["lease"])
 	}
 }
 

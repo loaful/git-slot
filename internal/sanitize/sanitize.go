@@ -26,6 +26,8 @@ const (
 	Path Kind = "path"
 	// Digest is a lowercase hex SHA-256.
 	Digest Kind = "digest"
+	// Lease is a slot occupancy's lease, as assign returns it.
+	Lease Kind = "lease"
 	// Name is a command id such as "skill.install".
 	Name Kind = "name"
 	// Fields is a comma-separated list of lowercase field names (--fields).
@@ -40,13 +42,14 @@ var descriptions = map[Kind]string{
 	Rev:    "a branch, tag, or SHA with optional ~N, ^N, @{N}; no '..' ranges, no ':' paths",
 	Path:   "a filesystem path; no control, bidi, or zero-width characters, no leading '-'",
 	Digest: "64 lowercase hex characters (SHA-256)",
+	Lease:  "32 lowercase hex characters: the lease assign returned for the slot's occupancy",
 	Name:   "a command id: lowercase words joined by '.', e.g. skill.install",
 	Fields: "1 to 32 lowercase field names [a-z][a-z0-9_]* joined by ',', at most 256 bytes",
 	Target: "a slot (0, N, slot-N) or, failing that, a branch name",
 }
 
 // Kinds lists every kind in a stable order.
-func Kinds() []Kind { return []Kind{Branch, Slot, Rev, Path, Digest, Name, Fields, Target} }
+func Kinds() []Kind { return []Kind{Branch, Slot, Rev, Path, Digest, Lease, Name, Fields, Target} }
 
 // Describe says what the kind accepts.
 func (k Kind) Describe() string { return descriptions[k] }
@@ -56,6 +59,7 @@ var (
 	slotRe   = regexp.MustCompile(`^(?:[0-9]+|slot-[0-9]+)$`)
 	revRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+~^@{}-]*$`)
 	digestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	leaseRe  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$`)
 	fieldsRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*){0,31}$`)
 )
@@ -127,6 +131,8 @@ func Check(k Kind, v string) string {
 		return ""
 	case Digest:
 		return match(digestRe, v, k)
+	case Lease:
+		return match(leaseRe, v, k)
 	case Name:
 		return match(nameRe, v, k)
 	}

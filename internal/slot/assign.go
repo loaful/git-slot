@@ -17,8 +17,11 @@ type AssignRequest struct {
 	// From is --from; "" means origin's default branch.
 	From string
 	// Slot is --slot; nil means any.
-	Slot   *int
-	DryRun bool
+	Slot *int
+	// NewBranch is --new-branch: refuse branch_exists, before any write,
+	// when Branch already exists locally, at origin, or in a worktree.
+	NewBranch bool
+	DryRun    bool
 	// Wait bounds each lock wait: pool.lock, and the slot assign must have.
 	Wait time.Duration
 	// MaxSlots caps the pool; 0 means no cap.
@@ -59,11 +62,21 @@ type AssignPlan struct {
 	SubmodulesUninitialized []string `json:"submodules_uninitialized"`
 }
 
-// AssignResult is assign's data: the plan and what came of it.
+// AssignResult is assign's data: the plan and what came of it. An error
+// after the slot changed still returns it, so a caller can tell from
+// Attached whether the slot is theirs.
 type AssignResult struct {
 	AssignPlan
 	Changed bool `json:"changed"`
 	DryRun  bool `json:"dry_run"`
+	// Attached: the slot's mark says attached, so the slot holds the
+	// branch for this occupancy. A dry run and an error before the mark
+	// was written report false.
+	Attached bool `json:"attached"`
+	// Lease names this occupancy: minted when assign attaches a slot, the
+	// same on every idempotent assign of it, "" for a legacy mark and in a
+	// dry run. park --lease releases exactly this occupancy.
+	Lease string `json:"lease"`
 	// NextAction accompanies the no_active_submodules warning.
 	NextAction string `json:"next_action,omitempty"`
 }
@@ -99,6 +112,16 @@ type choice struct {
 func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []string, error) {
 	if req.Slot != nil && *req.Slot == 0 {
 		return AssignResult{}, nil, mainWorktree(r.Main)
+	}
+	if req.NewBranch {
+		// Asked before any lock, slot, or hook: origin may be slow.
+		p, err := r.scan(ctx)
+		if err != nil {
+			return AssignResult{}, nil, err
+		}
+		if err := r.exclusive(ctx, &p, req.Branch, true); err != nil {
+			return AssignResult{}, nil, err
+		}
 	}
 	deadline := time.Now().Add(req.Wait)
 	locks := r.lockPool(req.DryRun)
@@ -169,6 +192,13 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 	p, err := r.scan(ctx)
 	if err != nil {
 		return nil, choice{}, err
+	}
+	if req.NewBranch {
+		// Again under pool.lock: holders and local branches (origin is
+		// asked again under the slot lock, before the first write).
+		if err := r.exclusive(ctx, &p, req.Branch, false); err != nil {
+			return nil, choice{}, err
+		}
 	}
 	if path, n, ok := p.holder(r, req.Branch); ok {
 		if n == 0 || (req.Slot != nil && *req.Slot != n) {
@@ -298,7 +328,23 @@ func (r *Repo) claimNew(cl *lock.Claimer, p pool, held []int, max int) (*lock.Sl
 // submodules the new commit adds.
 func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignResult, []string, error) {
 	b := req.Branch
-	t, warnings, err := r.branchTarget(ctx, req, !req.DryRun)
+	var t target
+	var warnings []string
+	var err error
+	if req.NewBranch {
+		// Decided before anything is fetched or written: the branch is new
+		// here and at origin, so it starts at the start point.
+		if err := r.exclusive(ctx, nil, b, true); err != nil {
+			return AssignResult{}, nil, err
+		}
+		// A worktree may have started b while origin was asked.
+		if err := r.unheld(ctx, b); err != nil {
+			return AssignResult{}, nil, err
+		}
+		t, warnings, err = r.newTarget(ctx, req.From, !req.DryRun)
+	} else {
+		t, warnings, err = r.branchTarget(ctx, req, !req.DryRun)
+	}
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
@@ -324,24 +370,27 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	}
 
 	s := c.slot
-	if c.fresh {
-		if err := r.git.AddLockedDetached(ctx, s.Path, res.Head, MarkFree); err != nil {
-			return AssignResult{}, nil, err
-		}
-		dirs, err := r.adminDirs()
-		if err != nil {
-			return AssignResult{}, nil, changed(err)
-		}
-		s.adminDir = dirs[s.Path]
-	}
 	// Until the parent switches, a failure leaves the slot free; it has
-	// changed only when it is new or materializing cloned something.
-	slotChanged := c.fresh
+	// changed only when it is new or materializing cloned something (or a
+	// failed rollback says so). A failure after a change returns the
+	// result, attached false.
+	slotChanged := false
 	fail := func(err error) (AssignResult, []string, error) {
-		if slotChanged {
-			err = changed(err)
+		if slotChanged || envelope.As(err).Changed {
+			return res, nil, changed(err)
 		}
 		return AssignResult{}, nil, err
+	}
+	if c.fresh {
+		if err := r.git.AddLockedDetached(ctx, s.Path, res.Head, MarkFree); err != nil {
+			return fail(err)
+		}
+		slotChanged = true
+		dirs, err := r.adminDirs()
+		if err != nil {
+			return fail(err)
+		}
+		s.adminDir = dirs[s.Path]
 	}
 	rep, err := r.materialize(ctx, s)
 	if rep != nil {
@@ -370,30 +419,44 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 			return err
 		}
 		var err error
+		if req.NewBranch {
+			// switch -c refuses an existing ref, not a worktree on an
+			// unborn b, so the holders are read once more first.
+			if err := r.unheld(ctx, b); err != nil {
+				return err
+			}
+		}
 		if t.local {
 			err = g.SwitchTo(ctx, b)
 		} else {
 			err = g.SwitchNew(ctx, b, res.Head)
 		}
 		if err != nil {
-			return r.explainSwitch(ctx, b, s.Path, !t.local, err)
+			return r.explainSwitch(ctx, b, s.Path, !t.local, req.NewBranch, err)
 		}
 		return nil
 	})
 	if err != nil {
 		return fail(err)
 	}
+	slotChanged = true
 	if t.local {
 		if _, err := r.stripDefaultUpstream(ctx, s.Path, b); err != nil {
-			return AssignResult{}, nil, changed(err)
+			return fail(err)
 		}
 	}
-	if err := writeMark(s.adminDir, MarkAttached); err != nil {
-		return AssignResult{}, nil, changed(err)
+	lease, err := newLease()
+	if err != nil {
+		return fail(err)
 	}
+	if err := writeMark(s.adminDir, attachedMark(lease)); err != nil {
+		return fail(err)
+	}
+	// Committed: from here on every result says attached, errors included.
+	res.Attached, res.Lease = true, lease
 	rows, rep, err := r.settle(ctx, s, b)
 	if err != nil {
-		return AssignResult{}, nil, changed(err)
+		return res, warnings, changed(err)
 	}
 	warnings = append(warnings, r.report(&res, rows, p.rows, rep)...)
 	return res, warnings, nil
@@ -420,32 +483,38 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 		}
 	}
 	var warnings []string
-	mark, locked, err := readMark(s.adminDir)
+	reason, locked, err := readMark(s.adminDir)
 	if err != nil {
 		return AssignResult{}, nil, err
 	}
-	switch {
-	case !locked:
-		err = r.git.LockWorktree(ctx, s.Path, MarkAttached)
-	case mark != MarkAttached:
-		err = writeMark(s.adminDir, MarkAttached)
-	}
-	if err != nil {
-		return AssignResult{}, nil, err
-	}
+	// The occupancy keeps its lease (a legacy mark keeps having none); a
+	// mark that does not say attached gets one minted with the repair.
+	mark, lease := parseMark(reason)
 	if !locked || mark != MarkAttached {
-		warnings = append(warnings, "repaired: worktree lock reason set to "+MarkAttached)
+		if lease, err = newLease(); err != nil {
+			return AssignResult{}, nil, err
+		}
+		if !locked {
+			err = r.git.LockWorktree(ctx, s.Path, attachedMark(lease))
+		} else {
+			err = writeMark(s.adminDir, attachedMark(lease))
+		}
+		if err != nil {
+			return AssignResult{}, nil, err
+		}
+		warnings = append(warnings, "repaired: worktree lock reason set to "+MarkAttached+" with a new lease")
 	}
+	res.Attached, res.Lease = true, lease
 	stripped, err := r.stripDefaultUpstream(ctx, s.Path, req.Branch)
 	if err != nil {
-		return AssignResult{}, nil, err
+		return res, nil, err
 	}
 	if stripped {
 		warnings = append(warnings, "repaired: removed the upstream of "+req.Branch+" (it tracked origin's default branch; invariant I1)")
 	}
 	rows, rep, err := r.settle(ctx, s, req.Branch)
 	if err != nil {
-		return AssignResult{}, nil, err
+		return res, nil, err
 	}
 	warnings = append(warnings, r.report(&res, rows, nil, rep)...)
 	return res, warnings, nil
@@ -594,6 +663,17 @@ func (r *Repo) created(ctx context.Context, s Slot, branch, head string) (Create
 		SubmodulesInitialized: init, SubmodulesUninitialized: uninit}, nil
 }
 
+// newTarget is where a branch --new-branch creates starts: --from, else
+// origin's default branch (fetch false: only asked, for a dry run).
+func (r *Repo) newTarget(ctx context.Context, from string, fetch bool) (target, []string, error) {
+	start, warnings, err := r.resolveStart(ctx, from, fetch)
+	if err != nil {
+		return target{}, nil, err
+	}
+	echo := start.Echo()
+	return target{sha: echo.SHA, echo: echo}, warnings, nil
+}
+
 // target is where the parent's branch b will point and where that came
 // from.
 type target struct {
@@ -714,14 +794,18 @@ func (r *Repo) stripDefaultUpstream(ctx context.Context, path, branch string) (b
 // explainSwitch turns git's refusal to check out a branch that a
 // concurrent assign took meanwhile (it now holds the branch, or created it
 // after our check) into resource_locked: a retry finds that slot and
-// returns it. Any other failure stays as git reported it.
-func (r *Repo) explainSwitch(ctx context.Context, branch, path string, created bool, err error) error {
+// returns it; under --new-branch (exclusive) it is branch_exists. Any
+// other failure stays as git reported it.
+func (r *Repo) explainSwitch(ctx context.Context, branch, path string, created, exclusive bool, err error) error {
 	p, scanErr := r.scan(ctx)
 	if scanErr != nil {
 		return err
 	}
-	_, exists, _ := r.git.Commit(ctx, "refs/heads/"+branch)
+	sha, exists, _ := r.git.Commit(ctx, "refs/heads/"+branch)
 	other, _, held := p.holder(r, branch)
+	if exclusive && ((held && other != path) || (created && exists)) {
+		return branchExists(branch, SourceBranch, other, sha)
+	}
 	if (held && other != path) || (created && exists) {
 		return envelope.New(envelope.CodeResourceLocked, "another git-slot process assigned branch %s while this one ran", branch).
 			WithHint("retry: the next assign returns the slot that holds it").
@@ -755,6 +839,64 @@ func (p pool) holder(r *Repo, branch string) (path string, n int, ok bool) {
 		return w.Path, 0, true
 	}
 	return "", 0, false
+}
+
+// exclusive refuses branch_exists when b is already somewhere: a worktree
+// that holds it (an unborn branch has no ref yet; p nil skips this), a
+// local branch, or, with ask, origin's namesake (asked with ls-remote,
+// never fetched; only when origin does not answer does the local
+// refs/remotes/origin/b stand in). It writes nothing.
+func (r *Repo) exclusive(ctx context.Context, p *pool, b string, ask bool) error {
+	if p != nil {
+		if path, _, ok := p.holder(r, b); ok {
+			sha, _, err := r.git.Commit(ctx, "refs/heads/"+b)
+			if err != nil {
+				return err
+			}
+			return branchExists(b, "holder", path, sha)
+		}
+	}
+	sha, found, err := r.git.Commit(ctx, "refs/heads/"+b)
+	if err != nil {
+		return err
+	}
+	if found {
+		return branchExists(b, SourceBranch, "", sha)
+	}
+	if !ask {
+		return nil
+	}
+	sha, found, _, err = originBranch(ctx, r.git, b, false)
+	if err != nil || !found {
+		return err
+	}
+	return branchExists(b, SourceOriginBranch, "", sha)
+}
+
+// unheld is exclusive's local half on a fresh scan: no worktree holds b
+// (born or unborn) and no local branch is named b.
+func (r *Repo) unheld(ctx context.Context, b string) error {
+	p, err := r.scan(ctx)
+	if err != nil {
+		return err
+	}
+	return r.exclusive(ctx, &p, b, false)
+}
+
+// branchExists is --new-branch's refusal. reason is branch (a local
+// branch), origin_branch (origin's namesake), or holder (a worktree holds
+// it; path says which).
+func branchExists(b, reason, path, sha string) error {
+	d := map[string]any{"branch": b, "reason": reason}
+	if path != "" {
+		d["path"] = path
+	}
+	if sha != "" {
+		d["sha"] = sha
+	}
+	return envelope.New(envelope.CodeBranchExists, "branch %s already exists (%s); --new-branch only creates a new one", b, reason).
+		WithHint("pick another branch name, or drop --new-branch to take the existing branch").
+		WithDetails(d)
 }
 
 func isLocked(err error) bool { return isCode(err, envelope.CodeResourceLocked) }

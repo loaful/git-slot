@@ -62,7 +62,17 @@ Setting `max_slots = K` caps pool creation at `K` slots. Once `K` slots exist an
 
 `git-slot` stores no slot database or JSON metadata file. On every call, `ls` derives each slot's state directly from git and slot locks: `busy`, `free`, `attached` (including a user-detached HEAD marked `detached_by_user: true`), or `broken` (with a `next_action` repair command per problem).
 
-Concurrency uses non-blocking `flock` locks in `<git-common-dir>/git-slot/locks`, acquired strictly in order `pool.lock` then `slot-NN.lock` and polled up to `--wait` (default `10s`) before returning retryable `resource_locked`. Dry runs open existing lock files read-only and create none. Each slot also holds git's worktree lock (`git-slot:free` or `git-slot:attached`), blocking external `git worktree remove` calls.
+Concurrency uses non-blocking `flock` locks in `<git-common-dir>/git-slot/locks`, acquired strictly in order `pool.lock` then `slot-NN.lock` and polled up to `--wait` (default `10s`) before returning retryable `resource_locked`. Dry runs open existing lock files read-only and create none. Each slot also holds git's worktree lock (`git-slot:free` or `git-slot:attached lease=<32 hex>`), blocking external `git worktree remove` calls.
+
+### Leases: release exactly what you acquired
+
+Each time `assign` attaches a free or new slot it mints a 128-bit `lease` for that occupancy and writes it into the attached mark. `assign` returns it in `data.lease` (with `data.attached: true`), every rerun for the same occupancy returns the same lease, and `ls` shows it (`--fields slot,state,lease`). The lease survives branch switches and a user-detached HEAD inside the slot, and ends when the slot is released; a reassignment, or a `remove` and recreate, always mints a new one. A dry run never mints one.
+
+`park <slot> --lease <lease>` compares the lease with the slot's mark under the slot lock before any fetch, hook, or write, and again after the `pre-park` hooks. A slot that was released, reassigned, recreated, or is free returns `lease_mismatch` (exit 5) with nothing changed and no `post-park` hook; a broken slot under the lease returns `slot_broken` (exit 5). Neither a slot id nor a branch name proves an occupancy: the same slot, path, and branch can be handed to a successor. A mark written before leases existed carries none and can only be parked without `--lease`.
+
+`assign <branch> --new-branch` creates the branch or refuses `branch_exists` (exit 5, nothing changed) when a local branch, origin's namesake, or a worktree holding it exists. It checks before any slot, checkout, mark, or hook, and again under the locks.
+
+`assign` reports `data.attached` and `park` reports `data.released`, each true only once the slot's mark is committed. Any error after the slot changed (exit 1, 5, or 7) still returns `data`, so a caller can tell whether the slot is held. `version --json` lists `capabilities` (`lease_fence`, `exclusive_assign`, `committed_phase`); gate on those, not on the version string.
 
 ### Branch selection and submodules
 
@@ -108,8 +118,8 @@ Run `git-slot schema` for the full offline command specification, or `git-slot <
 
 | Command | Summary | Example |
 | --- | --- | --- |
-| `assign <branch> [--from <rev>] [--slot <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd] [--no-hooks]` | Assign a branch to its existing slot (`changed: false`), the lowest `free` slot, or a new slot | `git-slot assign feat/login` |
-| `park <slot\|branch> [--discard] [--confirm <slot>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-hooks]` | Release a slot to `free` after delivery verification, or abandon it with `--discard --confirm <slot>` | `git-slot park feat/login` |
+| `assign <branch> [--from <rev>] [--slot <slot>] [--new-branch] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-cd] [--no-hooks]` | Assign a branch to its existing slot (`changed: false`), the lowest `free` slot, or a new slot; returns the occupancy's `lease` | `git-slot assign feat/login --new-branch` |
+| `park <slot\|branch> [--discard] [--confirm <slot>] [--lease <lease>] [--dry-run] [--wait <duration>] [--timeout <duration>] [--no-hooks]` | Release a slot to `free` after delivery verification, or abandon it with `--discard --confirm <slot>`; `--lease` releases only that occupancy | `git-slot park 3 --lease <lease>` |
 | `ls [--changes] [--fields <fields>] [--limit <n>]` | List slots (default limit 20) with derived state, branch, head, path, and problems | `git-slot ls --fields id,state,branch --json` |
 | `path <slot\|branch\|0>` | Print the directory of slot `0`, a slot (`3`, `slot-03`), or a branch | `cd "$(git-slot path 3 --pretty)"` |
 | `remove <slot> [--confirm <slot>] [--dry-run] [--no-hooks]` | Delete a `free` slot and its build caches after safety proofs (`--confirm <slot>` required unless `--dry-run`) | `git-slot remove 3 --confirm 3` |
@@ -121,7 +131,7 @@ Run `git-slot schema` for the full offline command specification, or `git-slot <
 | `schema [target]` | Print offline JSON schema for commands, flags, input kinds, and exit codes (`schema errors`, `schema skill.install`) | `git-slot schema errors` |
 | `skill show` (default for `skill`) | Print the embedded `SKILL.md` | `git-slot skill show --pretty` |
 | `skill install [--dir <path>] [--dry-run]` | Install `SKILL.md` to `<dir>/git-slot`, skills-switch catalog (`~/.agents/resources/skills/local/shared/git-slot`) if present, else `~/.agents/skills/git-slot` (plus `~/.claude/skills/git-slot` when present) | `git-slot skill install --dry-run` |
-| `version` | Print the build version | `git-slot version --json` |
+| `version` | Print the build version and, in JSON, the `capabilities` this build keeps | `git-slot version --json` |
 
 ### Global flags
 
@@ -268,7 +278,7 @@ Exit codes are fixed and never renumbered. Run `git-slot schema errors` for ever
 | 2 | `usage` | Bad arguments, invalid config, malformed or hostile input, missing TTY for `tui`, or missing or mismatched `--confirm` |
 | 3 | `auth` | `origin` refused authentication (`remote_auth`) |
 | 4 | `not_found` | Named slot, branch, directory, or digest does not exist |
-| 5 | `conflict` | Refusal or failed precondition (dirty, unpushed, pool full, locked, anchor conflict, `pre-*` rejection, `plan_changed`) |
+| 5 | `conflict` | Refusal or failed precondition (dirty, unpushed, pool full, locked, anchor conflict, `pre-*` rejection, `plan_changed`, `lease_mismatch`, `slot_broken`, `branch_exists`) |
 | 6 | `hook_unapproved` | Unapproved project hook blocked the command before any write |
 | 7 | `incomplete` | Target state reached, but a post-hook, submodule clone or heal, or CAS branch delete did not finish (`meta.complete: false`, `data` populated) |
 

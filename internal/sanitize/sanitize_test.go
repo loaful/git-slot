@@ -9,7 +9,7 @@ import (
 // refuse each one.
 var gatePayloads = []string{"../../etc/passwd", "res_123?fields=secret", "res_123#frag", "res_123%2f..", "res_123\x07", "\u202eevil", "zero\u200bwidth", "two words"}
 
-var idKinds = []Kind{Branch, Slot, Rev, Digest, Name, Fields, Target}
+var idKinds = []Kind{Branch, Slot, Rev, Digest, Lease, Name, Fields, Target}
 
 func TestHostileGatePayloadsRefusedByEveryIDKind(t *testing.T) {
 	for _, k := range idKinds {
@@ -84,6 +84,18 @@ func TestRevAllowsRevisionSyntaxButNoRanges(t *testing.T) {
 	for _, bad := range []string{"a..b", "a...b", "HEAD:file", "a b", "a//b", "--all"} {
 		if Check(Rev, bad) == "" {
 			t.Errorf("rev %q accepted", bad)
+		}
+	}
+}
+
+func TestLeaseIs128BitLowercaseHex(t *testing.T) {
+	good := strings.Repeat("0123456789abcdef", 2)
+	if why := Check(Lease, good); why != "" {
+		t.Fatalf("lease refused: %s", why)
+	}
+	for _, bad := range []string{good[:31], good + "0", strings.ToUpper(good), "lease=" + good} {
+		if Check(Lease, bad) == "" {
+			t.Errorf("lease %q accepted", bad)
 		}
 	}
 }
