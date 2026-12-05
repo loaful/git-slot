@@ -233,8 +233,10 @@ var rules = map[string]rule{
 		check: oneOf(exactly("--is-ancestor", argOID, argOID), exactly("--all", argOID, argOID)),
 	},
 	"diff-tree": {
-		long: flags("no-renames", "name-only", "ignore-submodules="), short: shorts("rz"), maxPos: 2,
-		check: exactly("-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", argOID, argOID),
+		long: flags("no-renames", "name-only", "ignore-submodules="), short: shorts("rtz"), maxPos: 2,
+		check: oneOf(
+			exactly("-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", argOID, argOID),
+			exactly("-r", "-t", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", argOID, argOID)),
 	},
 	"reset": {
 		long: flags("quiet"), maxPos: 0,

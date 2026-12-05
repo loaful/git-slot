@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -151,5 +152,83 @@ func TestSquashChangedAgainAfterTheSquashIsKept(t *testing.T) {
 	w.git(w.repo, "commit", "-q", "-m", "squash feat")
 	w.commitFiles(w.repo, "edit it again", map[string]string{"f.txt": "feature, edited\n"})
 	w.git(w.repo, "push", "-q", "origin", "main")
+	w.wantKept(t, "feat")
+}
+
+// TestSquashDeletedFileBecameDirectoryIsKept: the branch deleted file p;
+// origin's main holds a directory at p. A tree at p is not p's absence, so
+// park keeps the slot.
+func TestSquashDeletedFileBecameDirectoryIsKept(t *testing.T) {
+	w := newRepoWorld(t)
+	w.commitFiles(w.repo, "p is a file", map[string]string{"p": "file\n"})
+	w.git(w.repo, "push", "-q", "origin", "main")
+	data(t, w.do("assign", "feat"))
+	w.git(w.slot(1), "rm", "-q", "p")
+	w.commit(w.slot(1), "drop p")
+	w.git(w.repo, "rm", "-q", "p")
+	w.commitFiles(w.repo, "p is a directory", map[string]string{"p/child": "child\n"})
+	w.git(w.repo, "push", "-q", "origin", "main")
+	w.wantKept(t, "feat")
+}
+
+// TestSquashPartialCloneProofFetchesNothing: in a partial clone that lacks
+// the trees of origin's main, judging delivery fetches no object (not even
+// for --dry-run) and refuses instead of guessing; the slot is unchanged.
+func TestSquashPartialCloneProofFetchesNothing(t *testing.T) {
+	w := newRepoWorld(t)
+	w.git(w.origin, "config", "uploadpack.allowFilter", "true")
+	w.git(w.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+	if err := os.RemoveAll(w.repo); err != nil {
+		t.Fatal(err)
+	}
+	w.git(w.root, "clone", "-q", "--filter=tree:0", "file://"+w.origin, w.repo)
+	data(t, w.do("assign", "feat"))
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	other := filepath.Join(w.root, "other")
+	w.git(w.root, "clone", "-q", w.origin, other)
+	w.commitFiles(other, "advance", map[string]string{"g.txt": "g\n"})
+	w.git(other, "push", "-q", "origin", "main")
+	w.git(w.repo, "fetch", "-q", "origin")
+	tree := w.git(other, "rev-parse", "HEAD^{tree}")
+	missing := func() bool {
+		cmd := exec.Command("git", "-C", w.repo, "cat-file", "-e", tree)
+		cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		return cmd.Run() != nil
+	}
+	if !missing() {
+		t.Fatal("fixture: the partial clone must lack origin main's tree")
+	}
+	before := w.snapshot(1, w.slot(1))
+	for _, argv := range [][]string{{"park", "feat", "--dry-run"}, {"park", "feat"}} {
+		r := w.do(argv...)
+		if r.code == 0 {
+			t.Fatalf("%v released a slot it could not prove: %s", argv, r.out)
+		}
+		if !missing() {
+			t.Fatalf("%v fetched origin main's tree", argv)
+		}
+		if got := w.snapshot(1, w.slot(1)); got != before {
+			t.Fatalf("%v changed the slot:\n%s", argv, got)
+		}
+	}
+}
+
+// TestSquashLocalObjectReplacementIsIgnored: a local replace ref makes
+// origin's main look like it holds the branch's bytes; origin's own object
+// does not. Delivery reads the original objects, so park keeps the slot.
+func TestSquashLocalObjectReplacementIsIgnored(t *testing.T) {
+	w := newRepoWorld(t)
+	base := w.git(w.repo, "rev-parse", "HEAD")
+	data(t, w.do("assign", "feat"))
+	w.commitFiles(w.slot(1), "topic", map[string]string{"config": "topic only\n"})
+	target := w.commitFiles(w.repo, "different", map[string]string{"config": "different bytes\n"})
+	w.git(w.repo, "push", "-q", "origin", "main")
+	w.git(w.repo, "switch", "-q", "-c", "synthetic", base)
+	synthetic := w.commitFiles(w.repo, "synthetic", map[string]string{"config": "topic only\n", "extra.txt": "x\n"})
+	w.git(w.repo, "switch", "-q", "main")
+	w.git(w.repo, "replace", target, synthetic)
+	if got := w.git(w.repo, "show", target+":config"); got != "topic only" {
+		t.Fatalf("fixture: the replacement must show the branch's bytes, got %q", got)
+	}
 	w.wantKept(t, "feat")
 }

@@ -23,6 +23,8 @@ type Runner struct {
 	program string
 	// gitDir: Dir is a git dir (a module store), not a worktree.
 	gitDir bool
+	// proof: reads that prove delivery see only the original objects.
+	proof bool
 }
 
 // dropped are variables that would redirect git away from Dir or override
@@ -61,8 +63,19 @@ func (r Runner) environ() []string {
 		// to the store.
 		out = append(out, "GIT_DIR=.", "GIT_WORK_TREE=.")
 	}
+	if r.proof {
+		// Replace refs and grafts substitute local objects and ancestry for
+		// what origin holds, and a partial clone would fetch (write) what
+		// it lacks; a proof reads neither and fails on a missing object.
+		// exec keeps the last value of a repeated key.
+		out = append(out, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull, "GIT_NO_LAZY_FETCH=1")
+	}
 	return out
 }
+
+// Proof returns a Runner whose reads prove delivery: no replace refs, no
+// grafts, and no lazy fetch of a partial clone's missing objects.
+func (r Runner) Proof() Runner { r.proof = true; return r }
 
 const maxStderr = 4 << 10
 

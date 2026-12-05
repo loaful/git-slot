@@ -83,6 +83,8 @@ var forbidden = []string{
 	"diff-tree -r -z --no-renames --name-only --ignore-submodules=dirty O O", "diff-tree -r -z --no-renames --name-only --ignore-submodules=none HEAD main",
 	"diff-tree -r -z --no-renames --name-only --ignore-submodules=none --ext-diff O O", "diff-tree -r -z --no-renames --name-only --ignore-submodules=none O O O",
 	"diff-tree -r --no-renames --name-only --ignore-submodules=none O O", "diff-tree -r -z -M --name-only --ignore-submodules=none O O",
+	"diff-tree -t -z --no-renames --name-only --ignore-submodules=none O O", "diff-tree -r -t -z --no-renames --name-only --ignore-submodules=none O O O",
+	"diff-tree -r -t -z --no-renames --name-only --ignore-submodules=dirty O O",
 	"patch-id", "patch-id --stable", "patch-id --unstable", "patch-id --stable --verbose", "patch-id --stable x",
 	"switch --overwrite-ignore --detach O", "status --porcelain=v1 -z --untracked-files=all --ignored", "status --porcelain=v1 -z --untracked-files=no",
 }
@@ -172,6 +174,7 @@ var safeNeighbours = []string{
 	"merge-base --all O O",
 	"rev-list --max-count=21 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin O",
 	"diff-tree -r -z --no-renames --name-only --ignore-submodules=none O O",
+	"diff-tree -r -t -z --no-renames --name-only --ignore-submodules=none O O",
 	"switch --quiet --no-recurse-submodules --no-overwrite-ignore --detach O",
 	"status --porcelain=v1 -z --untracked-files=all",
 }
