@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,5 +264,93 @@ func TestParkLocalIgnoresARemoteNamedDifferently(t *testing.T) {
 	res := data(t, w.do("park", "feat"))
 	if sp, _ := res["start_point"].(map[string]any); sp == nil || sp["source"] != "slot0" || res["released"] != true {
 		t.Fatalf("park with only Origin: %v", res)
+	}
+}
+
+// TestSubmoduleParkLocalOrphanDoesNotProveItself: libs/b holds a commit no
+// ref outside the slot has, and slot 0's main no longer declares libs/b.
+// With no origin, nothing retains that commit, so park keeps the slot.
+func TestSubmoduleParkLocalOrphanDoesNotProveItself(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.repo, "config", "--remove-section", "remote.origin")
+	data(t, w.do("assign", "feat", "--from", "main"))
+	sub := filepath.Join(w.slot(1), "libs", "b")
+	w.commitFiles(sub, "local only", map[string]string{"u.txt": "u\n"})
+	w.git(w.slot(1), "add", "libs/b")
+	w.commit(w.slot(1), "record libs/b")
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	w.git(w.repo, "rm", "-q", "-f", "libs/b")
+	w.commit(w.repo, "drop libs/b")
+	e := wantError(t, w.do("park", "feat"), 5, envelope.CodeUnpushedCommits)
+	if !strings.Contains(fmt.Sprint(e["details"]), "libs/b") {
+		t.Fatalf("unpushed_commits does not name libs/b: %v", e)
+	}
+	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" {
+		t.Fatalf("slot on %q", b)
+	}
+}
+
+// TestHookParkLocalMarkWriteFailureNamesTheRecovery: the slot's admin dir
+// turns read-only right after park detaches the parent, so neither the
+// free mark nor the switch back can be written. Park says the slot
+// changed, returns its data, and names the commands that finish putting
+// it back; they work once the dir is writable.
+func TestHookParkLocalMarkWriteFailureNamesTheRecovery(t *testing.T) {
+	w := newLocalWorld(t)
+	lease := w.mark(1)
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	admin := filepath.Join(w.repo, ".git", "worktrees", "slot-01")
+	t.Cleanup(func() { _ = os.Chmod(admin, 0o755) })
+	once := filepath.Join(w.root, "fired")
+	hook := filepath.Join(w.repo, ".git", "hooks", "post-checkout")
+	writeExact(t, hook, fmt.Sprintf("#!/bin/sh\n[ -e '%s' ] && exit 0\n: > '%s'\nchmod a-w '%s'\n", once, once, admin))
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := w.do("park", "feat")
+	e := wantError(t, r, 1, envelope.CodeRollbackIncomplete)
+	m := envelopeOf(t, r)
+	if d, _ := m["data"].(map[string]any); m["changed"] != true || d == nil || d["released"] != false {
+		t.Fatalf("a failed put-back: %v", m)
+	}
+	next, _ := e["next_action"].(string)
+	if !strings.Contains(next, "switch --no-guess feat") {
+		t.Fatalf("next_action: %q", next)
+	}
+	if err := os.Chmod(admin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", next)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("next_action: %v\n%s", err, out)
+	}
+	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" || w.mark(1) != lease {
+		t.Fatalf("after recovery: branch %q mark %q", b, w.mark(1))
+	}
+}
+
+// TestHookParkLocalRollbackKeepsAnAbsentLock: an attached slot whose
+// worktree lock was removed by hand stays unlocked when park puts it back
+// (slot 0 moved back while park ran).
+func TestHookParkLocalRollbackKeepsAnAbsentLock(t *testing.T) {
+	w := newLocalWorld(t)
+	before := w.git(w.repo, "rev-parse", "main")
+	w.commitFiles(w.slot(1), "feature", map[string]string{"f.txt": "f\n"})
+	w.git(w.repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+	w.git(w.repo, "worktree", "unlock", w.slot(1))
+	once := filepath.Join(w.root, "fired")
+	hook := filepath.Join(w.repo, ".git", "hooks", "post-checkout")
+	writeExact(t, hook, fmt.Sprintf("#!/bin/sh\n[ -e '%s' ] && exit 0\n: > '%s'\ngit update-ref refs/heads/main %s\n", once, once, before))
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, w.do("park", "feat"), 5, envelope.CodePlanChanged)
+	if w.mark(1) != "<unlocked>" {
+		t.Fatalf("lock after the put-back: %q", w.mark(1))
+	}
+	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" {
+		t.Fatalf("slot on %q", b)
 	}
 }

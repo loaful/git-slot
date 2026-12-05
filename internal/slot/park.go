@@ -2,6 +2,8 @@ package slot
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -395,9 +397,24 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 				return nil, err
 			}
 		}
+		// retained: with no origin, an orphan's own tip proves nothing; only
+		// a ref of slot 0's store of it keeps it.
+		retained := func() error {
+			if !local {
+				return nil
+			}
+			kept, err := sm.inSeedRefs(ctx, head)
+			if kept {
+				m.base = head
+			}
+			return err
+		}
 		switch {
 		case cont.orphan:
 			m.orphan, m.target = true, head
+			if err := retained(); err != nil {
+				return nil, err
+			}
 			continue
 		case cont.unresolved != "":
 			m.unresolved = cont.unresolved
@@ -418,6 +435,9 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 		g, declared := decl[relIn(frames[cont], sm)]
 		if !declared {
 			m.orphan, m.target = true, head
+			if err := retained(); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		m.target = g
@@ -521,7 +541,7 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 			// No origin: only the commit the member is released at keeps
 			// its work (a leftover tracking ref, or a submodule's own
 			// origin, proves nothing about that target).
-			commits, truncated, err = proof.Beyond(ctx, m.tip, orTarget(also, m.target))
+			commits, truncated, err = proof.Beyond(ctx, m.tip, also)
 		} else {
 			commits, truncated, err = proof.Unpushed(ctx, m.tip, also)
 		}
@@ -687,23 +707,21 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 			return nil
 		}
 		// Slot 0's branch is read again after the slot is marked free, so
-		// a move before the mark is seen; on one, the mark is put back and
-		// every member switched back.
-		prev, _, err := readMark(s.adminDir)
+		// a move before the mark is seen. Any failure from here on puts
+		// the mark and the parent back (apply then switches the
+		// submodules back).
+		prev, prevLocked, err := readMark(s.adminDir)
 		if err != nil {
-			return err
+			return r.localBack(ctx, s, parentM, nil, err)
 		}
+		back := &markState{reason: prev, locked: prevLocked}
 		if err := writeMark(s.adminDir, MarkFree); err != nil {
-			return err
+			return r.localBack(ctx, s, parentM, back, err)
 		}
-		moved := r.baseMoved(ctx, plan)
-		if moved == nil {
-			return nil
+		if moved := r.baseMoved(ctx, plan); moved != nil {
+			return r.localBack(ctx, s, parentM, back, moved)
 		}
-		if err := writeMark(s.adminDir, prev); err != nil {
-			return changed(err)
-		}
-		return r.parentBack(ctx, parentM, moved)
+		return nil
 	})
 	if err != nil {
 		if discarded {
@@ -758,19 +776,26 @@ func (r *Repo) baseMoved(ctx context.Context, plan ParkPlan) error {
 		WithDetails(d)
 }
 
-// orTarget is a member's proved release commit, else the one it would be
-// released at.
-func orTarget(proved, target string) string {
-	if proved != "" {
-		return proved
-	}
-	return target
+// markState is a slot's worktree lock as read: its reason, and whether
+// the lock file exists at all.
+type markState struct {
+	reason string
+	locked bool
 }
 
-// parentBack returns the parent to where it was before park detached it,
-// then reports cause; when that fails too, rollback_incomplete names the
-// command that finishes it.
-func (r *Repo) parentBack(ctx context.Context, m *parkMember, cause error) error {
+// localBack undoes a local release's parent step after the parent was
+// detached: the mark as it was (back nil: never written), then the
+// parent's checkout. It reports cause; when a step fails,
+// rollback_incomplete (changed) names each command that finishes it.
+func (r *Repo) localBack(ctx context.Context, s Slot, m *parkMember, back *markState, cause error) error {
+	var failed []any
+	var recover []string
+	if back != nil {
+		if cmd, err := restoreMark(s, r.Main, *back); err != nil {
+			failed = append(failed, map[string]any{"member": ".", "command": cmd, "error": envelope.As(err)})
+			recover = append(recover, cmd)
+		}
+	}
 	var err error
 	var cmd string
 	if m.branch != "" {
@@ -780,13 +805,38 @@ func (r *Repo) parentBack(ctx context.Context, m *parkMember, cause error) error
 		cmd = sanitize.Command("git", "-C", m.dir, "switch", "--detach", m.tip)
 		err = m.git.Detach(ctx, m.tip)
 	}
-	if err == nil {
+	if err != nil {
+		failed = append(failed, map[string]any{"member": ".", "command": cmd, "error": envelope.As(err)})
+		recover = append(recover, cmd)
+	}
+	if len(failed) == 0 {
 		return cause
 	}
-	return envelope.New(envelope.CodeRollbackIncomplete, "%s, and switching the slot back failed too", envelope.As(cause).Message).
-		WithNextAction(cmd).
-		WithDetails(map[string]any{"cause": envelope.As(cause), "failed": []any{map[string]any{"member": ".", "command": cmd, "error": envelope.As(err)}}, "recover": []string{cmd}}).
+	return envelope.New(envelope.CodeRollbackIncomplete, "%s, and putting the slot back failed too", envelope.As(cause).Message).
+		WithNextAction(strings.Join(recover, " && ")).
+		WithDetails(map[string]any{"cause": envelope.As(cause), "failed": failed, "recover": recover}).
 		MarkChanged()
+}
+
+// restoreMark puts the slot's worktree lock back to was (no lock file
+// when it had none); it does nothing when the lock already reads so. cmd
+// is what a person runs when it fails.
+func restoreMark(s Slot, main string, was markState) (cmd string, err error) {
+	if was.locked {
+		cmd = sanitize.Command("git", "-C", main, "worktree", "unlock", s.Path) + " ; " + sanitize.Command("git", "-C", main, "worktree", "lock", "--reason", was.reason, s.Path)
+	} else {
+		cmd = sanitize.Command("git", "-C", main, "worktree", "unlock", s.Path)
+	}
+	if now, locked, rerr := readMark(s.adminDir); rerr == nil && locked == was.locked && (!locked || now == was.reason) {
+		return cmd, nil
+	}
+	if was.locked {
+		return cmd, writeMark(s.adminDir, was.reason)
+	}
+	if err := os.Remove(filepath.Join(s.adminDir, "locked")); err != nil && !os.IsNotExist(err) {
+		return cmd, envelope.New(envelope.CodeInternal, "remove worktree lock: %v", err)
+	}
+	return cmd, nil
 }
 
 // discard drops the member's changes: untracked files and directories
