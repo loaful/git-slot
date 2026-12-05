@@ -355,6 +355,21 @@ func (sm *sub) onOrigin(ctx context.Context, commit string) (bool, error) {
 	return false, nil
 }
 
+// inSeedRefs: slot 0's store of the same submodule has commit and a
+// branch, tag, or remote-tracking ref there reaches it, so releasing a
+// slot at commit strands nothing when the repository has no origin.
+func (sm *sub) inSeedRefs(ctx context.Context, commit string) (bool, error) {
+	if !isGitDir(sm.seed) {
+		return false, nil
+	}
+	g := sm.git.InGitDir(sm.seed)
+	if _, found, err := g.Commit(ctx, commit); err != nil || !found {
+		return false, err
+	}
+	stranded, err := g.Stranded(ctx, commit)
+	return !stranded, err
+}
+
 // finishClone heals a clone that stopped before its checkout, wherever it
 // stopped: it drops what the borrowed store lent (its remote, and each
 // branch that is only a copy of a lent ref), records the real origin,

@@ -69,8 +69,9 @@ type ParkPlan struct {
 	Branch         string  `json:"branch"`
 	DetachedByUser bool    `json:"detached_by_user"`
 	Outcome        Outcome `json:"outcome"`
-	// StartPoint is R', origin's default branch, where the parent is
-	// released (zero for a free slot).
+	// StartPoint is R', where the parent is released (zero for a free
+	// slot): origin's default branch, or, in a repository with no origin
+	// remote, slot 0's attached branch (source slot0; branches are kept).
 	StartPoint StartEcho    `json:"start_point"`
 	Members    []ParkMember `json:"members"`
 	// Discard lists, relative to the slot, every path an abandon discards:
@@ -85,7 +86,8 @@ type ParkPlan struct {
 // initialized submodule.
 type ParkMember struct {
 	Path string `json:"path"`
-	// Branch is the branch it is on and park deletes; "" when detached.
+	// Branch is the branch it is on and park deletes (keeps, in a local
+	// release); "" when detached.
 	Branch string `json:"branch"`
 	Tip    string `json:"tip"`
 	// Target is where it is released: R' for the parent, the commit
@@ -213,7 +215,8 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		return ParkResult{}, nil, err
 	}
 	plan.StartPoint = start
-	members, err := r.parkMembers(ctx, s, start.SHA, !req.DryRun)
+	local := start.Source == SourceSlot0
+	members, err := r.parkMembers(ctx, s, start, !req.DryRun)
 	if err != nil {
 		return ParkResult{}, nil, err
 	}
@@ -233,7 +236,7 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	if req.DryRun {
 		return res, warnings, nil
 	}
-	kept, err := r.applyPark(ctx, s, plan, members)
+	kept, err := r.applyPark(ctx, s, plan, members, local)
 	if err != nil && envelope.As(err).ExitStatus() != envelope.ExitIncomplete {
 		if envelope.As(err).Changed {
 			// Not released, but something changed: say what was planned.
@@ -310,8 +313,18 @@ func branchOf(st State) string {
 // releaseTarget is R': origin's default branch, asked of origin and
 // fetched (offline: the local origin/HEAD, warning stale_base_source). A
 // dry run fetches nothing; when R' is not local yet it plans against the
-// local origin/HEAD and says so.
+// local origin/HEAD and says so. A repository with no origin remote
+// configured releases onto slot 0's attached branch instead (source
+// slot0); a configured origin that does not answer keeps the rules above.
 func (r *Repo) releaseTarget(ctx context.Context, dry bool) (StartEcho, []string, error) {
+	configured, err := r.originConfigured(ctx)
+	if err != nil {
+		return StartEcho{}, nil, err
+	}
+	if !configured {
+		echo, err := r.slot0Target(ctx)
+		return echo, nil, err
+	}
 	start, warnings, err := r.resolveStart(ctx, "", !dry)
 	if err != nil {
 		return StartEcho{}, nil, err
@@ -342,7 +355,12 @@ func (r *Repo) releaseTarget(ctx context.Context, dry bool) (StartEcho, []string
 // origin branches are fetched first, so its remote-tracking refs say what
 // origin has. A submodule the container's target no longer declares is an
 // orphan, released at its own tip.
-func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch bool) ([]*parkMember, error) {
+func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch bool) ([]*parkMember, error) {
+	rPrime, local := start.SHA, start.Source == SourceSlot0
+	records := "origin's default branch"
+	if local {
+		records = "slot 0's " + strings.TrimPrefix(start.Ref, "refs/heads/")
+	}
 	pg := r.git.In(s.Path)
 	on, head, err := pg.HeadBranch(ctx)
 	if err != nil {
@@ -412,8 +430,22 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 				continue
 			}
 		} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
-			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: origin's default branch records %s, which neither this slot, slot 0, nor its origin has", sm.rel, short(g)).
+			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: %s records %s, which neither this slot, slot 0, nor its origin has", sm.rel, records, short(g)).
 				WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
+		}
+		if local {
+			// Without an origin, only slot 0's own store keeps the commit
+			// the slot is released at: a gitlink alone retains nothing.
+			kept, err := sm.inSeedRefs(ctx, g)
+			if err != nil {
+				return nil, err
+			}
+			if !kept {
+				m.unproven = records + " records " + short(g) + " for " + sm.rel + ", which no ref of slot 0's " + sm.rel + " store reaches"
+				continue
+			}
+			m.base = g
+			continue
 		}
 		delivered, err := sm.onOrigin(ctx, g)
 		if err != nil {
@@ -605,7 +637,13 @@ func slotRel(memberRel, p string) string {
 // releases but whose branches it no longer knows, so they stay (nothing is
 // lost either way). kept are the slot paths an abandon left as changes:
 // files that were ignored until it restored the tracked ignore rules.
-func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember) (kept []string, err error) {
+//
+// A local release (no origin: R' is slot 0's branch) deletes no branch,
+// since no compare-and-swap can see another worktree that has it checked
+// out. It reads slot 0's branch again once the slot is detached: when that
+// branch no longer contains R' (reset back, switched, detached), it
+// switches every member back and refuses plan_changed.
+func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*parkMember, local bool) (kept []string, err error) {
 	discarded := plan.Outcome == OutcomeAbandon
 	if discarded {
 		for i := len(members) - 1; i >= 0; i-- {
@@ -629,13 +667,29 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 		if err := r.inject(ctx, "apply", "."); err != nil {
 			return err
 		}
-		return parentM.git.Detach(ctx, parentM.target)
+		if err := parentM.git.Detach(ctx, parentM.target); err != nil {
+			return err
+		}
+		if !local {
+			return nil
+		}
+		moved := r.baseMoved(ctx, plan)
+		if moved == nil {
+			return nil
+		}
+		return r.parentBack(ctx, parentM, moved)
 	})
 	if err != nil {
 		if discarded {
 			err = changed(err)
 		}
 		return nil, err
+	}
+	if local {
+		if err := writeMark(s.adminDir, MarkFree); err != nil {
+			return nil, changed(err)
+		}
+		return kept, nil
 	}
 	var failed []any
 	var first error
@@ -658,6 +712,49 @@ func (r *Repo) applyPark(ctx context.Context, s Slot, plan ParkPlan, members []*
 			WithDetails(map[string]any{"kept": failed}).MarkChanged().WithExit(envelope.ExitIncomplete)
 	}
 	return kept, nil
+}
+
+// baseMoved reads slot 0's branch again for a local release: nil while it
+// is the planned branch and still contains R', else plan_changed.
+func (r *Repo) baseMoved(ctx context.Context, plan ParkPlan) error {
+	now, err := r.slot0Target(ctx)
+	if err == nil && now.Ref == plan.StartPoint.Ref {
+		var contains bool
+		if contains, err = r.git.IsAncestor(ctx, plan.StartPoint.SHA, now.SHA); err == nil && contains {
+			return nil
+		}
+	}
+	d := map[string]any{"start_point": plan.StartPoint}
+	if err == nil {
+		d["now"] = now
+	} else {
+		d["now_error"] = envelope.As(err)
+	}
+	return envelope.New(envelope.CodePlanChanged, "slot 0's %s no longer contains %s, where park was releasing %s; the slot was switched back", strings.TrimPrefix(plan.StartPoint.Ref, "refs/heads/"), short(plan.StartPoint.SHA), plan.SlotID).
+		WithHint("slot 0's branch moved back while park ran; check it, then park again").
+		WithDetails(d)
+}
+
+// parentBack returns the parent to where it was before park detached it,
+// then reports cause; when that fails too, rollback_incomplete names the
+// command that finishes it.
+func (r *Repo) parentBack(ctx context.Context, m *parkMember, cause error) error {
+	var err error
+	var cmd string
+	if m.branch != "" {
+		cmd = sanitize.Command("git", "-C", m.dir, "switch", "--no-guess", m.branch)
+		err = m.git.SwitchTo(ctx, m.branch)
+	} else {
+		cmd = sanitize.Command("git", "-C", m.dir, "switch", "--detach", m.tip)
+		err = m.git.Detach(ctx, m.tip)
+	}
+	if err == nil {
+		return cause
+	}
+	return envelope.New(envelope.CodeRollbackIncomplete, "%s, and switching the slot back failed too", envelope.As(cause).Message).
+		WithNextAction(cmd).
+		WithDetails(map[string]any{"cause": envelope.As(cause), "failed": []any{map[string]any{"member": ".", "command": cmd, "error": envelope.As(err)}}, "recover": []string{cmd}}).
+		MarkChanged()
 }
 
 // discard drops the member's changes: untracked files and directories

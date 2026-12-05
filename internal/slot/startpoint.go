@@ -2,6 +2,7 @@ package slot
 
 import (
 	"context"
+	"strings"
 
 	"github.com/loaful/git-slot/internal/envelope"
 	"github.com/loaful/git-slot/internal/sanitize"
@@ -40,6 +41,9 @@ type StartEcho struct {
 const (
 	SourceBranch       = "branch"
 	SourceOriginBranch = "origin_branch"
+	// SourceSlot0 is park's release target in a repository with no origin
+	// remote: the tip of the branch slot 0 has checked out.
+	SourceSlot0 = "slot0"
 )
 
 func (e Explicit) Echo() StartEcho { return StartEcho{Ref: e.Rev, SHA: e.SHA, Source: "explicit"} }
@@ -97,6 +101,41 @@ func (r *Repo) resolveStart(ctx context.Context, from string, fetch bool) (Start
 			WithDetails(map[string]any{"origin_error": envelope.As(remoteErr).Message})
 	}
 	return RemoteDefault{Branch: branch, SHA: sha}, []string{WarnStaleBase}, nil
+}
+
+// originConfigured: the repository configures a remote named origin
+// (reachable or not). Only its absence makes park release locally.
+func (r *Repo) originConfigured(ctx context.Context) (bool, error) {
+	kvs, err := r.git.ConfigList(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, kv := range kvs {
+		if strings.HasPrefix(strings.ToLower(kv.Key), "remote.origin.") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// slot0Target is R' without an origin: the commit slot 0's attached branch
+// points at. An unborn or detached slot 0 is base_unset.
+func (r *Repo) slot0Target(ctx context.Context) (StartEcho, error) {
+	branch, sha, err := r.git.HeadBranch(ctx)
+	if err != nil {
+		return StartEcho{}, err
+	}
+	if branch == "" || sha == "" {
+		why := "detached"
+		if sha == "" {
+			why = "on an unborn branch"
+		}
+		return StartEcho{}, envelope.New(envelope.CodeBaseUnset, "the repository has no origin remote, and slot 0 (%s) is %s, so there is no branch to release the slot onto", r.Main, why).
+			WithHint("check out the branch the work was merged into in slot 0, then park again").
+			WithNextAction(sanitize.Command("git", "-C", r.Main, "switch", "<branch>")).
+			WithDetails(map[string]any{"main": r.Main, "head": sha})
+	}
+	return StartEcho{Ref: "refs/heads/" + branch, SHA: sha, Source: SourceSlot0}, nil
 }
 
 // fetched fetches origin's branch and checks that sha arrived.
