@@ -117,14 +117,15 @@ func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declar
 // proof (original objects only, nothing fetched: a missing one fails). The
 // release checkout sees git's ordinary view, so when local replace refs or
 // grafts make that view record other gitlinks, park cannot release onto
-// what it proved and refuses.
+// what it proved and refuses. Neither read fetches; an object either one
+// lacks fails.
 func (r *Repo) releaseDeclared(ctx context.Context, f frame, commit string) ([]declared, error) {
 	g := r.gitAt(f.read)
 	proved, err := r.declaredWith(ctx, g.Proof(), f, commit)
 	if err != nil {
 		return nil, err
 	}
-	seen, err := r.declaredWith(ctx, g, f, commit)
+	seen, err := r.declaredWith(ctx, g.NoFetch(), f, commit)
 	if err != nil {
 		return nil, err
 	}
