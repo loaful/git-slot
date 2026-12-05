@@ -81,10 +81,14 @@ func TestRollbackIncompleteNamesTheRecovery(t *testing.T) {
 		}
 		return nil
 	}
-	_, _, err = r.Assign(ctx, AssignRequest{Branch: "c", Wait: time.Second})
+	res, _, err := r.Assign(ctx, AssignRequest{Branch: "c", Wait: time.Second})
 	var e *envelope.Error
 	if !errors.As(err, &e) || e.Code != envelope.CodeRollbackIncomplete || envelope.ExitCode(e.Code) != 1 || !e.Changed {
 		t.Fatalf("want rollback_incomplete marked changed, got %v", err)
+	}
+	// The slot changed, so the result names it, not attached.
+	if res.SlotID != "slot-01" || res.Path != slot || res.Attached || res.Lease != "" {
+		t.Fatalf("result of a changed failure: %+v", res)
 	}
 	recover := e.Details.(map[string]any)["recover"].([]string)
 	want := []string{

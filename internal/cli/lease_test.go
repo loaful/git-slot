@@ -287,3 +287,73 @@ func TestPlainVersionPublishesCapabilities(t *testing.T) {
 		}
 	}
 }
+
+// TestHookNewBranchNamesakeAppearingLateIsNeverFetched: origin gains the
+// namesake while the pre-assign hook runs. The assign after the hook
+// refuses branch_exists without fetching it into refs/remotes, and --from
+// naming the same commit does not mask it.
+func TestHookNewBranchNamesakeAppearingLateIsNeverFetched(t *testing.T) {
+	w := newHookWorld(t)
+	// Pushed from another clone, so the repository records no tracking ref.
+	other := filepath.Join(w.root, "other")
+	w.git(w.root, "clone", "-q", w.origin, other)
+	w.user(hookLine("pre-assign", "publish", fmt.Sprintf("git -C '%s' push -q origin main:refs/heads/late", other)))
+	r := w.do("assign", "late", "--new-branch", "--from", "main")
+	e := wantError(t, r, 5, codeBranchExists)
+	if d, _ := e["details"].(map[string]any); d == nil || d["reason"] != "origin_branch" {
+		t.Fatalf("details: %v", e["details"])
+	}
+	if m := envelopeOf(t, r); m["changed"] != false {
+		t.Fatalf("a refused --new-branch changed state: %v", m)
+	}
+	if refs := w.git(w.repo, "for-each-ref", "refs/remotes/origin/late", "refs/heads/late"); refs != "" {
+		t.Fatalf("the refusal left refs: %s", refs)
+	}
+	if _, err := os.Stat(filepath.Join(w.root, "repo.slots")); !os.IsNotExist(err) {
+		t.Fatalf("the refusal created the pool: %v", err)
+	}
+}
+
+// TestPlainNewBranchIgnoresAStaleTrackingRef: origin deleted the branch,
+// but the local refs/remotes/origin/<b> was never pruned. Origin answers,
+// so the stale ref does not make the name taken.
+func TestPlainNewBranchIgnoresAStaleTrackingRef(t *testing.T) {
+	w := newRepoWorld(t)
+	w.git(w.repo, "push", "-q", "origin", "main:refs/heads/recycled")
+	w.git(w.repo, "fetch", "-q", "origin")
+	other := filepath.Join(w.root, "other")
+	w.git(w.root, "clone", "-q", w.origin, other)
+	w.git(other, "push", "-q", "origin", ":refs/heads/recycled")
+	if w.git(w.repo, "for-each-ref", "refs/remotes/origin/recycled") == "" {
+		t.Fatal("fixture: the tracking ref must stay")
+	}
+	res := data(t, w.do("assign", "recycled", "--new-branch"))
+	if res["created_branch"] != true || res["attached"] != true {
+		t.Fatalf("assign of a name origin no longer has: %v", res)
+	}
+	if sp, _ := res["start_point"].(map[string]any); sp == nil || sp["source"] != "remote" {
+		t.Fatalf("start point: %v", res["start_point"])
+	}
+}
+
+// TestHookNewBranchCreatedAfterTheChecksLeavesAFreeSlot: another process
+// creates the branch after every check passed (here a post-create hook).
+// The switch refuses it as branch_exists; the slot assign created stays
+// free, and the result says so (changed: true, attached: false).
+func TestHookNewBranchCreatedAfterTheChecksLeavesAFreeSlot(t *testing.T) {
+	w := newHookWorld(t)
+	w.user(hookLine("post-create", "race", fmt.Sprintf("git -C '%s' branch racer main", w.repo)))
+	r := w.do("assign", "racer", "--new-branch")
+	wantError(t, r, 5, codeBranchExists)
+	m := envelopeOf(t, r)
+	d, _ := m["data"].(map[string]any)
+	if m["changed"] != true || d == nil || d["attached"] != false || d["created_slot"] != true || d["slot_id"] != "slot-01" {
+		t.Fatalf("late conflict: %v", m)
+	}
+	if row := rows(t, w.do("ls"))[0]; row["state"] != "free" {
+		t.Fatalf("the slot assign created: %v", row)
+	}
+	if b := w.git(w.repo, "rev-parse", "racer"); b != w.git(w.repo, "rev-parse", "main") {
+		t.Fatalf("the other process's branch moved: %s", b)
+	}
+}

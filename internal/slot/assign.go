@@ -119,7 +119,7 @@ func (r *Repo) Assign(ctx context.Context, req AssignRequest) (AssignResult, []s
 		if err != nil {
 			return AssignResult{}, nil, err
 		}
-		if err := r.exclusive(ctx, p, req.Branch, true); err != nil {
+		if err := r.exclusive(ctx, &p, req.Branch, true); err != nil {
 			return AssignResult{}, nil, err
 		}
 	}
@@ -194,8 +194,9 @@ func (r *Repo) choose(ctx context.Context, cl *lock.Claimer, req AssignRequest) 
 		return nil, choice{}, err
 	}
 	if req.NewBranch {
-		// Again under pool.lock, from local refs alone.
-		if err := r.exclusive(ctx, p, req.Branch, false); err != nil {
+		// Again under pool.lock: holders and local branches (origin is
+		// asked again under the slot lock, before the first write).
+		if err := r.exclusive(ctx, &p, req.Branch, false); err != nil {
 			return nil, choice{}, err
 		}
 	}
@@ -327,13 +328,21 @@ func (r *Repo) claimNew(cl *lock.Claimer, p pool, held []int, max int) (*lock.Sl
 // submodules the new commit adds.
 func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignResult, []string, error) {
 	b := req.Branch
-	t, warnings, err := r.branchTarget(ctx, req, !req.DryRun)
+	var t target
+	var warnings []string
+	var err error
+	if req.NewBranch {
+		// Decided before anything is fetched or written: the branch is new
+		// here and at origin, so it starts at the start point.
+		if err := r.exclusive(ctx, nil, b, true); err != nil {
+			return AssignResult{}, nil, err
+		}
+		t, warnings, err = r.newTarget(ctx, req.From, !req.DryRun)
+	} else {
+		t, warnings, err = r.branchTarget(ctx, req, !req.DryRun)
+	}
 	if err != nil {
 		return AssignResult{}, nil, err
-	}
-	if req.NewBranch && (t.local || t.echo.Source == SourceOriginBranch) {
-		// The branch appeared after the checks before the lock.
-		return AssignResult{}, nil, branchExists(b, t.echo.Source, "", t.sha)
 	}
 	// Refuse a .gitmodules git-slot cannot use (an unsafe submodule name)
 	// before the first write.
@@ -357,25 +366,27 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	}
 
 	s := c.slot
-	if c.fresh {
-		if err := r.git.AddLockedDetached(ctx, s.Path, res.Head, MarkFree); err != nil {
-			return AssignResult{}, nil, err
-		}
-		dirs, err := r.adminDirs()
-		if err != nil {
-			return AssignResult{}, nil, changed(err)
-		}
-		s.adminDir = dirs[s.Path]
-	}
 	// Until the parent switches, a failure leaves the slot free; it has
-	// changed only when it is new or materializing cloned something. A
-	// failure after a change returns the result, attached false.
-	slotChanged := c.fresh
+	// changed only when it is new or materializing cloned something (or a
+	// failed rollback says so). A failure after a change returns the
+	// result, attached false.
+	slotChanged := false
 	fail := func(err error) (AssignResult, []string, error) {
-		if slotChanged {
+		if slotChanged || envelope.As(err).Changed {
 			return res, nil, changed(err)
 		}
 		return AssignResult{}, nil, err
+	}
+	if c.fresh {
+		if err := r.git.AddLockedDetached(ctx, s.Path, res.Head, MarkFree); err != nil {
+			return fail(err)
+		}
+		slotChanged = true
+		dirs, err := r.adminDirs()
+		if err != nil {
+			return fail(err)
+		}
+		s.adminDir = dirs[s.Path]
 	}
 	rep, err := r.materialize(ctx, s)
 	if rep != nil {
@@ -641,6 +652,17 @@ func (r *Repo) created(ctx context.Context, s Slot, branch, head string) (Create
 		SubmodulesInitialized: init, SubmodulesUninitialized: uninit}, nil
 }
 
+// newTarget is where a branch --new-branch creates starts: --from, else
+// origin's default branch (fetch false: only asked, for a dry run).
+func (r *Repo) newTarget(ctx context.Context, from string, fetch bool) (target, []string, error) {
+	start, warnings, err := r.resolveStart(ctx, from, fetch)
+	if err != nil {
+		return target{}, nil, err
+	}
+	echo := start.Echo()
+	return target{sha: echo.SHA, echo: echo}, warnings, nil
+}
+
 // target is where the parent's branch b will point and where that came
 // from.
 type target struct {
@@ -809,17 +831,19 @@ func (p pool) holder(r *Repo, branch string) (path string, n int, ok bool) {
 }
 
 // exclusive refuses branch_exists when b is already somewhere: a worktree
-// that holds it (an unborn branch has no ref yet), a local branch, or
-// origin's namesake. ask asks origin (ls-remote; offline, the local
-// refs/remotes/origin/b stands in); otherwise only the local ref is read.
-// It writes nothing.
-func (r *Repo) exclusive(ctx context.Context, p pool, b string, ask bool) error {
-	if path, _, ok := p.holder(r, b); ok {
-		sha, _, err := r.git.Commit(ctx, "refs/heads/"+b)
-		if err != nil {
-			return err
+// that holds it (an unborn branch has no ref yet; p nil skips this), a
+// local branch, or, with ask, origin's namesake (asked with ls-remote,
+// never fetched; only when origin does not answer does the local
+// refs/remotes/origin/b stand in). It writes nothing.
+func (r *Repo) exclusive(ctx context.Context, p *pool, b string, ask bool) error {
+	if p != nil {
+		if path, _, ok := p.holder(r, b); ok {
+			sha, _, err := r.git.Commit(ctx, "refs/heads/"+b)
+			if err != nil {
+				return err
+			}
+			return branchExists(b, "holder", path, sha)
 		}
-		return branchExists(b, "holder", path, sha)
 	}
 	sha, found, err := r.git.Commit(ctx, "refs/heads/"+b)
 	if err != nil {
@@ -828,11 +852,10 @@ func (r *Repo) exclusive(ctx context.Context, p pool, b string, ask bool) error 
 	if found {
 		return branchExists(b, SourceBranch, "", sha)
 	}
-	if ask {
-		sha, found, _, err = originBranch(ctx, r.git, b, false)
-	} else {
-		sha, found, err = r.git.Commit(ctx, "refs/remotes/origin/"+b)
+	if !ask {
+		return nil
 	}
+	sha, found, _, err = originBranch(ctx, r.git, b, false)
 	if err != nil || !found {
 		return err
 	}
