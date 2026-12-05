@@ -357,3 +357,67 @@ func TestHookNewBranchCreatedAfterTheChecksLeavesAFreeSlot(t *testing.T) {
 		t.Fatalf("the other process's branch moved: %s", b)
 	}
 }
+
+// TestHookNewBranchUnbornHolderAppearingLateIsRefused: another worktree
+// starts an unborn branch of the same name while origin is asked (here an
+// upload-pack wrapper, on origin's second query) or after the slot exists
+// (a post-create hook). git switch -c would not refuse it, so assign reads
+// the holders again: before any write (nothing changed), and right before
+// the switch (the slot it created stays free).
+func TestHookNewBranchUnbornHolderAppearingLateIsRefused(t *testing.T) {
+	setup := func(t *testing.T) (*hookWorld, string) {
+		w := newHookWorld(t)
+		ext := filepath.Join(w.root, "ext")
+		w.git(w.repo, "worktree", "add", "-q", "--detach", ext)
+		return w, ext
+	}
+	holders := func(w *hookWorld, b string) int {
+		n := 0
+		for _, line := range strings.Split(w.git(w.repo, "worktree", "list", "--porcelain"), "\n") {
+			if line == "branch refs/heads/"+b {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("while origin is asked", func(t *testing.T) {
+		w, ext := setup(t)
+		count := filepath.Join(w.root, "asked")
+		wrapper := filepath.Join(w.root, "upload-pack")
+		script := fmt.Sprintf("#!/bin/sh\necho >> '%s'\nif [ \"$(wc -l < '%s')\" -eq 2 ]; then env -u GIT_DIR -u GIT_WORK_TREE git -C '%s' switch -q --orphan late; fi\nexec git-upload-pack \"$@\"\n", count, count, ext)
+		if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w.git(w.repo, "config", "remote.origin.uploadpack", wrapper)
+		r := w.do("assign", "late", "--new-branch", "--from", "HEAD")
+		e := wantError(t, r, 5, codeBranchExists)
+		if d, _ := e["details"].(map[string]any); d == nil || d["reason"] != "holder" {
+			t.Fatalf("details: %v", e["details"])
+		}
+		if m := envelopeOf(t, r); m["changed"] != false {
+			t.Fatalf("changed: %v", m)
+		}
+		if _, err := os.Stat(filepath.Join(w.root, "repo.slots")); !os.IsNotExist(err) {
+			t.Fatalf("the refusal created the pool: %v", err)
+		}
+		if n := holders(w, "late"); n != 1 {
+			t.Fatalf("%d worktrees hold late", n)
+		}
+	})
+	t.Run("after the slot exists", func(t *testing.T) {
+		w, ext := setup(t)
+		w.user(hookLine("post-create", "race", fmt.Sprintf("git -C '%s' switch -q --orphan late", ext)))
+		r := w.do("assign", "late", "--new-branch")
+		wantError(t, r, 5, codeBranchExists)
+		m := envelopeOf(t, r)
+		if d, _ := m["data"].(map[string]any); m["changed"] != true || d == nil || d["attached"] != false {
+			t.Fatalf("late holder: %v", m)
+		}
+		if row := rows(t, w.do("ls"))[0]; row["state"] != "free" {
+			t.Fatalf("slot: %v", row)
+		}
+		if n := holders(w, "late"); n != 1 {
+			t.Fatalf("%d worktrees hold late", n)
+		}
+	})
+}
