@@ -188,6 +188,8 @@ var rules = map[string]rule{
 			exactly("--max-count=1", argOID, "--not", "--remotes=origin", originTagsGlob),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
+			exactly(unpushedCount, argOID, "--not", argOID),
+			exactly(unpushedCount, argOID),
 		),
 	},
 	"ls-remote": {

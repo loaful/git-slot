@@ -208,6 +208,25 @@ func (r Runner) Unpushed(ctx context.Context, tip, also string) (commits []strin
 	return commits, false, nil
 }
 
+// Beyond lists tip's commits that target does not contain (at most
+// UnpushedLimit, truncated beyond): a release with no origin keeps only
+// what its target holds. target "" lists tip's whole history.
+func (r Runner) Beyond(ctx context.Context, tip, target string) (commits []string, truncated bool, err error) {
+	args := []string{unpushedCount, tip}
+	if target != "" {
+		args = append(args, "--not", target)
+	}
+	out, err := r.Run(ctx, newCmd("rev-list", args...))
+	if err != nil {
+		return nil, false, err
+	}
+	commits = strings.Fields(string(out))
+	if len(commits) > UnpushedLimit {
+		return commits[:UnpushedLimit], true, nil
+	}
+	return commits, false, nil
+}
+
 // MergeBases lists every best common ancestor of commits a and b
 // (merge-base --all): one for ordinary history, several after criss-cross
 // merges, none when they share no history (merge-base exits 1).

@@ -72,6 +72,7 @@ func slotVerbs() []*registry.Verb {
 				"--lease <L> is compared with the slot's mark under the slot lock before any fetch, hook, or write, and again after the pre-park hooks: a slot released, reassigned, removed and recreated, or free since is lease_mismatch (exit 5, nothing changed, no post-park hook); a broken slot under the lease is slot_broken (exit 5); the lease survives branch switches inside the slot, and a match applies the ordinary park rules",
 				"--discard --confirm <slot> first drops untracked files and then tracked changes in every member (git clean -fd, never -x, under the ignore rules the plan saw, then git restore: ignored files such as build caches stay, and a file the restored .gitignore stops ignoring is kept and named in a warning), then releases the same way, dropping unpushed commits; without --confirm it exits 2 listing every path it would discard",
 				"a submodule R' no longer declares keeps its directory, reported as orphan_dir in ls; cleanliness checks skip it",
+				"in a repository with no origin remote configured, R' is the tip of the branch slot 0 has checked out (start_point.source slot0; an unborn or detached slot 0 is base_unset): a member's commits count as delivered only when R' (for a submodule, the commit R' records) contains them or holds them by the exact rule, never because a tracking ref or a submodule's own origin reaches them; a submodule's R' commit must be reachable from a branch, tag, or remote-tracking ref in slot 0's store of it; the slot is detached at R' and marked free, and every member's branch ref is kept; slot 0's branch is read again (original objects only) after the slot is marked free, and one that no longer contains R' restores the mark, switches the slot back, and refuses plan_changed (exit 5); a configured origin that does not answer keeps the offline rules",
 				"a switch that would overwrite an ignored file refuses (git_failed) and switches back what moved",
 				hookGuardrail("pre-park, post-park") + "; --confirm is checked before any hook runs",
 			},
@@ -541,6 +542,9 @@ func textPark(d any) string {
 		fmt.Fprintf(&b, "would %s %s and release it at %s\n", r.Outcome, r.SlotID, short(r.StartPoint.SHA))
 	default:
 		fmt.Fprintf(&b, "%s: %s, released at %s\n", r.SlotID, r.Outcome, short(r.Head))
+	}
+	if r.Changed && r.StartPoint.Source == slot.SourceSlot0 {
+		fmt.Fprintf(&b, "  no origin: released onto slot 0's %s, branches kept\n", strings.TrimPrefix(r.StartPoint.Ref, "refs/heads/"))
 	}
 	for _, m := range r.Members {
 		if m.Path != "." && quietSubmodule(m) {
