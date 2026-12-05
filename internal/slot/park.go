@@ -339,7 +339,7 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, rPrime string, fetch boo
 		}
 		decl, ok := links[cont]
 		if !ok {
-			ds, err := r.declaredAt(ctx, frames[cont], cont.target)
+			ds, err := r.releaseDeclared(ctx, frames[cont], cont.target)
 			if err != nil {
 				return nil, err
 			}
