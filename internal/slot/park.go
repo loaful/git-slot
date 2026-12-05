@@ -28,9 +28,11 @@ const (
 	// DeliveredReachable: every commit of the member's tip is on an
 	// origin remote-tracking ref or in its release target.
 	DeliveredReachable = "reachable"
-	// DeliveredSquash: the tip's net change since the target's history
-	// forked has the patch-id of a commit the target holds (an offline
-	// proof of a squash merge).
+	// DeliveredSquash: the tip's commits are not in the target, but its
+	// work is, byte for byte (a squash merge, a cherry-pick, a rebase):
+	// the tip shares exactly one merge base with the target, changed at
+	// least one path since it, and the target holds the identical entry
+	// (mode, and object id or absence) at every path the tip changed.
 	DeliveredSquash = "squash"
 )
 
@@ -441,11 +443,11 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 		case len(commits) == 0:
 			pm.Delivered = DeliveredReachable
 		case also != "":
-			squashed, err := squashDelivered(ctx, m.git, also, m.tip)
+			exact, err := exactDelivered(ctx, m.git, also, m.tip)
 			if err != nil {
 				return plan, nil, err
 			}
-			if squashed {
+			if exact {
 				pm.Delivered = DeliveredSquash
 			}
 		}
@@ -503,20 +505,37 @@ func (m *parkMember) operation(st Attached) Op {
 	return op
 }
 
-// squashDelivered reports whether tip's net change since it forked from
-// base is, by stable patch-id, one of base's commits since that fork: a
-// squash merge. An empty net change proves nothing.
-func squashDelivered(ctx context.Context, g gitx.Runner, base, tip string) (bool, error) {
-	fork, found, err := g.MergeBase(ctx, base, tip)
-	if err != nil || !found {
+// exactDelivered reports whether target holds tip's work exactly although
+// not its commits: tip and target have one merge base (several, or none,
+// is ambiguous and kept), tip's net change since it is not empty (an empty
+// or self-reverted branch proves nothing), and every path that change
+// touches has the identical entry in target. It compares tree entries by
+// object id with plumbing alone: no attributes, merge drivers, or object
+// writes, so whitespace and content that merely merges cleanly never
+// count.
+func exactDelivered(ctx context.Context, g gitx.Runner, target, tip string) (bool, error) {
+	bases, err := g.MergeBases(ctx, target, tip)
+	if err != nil || len(bases) != 1 {
 		return false, err
 	}
-	id, err := g.PatchID(ctx, fork, tip)
-	if err != nil || id == "" {
+	changed, err := g.ChangedPaths(ctx, bases[0], tip)
+	if err != nil || len(changed) == 0 {
 		return false, err
 	}
-	ids, err := g.PatchIDs(ctx, fork, base)
-	return ids[id], err
+	differ, err := g.ChangedPaths(ctx, tip, target)
+	if err != nil {
+		return false, err
+	}
+	other := make(map[string]bool, len(differ))
+	for _, p := range differ {
+		other[p] = true
+	}
+	for _, p := range changed {
+		if other[p] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func slotRel(memberRel, p string) string {

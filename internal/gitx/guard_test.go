@@ -72,14 +72,18 @@ var forbidden = []string{
 	"fetch --quiet relative/path 0123456789abcdef0123456789abcdef01234567", "fetch --quiet /abs/../x 0123456789abcdef0123456789abcdef01234567", "fetch --quiet /abs main", "fetch --quiet origin 0123456789abcdef0123456789abcdef01234567 extra",
 	"switch --no-recurse-submodules -f 0123456789abcdef0123456789abcdef01234567", "clone --recurse-submodules a b",
 	// s4: park's delivery oracle. Each near-miss of an exact form is refused.
-	"merge-base --all O O", "merge-base HEAD main", "merge-base O O O", "merge-base --octopus O O",
+	"merge-base O O", "merge-base --all HEAD main", "merge-base --all O O O", "merge-base HEAD main", "merge-base O O O", "merge-base --octopus O O",
 	"rev-list --max-count=21 O --not --remotes", "rev-list --max-count=21 O --not --remotes=upstream", "rev-list --max-count=21 O --not --remotes=*",
 	"rev-list --max-count=22 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin --all", "rev-list --max-count=21 O --not --remotes=origin HEAD",
-	"rev-list --max-count=21 O --remotes=origin", "rev-list O --not O O", "rev-list O O", "rev-list HEAD --not O", "rev-list O --not --remotes origin",
+	"rev-list --max-count=21 O --remotes=origin", "rev-list O --not O", "rev-list O --not O O", "rev-list O O", "rev-list HEAD --not O", "rev-list O --not --remotes origin",
 	"rev-list --max-count=1 O --not --branches --tags --remotes=origin",
 	"diff-tree -p O O", "diff-tree -p --full-index HEAD main", "diff-tree -p --full-index --output=/tmp/x O O", "diff-tree -p --full-index --ext-diff O O",
 	"diff-tree -p --full-index --textconv O O", "diff-tree --stdin -p", "diff-tree --stdin -p --full-index --binary", "diff-tree --stdin -p --full-index O",
-	"patch-id", "patch-id --unstable", "patch-id --stable --verbose", "patch-id --stable x",
+	"diff-tree -p --full-index O O", "diff-tree --stdin -p --full-index", "diff-tree -r -z --name-only O O", "diff-tree -r -z --no-renames --name-only O O",
+	"diff-tree -r -z --no-renames --name-only --ignore-submodules=dirty O O", "diff-tree -r -z --no-renames --name-only --ignore-submodules=none HEAD main",
+	"diff-tree -r -z --no-renames --name-only --ignore-submodules=none --ext-diff O O", "diff-tree -r -z --no-renames --name-only --ignore-submodules=none O O O",
+	"diff-tree -r --no-renames --name-only --ignore-submodules=none O O", "diff-tree -r -z -M --name-only --ignore-submodules=none O O",
+	"patch-id", "patch-id --stable", "patch-id --unstable", "patch-id --stable --verbose", "patch-id --stable x",
 	"switch --overwrite-ignore --detach O", "status --porcelain=v1 -z --untracked-files=all --ignored", "status --porcelain=v1 -z --untracked-files=no",
 }
 
@@ -165,9 +169,9 @@ var safeNeighbours = []string{
 	"clone --quiet --no-checkout --origin=git-slot-seed --separate-git-dir=/x/modules/a /src/a p",
 	"clone --quiet --no-checkout --separate-git-dir=/x/modules/a git@host:a/b.git p",
 	// s4: park.
-	"merge-base O O",
-	"rev-list --max-count=21 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin O", "rev-list O --not O",
-	"diff-tree -p --full-index O O", "diff-tree --stdin -p --full-index", "patch-id --stable",
+	"merge-base --all O O",
+	"rev-list --max-count=21 O --not --remotes=origin", "rev-list --max-count=21 O --not --remotes=origin O",
+	"diff-tree -r -z --no-renames --name-only --ignore-submodules=none O O",
 	"switch --quiet --no-recurse-submodules --no-overwrite-ignore --detach O",
 	"status --porcelain=v1 -z --untracked-files=all",
 }

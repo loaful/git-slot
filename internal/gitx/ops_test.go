@@ -115,10 +115,12 @@ func TestRunnerOpsRemoteHeadFailsWithoutOrigin(t *testing.T) {
 	}
 }
 
-// TestRunnerOpsSquashOracle drives park's delivery oracle on real git: a
-// branch squash-merged after an unrelated commit has its patch-id among
-// main's; a different change to the same binary file does not; and a
-// commit no origin ref reaches is listed until it is excluded.
+// TestRunnerOpsSquashOracle drives the plumbing park's exact delivery rule
+// reads, on real git: the merge bases of a squash-merged branch and main,
+// the paths the branch changed, and the paths where the branch and main
+// differ (a whitespace-only difference, a binary change, and a mode change
+// each count); criss-cross history has two merge bases; and a commit no
+// origin ref reaches is listed until it is excluded.
 func TestRunnerOpsSquashOracle(t *testing.T) {
 	env, _, repo := opsRepo(t)
 	r := Runner{Dir: repo, Environ: env}
@@ -130,47 +132,70 @@ func TestRunnerOpsSquashOracle(t *testing.T) {
 			}
 		}
 		git(t, env, repo, "add", ".")
-		git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg)
+		git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", msg)
 		sha, _, err := r.Commit(ctx(t), "HEAD")
 		if err != nil {
 			t.Fatal(err)
 		}
 		return sha
 	}
-	base := commit("base", map[string]string{"f.txt": "a\n", "b.bin": "\x00\x01"})
+	paths := func(from, to string) string {
+		t.Helper()
+		ps, err := r.ChangedPaths(ctx(t), from, to)
+		if err != nil {
+			t.Fatalf("ChangedPaths(%s, %s): %v", from, to, err)
+		}
+		return strings.Join(ps, ",")
+	}
+	base := commit("base", map[string]string{"f.txt": "a\n", "b.bin": "\x00\x01", "sp.txt": "value = \"x\"\n"})
 	git(t, env, repo, "switch", "-q", "-c", "feat")
 	commit("feat one", map[string]string{"f.txt": "a\nb\n"})
-	tip := commit("feat two", map[string]string{"f.txt": "a\nb\nc\n"})
+	tip := commit("feat two", map[string]string{"f.txt": "a\nb\nc\n", "sp.txt": "value = \"a b\"\n"})
 	git(t, env, repo, "switch", "-q", "main")
 	commit("unrelated", map[string]string{"g.txt": "g\n"})
 	git(t, env, repo, "merge", "-q", "--squash", "feat")
 	squashed := commit("squash", nil)
 
-	mb, found, err := r.MergeBase(ctx(t), squashed, tip)
-	if err != nil || !found || mb != base {
-		t.Fatalf("MergeBase = %q %v %v, want %s", mb, found, err, base)
+	if mbs, err := r.MergeBases(ctx(t), squashed, tip); err != nil || len(mbs) != 1 || mbs[0] != base {
+		t.Fatalf("MergeBases = %v %v, want [%s]", mbs, err, base)
 	}
-	id, err := r.PatchID(ctx(t), mb, tip)
-	if err != nil || id == "" {
-		t.Fatalf("PatchID = %q %v", id, err)
+	if got := paths(base, tip); got != "f.txt,sp.txt" {
+		t.Fatalf("paths the branch changed: %q", got)
 	}
-	ids, err := r.PatchIDs(ctx(t), mb, squashed)
-	if err != nil || len(ids) != 2 || !ids[id] {
-		t.Fatalf("PatchIDs = %v %v; want the two main commits, the squash's being %s", ids, err, id)
+	if got := paths(tip, squashed); got != "g.txt" {
+		t.Fatalf("paths where the squash differs from the branch: %q", got)
 	}
-	if empty, err := r.PatchID(ctx(t), tip, tip); err != nil || empty != "" {
-		t.Fatalf("an empty diff has patch-id %q %v", empty, err)
+	if got := paths(tip, tip); got != "" {
+		t.Fatalf("a commit against itself: %q", got)
 	}
 
-	// Two different changes to one binary file must not share a patch-id.
-	git(t, env, repo, "switch", "-q", "-c", "bin1", base)
-	b1 := commit("bin one", map[string]string{"b.bin": "\x00\x09"})
-	git(t, env, repo, "switch", "-q", "-c", "bin2", base)
-	b2 := commit("bin two", map[string]string{"b.bin": "\x00\x07"})
-	id1, err1 := r.PatchID(ctx(t), base, b1)
-	id2, err2 := r.PatchID(ctx(t), base, b2)
-	if err1 != nil || err2 != nil || id1 == "" || id1 == id2 {
-		t.Fatalf("binary patch-ids %q %q (%v %v) must differ", id1, id2, err1, err2)
+	// A whitespace-only difference, a binary change, and a mode change are
+	// all differences.
+	git(t, env, repo, "switch", "-q", "-c", "other", base)
+	ws := commit("no space", map[string]string{"sp.txt": "value = \"ab\"\n", "b.bin": "\x00\x07"})
+	if got := paths(tip, ws); !strings.Contains(got, "sp.txt") || !strings.Contains(got, "b.bin") {
+		t.Fatalf("whitespace and binary differences: %q", got)
+	}
+	if err := os.Chmod(filepath.Join(repo, "f.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exec := commit("mode", nil)
+	if got := paths(ws, exec); got != "f.txt" {
+		t.Fatalf("a mode change: %q", got)
+	}
+
+	// Criss-cross merges leave two best common ancestors.
+	git(t, env, repo, "switch", "-q", "-c", "x1", base)
+	x1 := commit("x1", map[string]string{"x1.txt": "1\n"})
+	git(t, env, repo, "switch", "-q", "-c", "x2", base)
+	x2 := commit("x2", map[string]string{"x2.txt": "2\n"})
+	git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", x1)
+	git(t, env, repo, "switch", "-q", "x1")
+	git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", x2)
+	a, _, _ := r.Commit(ctx(t), "x1")
+	b, _, _ := r.Commit(ctx(t), "x2")
+	if mbs, err := r.MergeBases(ctx(t), a, b); err != nil || len(mbs) != 2 {
+		t.Fatalf("criss-cross MergeBases = %v %v, want two", mbs, err)
 	}
 
 	unpushed, truncated, err := r.Unpushed(ctx(t), tip, "")
@@ -180,8 +205,8 @@ func TestRunnerOpsSquashOracle(t *testing.T) {
 	if none, _, err := r.Unpushed(ctx(t), base, squashed); err != nil || len(none) != 0 {
 		t.Fatalf("Unpushed(base, also main) = %v %v", none, err)
 	}
-	if _, err := r.PatchIDs(ctx(t), mb, strings.Repeat("e", 40)); envelopeCode(err) != "git_failed" {
-		t.Fatalf("a failing pipeline stage: %v", err)
+	if _, err := r.ChangedPaths(ctx(t), base, strings.Repeat("e", 40)); envelopeCode(err) != "git_failed" {
+		t.Fatalf("an unknown commit: %v", err)
 	}
 }
 
