@@ -24,7 +24,7 @@ func TestSchemaListsExactlyTheFoundationVerbs(t *testing.T) {
 	if got := strings.Join(ids, ","); got != "assign,park,ls,path,remove,version,schema,skill.show,skill.install,hook.ls,hook.run,hook.approve,tui,shell-init" {
 		t.Fatalf("registered verbs: %s", got)
 	}
-	if len(d["global_flags"].([]any)) != 6 || len(d["input_kinds"].(map[string]any)) != 8 {
+	if len(d["global_flags"].([]any)) != 6 || len(d["input_kinds"].(map[string]any)) != 9 {
 		t.Fatalf("global flags or input kinds missing: %v", d)
 	}
 }

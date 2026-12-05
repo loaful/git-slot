@@ -83,10 +83,22 @@ type VersionInfo struct {
 	Commit          string `json:"commit,omitempty"`
 	Go              string `json:"go"`
 	EnvelopeVersion int    `json:"envelope_version"`
+	// Capabilities name the contracts this build keeps, so a caller gates
+	// on them instead of on Version (a local build is 0.1.0-dev).
+	Capabilities []string `json:"capabilities"`
 }
 
+// capabilities are the contracts a caller may gate on:
+//   - lease_fence: assign returns data.lease; park --lease releases only
+//     that occupancy (lease_mismatch otherwise).
+//   - exclusive_assign: assign --new-branch refuses branch_exists.
+//   - committed_phase: assign's data.attached and park's data.released
+//     say whether the mark was committed, on errors too.
+var capabilities = []string{"lease_fence", "exclusive_assign", "committed_phase"}
+
 func runVersion(*registry.Env, registry.Input) (registry.Result, error) {
-	info := VersionInfo{Name: registry.Program, Version: version, Go: runtime.Version(), EnvelopeVersion: envelope.Version}
+	info := VersionInfo{Name: registry.Program, Version: version, Go: runtime.Version(), EnvelopeVersion: envelope.Version,
+		Capabilities: append([]string(nil), capabilities...)}
 	if bi, found := debug.ReadBuildInfo(); found {
 		for _, s := range bi.Settings {
 			if s.Key == "vcs.revision" {

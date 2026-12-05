@@ -42,6 +42,10 @@ type ParkRequest struct {
 	Target  string
 	Discard bool
 	DryRun  bool
+	// Lease is --lease: park only the occupancy assign returned this lease
+	// for, compared under the slot lock before anything else; "" parks
+	// whatever the slot holds.
+	Lease string
 	// Wait bounds the wait for the slot's lock.
 	Wait time.Duration
 	// Gate runs on the plan under the slot lock, before the first write
@@ -104,6 +108,10 @@ type ParkResult struct {
 	ParkPlan
 	Changed bool `json:"changed"`
 	DryRun  bool `json:"dry_run"`
+	// Released: this park marked the slot free, so the occupancy is over;
+	// an exit-7 result after that still says true. False for a dry run, a
+	// slot that was already free, and an error before the mark was freed.
+	Released bool `json:"released"`
 	// Head is the parent's commit afterwards (R' once parked).
 	Head string `json:"head"`
 }
@@ -155,6 +163,13 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	s, st, err := r.claimed(ctx, loc.Slot)
 	if err != nil {
 		return ParkResult{}, nil, err
+	}
+	if req.Lease != "" {
+		// The fence: before any fetch, hook, or write. The run after the
+		// pre-park hooks compares again here.
+		if err := fence(s, st, req.Lease, req.Discard); err != nil {
+			return ParkResult{}, nil, err
+		}
 	}
 	if loc.Branch != "" && branchOf(st) != loc.Branch {
 		return ParkResult{}, nil, envelope.New(envelope.CodeNotFound, "no slot holds branch %s any more; %s let it go while park waited", loc.Branch, ID(s.N)).
@@ -220,14 +235,47 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	}
 	kept, err := r.applyPark(ctx, s, plan, members)
 	if err != nil && envelope.As(err).ExitStatus() != envelope.ExitIncomplete {
+		if envelope.As(err).Changed {
+			// Not released, but something changed: say what was planned.
+			return res, warnings, err
+		}
 		return ParkResult{}, nil, err
 	}
 	// Released (an exit-7 error says a branch stayed): the result stands.
-	res.Head = start.SHA
+	res.Head, res.Released = start.SHA, true
 	if len(kept) > 0 {
 		warnings = append(warnings, "kept "+strings.Join(kept, ", ")+": ignored before the abandon restored the tracked ignore rules, which do not ignore them; ls shows them as changes until you move or delete them")
 	}
 	return res, warnings, err
+}
+
+// fence compares lease with the occupancy slot s is in (state st), read
+// from its mark under the slot lock. A slot that is free, holds another
+// occupancy, or has a mark without a lease is lease_mismatch; a broken
+// slot under the lease is slot_broken, unless an abandon may still release
+// it (only anchor problems). Nothing about the slot's work is read here.
+func fence(s Slot, st State, lease string, discard bool) error {
+	var held string
+	switch v := st.(type) {
+	case Attached:
+		held = v.Lease
+	case Broken:
+		held = v.Lease
+	}
+	if held != lease {
+		d := map[string]any{"slot": s.N, "slot_id": ID(s.N), "path": s.Path, "state": st.Kind()}
+		if b := branchOf(st); b != "" {
+			d["branch"] = b
+		}
+		return envelope.New(envelope.CodeLeaseMismatch, "%s no longer holds the occupancy of that lease (it is %s now); nothing was changed", ID(s.N), st.Kind()).
+			WithHint("the occupancy ended: it was parked, or the slot was reassigned, or removed and recreated").
+			WithDetails(d)
+	}
+	if b, ok := st.(Broken); ok && (!discard || b.Branch == "" || !onlyAnchorProblems(b.Problems)) {
+		return envelope.New(envelope.CodeSlotBroken, "%s holds the occupancy of that lease but is broken; fix each problem, then park again", ID(s.N)).
+			WithDetails(map[string]any{"slot": s.N, "slot_id": ID(s.N), "path": s.Path, "branch": b.Branch, "problems": b.Problems})
+	}
+	return nil
 }
 
 // onlyAnchorProblems: every problem breaks only the anchor rules of an

@@ -518,6 +518,7 @@ func TestHookPlanChangedBetweenHooksAndLock(t *testing.T) {
 	}
 	// The retry sees a plan that holds.
 	data(t, w.do("assign", "feat"))
+	held := w.mark(1)
 
 	// park: the pre-park hook commits in the slot, so its tip moves.
 	w.project(hookLine("pre-park", "race", fmt.Sprintf("git -C '%s' -c user.name=t -c user.email=t@t commit -q --allow-empty -m late", w.slot(1))))
@@ -527,7 +528,7 @@ func TestHookPlanChangedBetweenHooksAndLock(t *testing.T) {
 	wantError(t, w.do("park", "feat"), 5, envelope.CodePlanChanged)
 	// Only the hook's own commit moved the slot: park detached nothing,
 	// deleted no branch, and left the mark.
-	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" || strings.TrimSpace(w.mark(1)) != "git-slot:attached" ||
+	if b := w.git(w.slot(1), "branch", "--show-current"); b != "feat" || w.mark(1) != held ||
 		w.git(w.slot(1), "rev-parse", "HEAD~1") != pushed {
 		t.Fatalf("plan_changed park changed the slot: branch %q mark %q", b, w.mark(1))
 	}
@@ -672,13 +673,14 @@ func TestHookRejectedDestructivePreflightKeepsEverything(t *testing.T) {
 	w.user(hookLine("pre-park", "deny", "exit 1"), hookLine("pre-remove", "deny", "exit 1"))
 	data(t, w.do("assign", "feat"))
 	s := w.slot(1)
+	held := w.mark(1)
 	w.writeFile(filepath.Join(s, "scratch.txt"), "keep me\n")
 	unpushed := w.commit(s, "unpushed")
 	wantError(t, w.do("park", "feat", "--discard", "--confirm", "1"), 5, envelope.CodeHookRejected)
 	if _, err := os.Stat(filepath.Join(s, "scratch.txt")); err != nil {
 		t.Fatalf("a rejected abandon discarded the untracked file: %v", err)
 	}
-	if b := w.git(s, "branch", "--show-current"); b != "feat" || w.git(s, "rev-parse", "HEAD") != unpushed || strings.TrimSpace(w.mark(1)) != "git-slot:attached" {
+	if b := w.git(s, "branch", "--show-current"); b != "feat" || w.git(s, "rev-parse", "HEAD") != unpushed || w.mark(1) != held {
 		t.Fatalf("a rejected abandon moved the slot: branch %q mark %q", b, w.mark(1))
 	}
 	data(t, w.do("park", "feat", "--discard", "--confirm", "1", "--no-hooks"))
