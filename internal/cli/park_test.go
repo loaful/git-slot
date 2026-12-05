@@ -105,7 +105,7 @@ func (w *repoWorld) subWorld() *subWorld { return &subWorld{repoWorld: w} }
 
 // TestParkSquashMergedParentIsDelivered: the branch was never pushed; its
 // two commits reached origin's main as one squash commit after an
-// unrelated commit. patch-id equivalence proves the delivery.
+// unrelated commit. The exact-entry rule proves the delivery.
 func TestParkSquashMergedParentIsDelivered(t *testing.T) {
 	w := newRepoWorld(t)
 	data(t, w.do("assign", "feat"))

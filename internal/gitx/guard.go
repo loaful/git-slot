@@ -188,7 +188,6 @@ var rules = map[string]rule{
 			exactly("--max-count=1", argOID, "--not", "--remotes=origin", originTagsGlob),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin"),
 			exactly(unpushedCount, argOID, "--not", "--remotes=origin", argOID),
-			exactly(argOID, "--not", argOID),
 		),
 	},
 	"ls-remote": {
@@ -230,16 +229,14 @@ var rules = map[string]rule{
 		check: exactly("-z"),
 	},
 	"merge-base": {
-		long: flags("is-ancestor"), maxPos: 2,
-		check: oneOf(exactly("--is-ancestor", argOID, argOID), exactly(argOID, argOID)),
+		long: flags("is-ancestor", "all"), maxPos: 2,
+		check: oneOf(exactly("--is-ancestor", argOID, argOID), exactly("--all", argOID, argOID)),
 	},
 	"diff-tree": {
-		long: flags("full-index", "stdin"), short: shorts("p"), maxPos: 2,
-		check: oneOf(exactly("-p", "--full-index", argOID, argOID), exactly("--stdin", "-p", "--full-index")),
-	},
-	"patch-id": {
-		long: flags("stable"), maxPos: 0,
-		check: exactly("--stable"),
+		long: flags("no-renames", "name-only", "ignore-submodules="), short: shorts("rtz"), maxPos: 2,
+		check: oneOf(
+			exactly("-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", argOID, argOID),
+			exactly("-r", "-t", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", argOID, argOID)),
 	},
 	"reset": {
 		long: flags("quiet"), maxPos: 0,

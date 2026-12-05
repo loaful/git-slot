@@ -341,6 +341,7 @@ func (sm *sub) onOrigin(ctx context.Context, commit string) (bool, error) {
 		stores = append(stores, sm.git.InGitDir(sm.seed))
 	}
 	for _, g := range stores {
+		g = g.Proof()
 		if _, found, err := g.Commit(ctx, commit); err != nil || !found {
 			if err != nil {
 				return false, err

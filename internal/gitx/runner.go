@@ -23,6 +23,11 @@ type Runner struct {
 	program string
 	// gitDir: Dir is a git dir (a module store), not a worktree.
 	gitDir bool
+	// proof: reads that prove delivery see only the original objects.
+	proof bool
+	// noFetch: a partial clone's missing object fails instead of being
+	// fetched (implied by proof).
+	noFetch bool
 }
 
 // dropped are variables that would redirect git away from Dir or override
@@ -61,8 +66,27 @@ func (r Runner) environ() []string {
 		// to the store.
 		out = append(out, "GIT_DIR=.", "GIT_WORK_TREE=.")
 	}
+	if r.proof {
+		// Replace refs and grafts substitute local objects and ancestry for
+		// what origin holds; a proof reads neither. exec keeps the last
+		// value of a repeated key.
+		out = append(out, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull)
+	}
+	if r.proof || r.noFetch {
+		// A partial clone would fetch (write) what it lacks.
+		out = append(out, "GIT_NO_LAZY_FETCH=1")
+	}
 	return out
 }
+
+// NoFetch returns a Runner that reads git's ordinary view of objects
+// (replace refs included) but fails on a partial clone's missing object
+// instead of fetching it.
+func (r Runner) NoFetch() Runner { r.noFetch = true; return r }
+
+// Proof returns a Runner whose reads prove delivery: no replace refs, no
+// grafts, and no lazy fetch of a partial clone's missing objects.
+func (r Runner) Proof() Runner { r.proof = true; return r }
 
 const maxStderr = 4 << 10
 
@@ -127,83 +151,6 @@ func (r Runner) failed(ctx context.Context, c Cmd, err error, stderr string) (in
 		return exit.ExitCode(), envelope.New(code, "git %s failed: %s", c.sub, firstLine(clean)).WithDetails(details)
 	}
 	return 0, envelope.New(envelope.CodeGitFailed, "git %s could not run: %v", c.sub, err).WithDetails(details)
-}
-
-// pipe runs cmds as one pipeline in Dir, each one's stdout streamed into
-// the next one's stdin (the first reads nothing), and returns the last
-// one's stdout. Every Cmd passes check before any starts. The first that
-// fails is the error; the others are stopped.
-func (r Runner) pipe(ctx context.Context, cmds ...Cmd) ([]byte, error) {
-	for _, c := range cmds {
-		if err := check(c); err != nil {
-			return nil, envelope.New(envelope.CodeInternal, "%v", err)
-		}
-	}
-	if r.Dir == "" || len(cmds) == 0 {
-		return nil, envelope.New(envelope.CodeInternal, "a git pipeline needs a directory and a command")
-	}
-	program := r.program
-	if program == "" {
-		program = "git"
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	procs := make([]*exec.Cmd, len(cmds))
-	stderrs := make([]*bytes.Buffer, len(cmds))
-	var stdout bytes.Buffer
-	var ends []*os.File
-	closeEnds := func() {
-		for _, f := range ends {
-			_ = f.Close()
-		}
-		ends = nil
-	}
-	defer closeEnds()
-	for i, c := range cmds {
-		p := exec.CommandContext(ctx, program, c.Argv()...)
-		p.Dir, p.Env = r.Dir, r.environ()
-		stderrs[i] = &bytes.Buffer{}
-		p.Stderr = stderrs[i]
-		procs[i] = p
-	}
-	for i := 0; i+1 < len(procs); i++ {
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return nil, envelope.New(envelope.CodeInternal, "git pipeline: %v", err)
-		}
-		ends = append(ends, pr, pw)
-		procs[i].Stdout, procs[i+1].Stdin = pw, pr
-	}
-	procs[len(procs)-1].Stdout = &stdout
-	started := 0
-	var startErr error
-	for _, p := range procs {
-		if startErr = p.Start(); startErr != nil {
-			break
-		}
-		started++
-	}
-	// The children hold their own copies of the pipe ends; closing ours lets
-	// each reader see EOF when its writer exits.
-	closeEnds()
-	if startErr != nil {
-		cancel()
-	}
-	errs := make([]error, started)
-	for i := 0; i < started; i++ {
-		errs[i] = procs[i].Wait()
-	}
-	if startErr != nil {
-		_, err := r.failed(ctx, cmds[started], startErr, "")
-		return nil, err
-	}
-	for i, err := range errs {
-		if err != nil {
-			_, failure := r.failed(ctx, cmds[i], err, stderrs[i].String())
-			return nil, failure
-		}
-	}
-	return stdout.Bytes(), nil
 }
 
 // authMarks are what git and its transports print (LC_ALL=C) when a remote

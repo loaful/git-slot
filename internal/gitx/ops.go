@@ -208,52 +208,43 @@ func (r Runner) Unpushed(ctx context.Context, tip, also string) (commits []strin
 	return commits, false, nil
 }
 
-// MergeBase is the best common ancestor of commits a and b; found is false
-// when they share no history (merge-base exits 1).
-func (r Runner) MergeBase(ctx context.Context, a, b string) (base string, found bool, err error) {
-	out, status, err := r.exec(ctx, newCmd("merge-base", a, b))
+// MergeBases lists every best common ancestor of commits a and b
+// (merge-base --all): one for ordinary history, several after criss-cross
+// merges, none when they share no history (merge-base exits 1).
+func (r Runner) MergeBases(ctx context.Context, a, b string) ([]string, error) {
+	out, status, err := r.exec(ctx, newCmd("merge-base", "--all", a, b))
 	if status == 1 {
-		return "", false, nil
+		return nil, nil
 	}
-	if err != nil {
-		return "", false, err
-	}
-	return strings.TrimSpace(string(out)), true, nil
-}
-
-// The patch-id pipelines use plumbing (diff-tree), which reads no diff
-// config (color, external drivers, textconv), and --full-index, so a binary
-// change is told apart by its full blob ids. Both sides of a comparison go
-// through the same generator.
-
-// PatchID is the stable patch-id of the diff from commit from to commit
-// to, "" when that diff is empty.
-func (r Runner) PatchID(ctx context.Context, from, to string) (string, error) {
-	out, err := r.pipe(ctx, newCmd("diff-tree", "-p", "--full-index", from, to), newCmd("patch-id", "--stable"))
-	if err != nil {
-		return "", err
-	}
-	id, _, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
-	return id, nil
-}
-
-// PatchIDs is the set of stable patch-ids of the commits from..to (each
-// non-merge commit's diff against its parent).
-func (r Runner) PatchIDs(ctx context.Context, from, to string) (map[string]bool, error) {
-	out, err := r.pipe(ctx,
-		newCmd("rev-list", to, "--not", from),
-		newCmd("diff-tree", "--stdin", "-p", "--full-index"),
-		newCmd("patch-id", "--stable"))
 	if err != nil {
 		return nil, err
 	}
-	ids := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		if id, _, ok := strings.Cut(line, " "); ok {
-			ids[id] = true
+	return strings.Fields(string(out)), nil
+}
+
+// ChangedPaths lists every path whose tree entry differs between commits
+// from and to: its mode, its object id (a gitlink's commit included), or
+// its presence. It recurses into trees and detects no renames; with trees,
+// a tree that differs is listed at its own path too (so a file in one
+// commit and a directory in the other differ at that path). diff-tree is
+// plumbing and compares object ids alone, so no diff config, attribute,
+// textconv, or merge driver is read, and nothing is written.
+func (r Runner) ChangedPaths(ctx context.Context, from, to string, trees bool) ([]string, error) {
+	args := []string{"-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none", from, to}
+	if trees {
+		args = append([]string{"-r", "-t"}, args[1:]...)
+	}
+	out, err := r.Run(ctx, newCmd("diff-tree", args...))
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p != "" {
+			paths = append(paths, p)
 		}
 	}
-	return ids, nil
+	return paths, nil
 }
 
 // RemoteHead asks origin for its default branch and tip (read-only).
@@ -457,13 +448,20 @@ func (r Runner) ConfigList(ctx context.Context) ([]KV, error) {
 }
 
 // Gitmodules reads the .gitmodules that commit records. found is false
-// when the commit has none.
+// when the commit has none, or is not here (a dry run plans a commit it
+// did not fetch); a commit that is here but whose tree cannot be read (a
+// partial clone's missing object under Proof) is an error, not "none".
 func (r Runner) Gitmodules(ctx context.Context, commit string) (entries []KV, found bool, err error) {
 	_, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", commit+":.gitmodules"))
 	if status == 1 {
-		return nil, false, nil
-	}
-	if err != nil {
+		if _, here, err := r.Commit(ctx, commit); err != nil || !here {
+			return nil, false, err
+		}
+		ls, err := r.Run(ctx, newCmd("ls-tree", "-z", "--full-tree", commit, ".gitmodules"))
+		if err != nil || len(ls) == 0 {
+			return nil, false, err
+		}
+	} else if err != nil {
 		return nil, false, err
 	}
 	out, err := r.Run(ctx, newCmd("config", "--null", "--list", "--blob="+commit+":.gitmodules"))
