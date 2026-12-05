@@ -232,3 +232,73 @@ func TestSquashLocalObjectReplacementIsIgnored(t *testing.T) {
 	}
 	w.wantKept(t, "feat")
 }
+
+// TestSquashSubmoduleTargetProofFetchesNothing: a partial clone with
+// submodules lacks the tree of origin's new main. Resolving what that
+// commit records for each submodule fetches nothing, not even for
+// --dry-run, and refuses instead of guessing.
+func TestSquashSubmoduleTargetProofFetchesNothing(t *testing.T) {
+	w := newSubWorld(t)
+	w.git(w.origin, "config", "uploadpack.allowFilter", "true")
+	w.git(w.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+	if err := os.RemoveAll(w.repo); err != nil {
+		t.Fatal(err)
+	}
+	w.git(w.root, "clone", "-q", "--filter=tree:0", "file://"+w.origin, w.repo)
+	w.git(w.repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+	data(t, w.do("assign", "feat"))
+	other := filepath.Join(w.root, "other")
+	w.git(w.root, "clone", "-q", w.origin, other)
+	w.commitFiles(other, "advance", map[string]string{"g.txt": "g\n"})
+	w.git(other, "push", "-q", "origin", "main")
+	w.git(w.repo, "fetch", "-q", "--no-recurse-submodules", "origin")
+	tree := w.git(other, "rev-parse", "HEAD^{tree}")
+	missing := func() bool {
+		cmd := exec.Command("git", "-C", w.repo, "cat-file", "-e", tree)
+		cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		return cmd.Run() != nil
+	}
+	if !missing() {
+		t.Fatal("fixture: the partial clone must lack origin main's tree")
+	}
+	before := w.snapshot(1, w.slot(1))
+	r := w.do("park", "feat", "--dry-run")
+	if r.code == 0 {
+		t.Fatalf("a dry run planned on a tree it could not read: %s", r.out)
+	}
+	if !missing() {
+		t.Fatal("the dry run fetched origin main's tree")
+	}
+	if got := w.snapshot(1, w.slot(1)); got != before {
+		t.Fatalf("the dry run changed the slot:\n%s", got)
+	}
+}
+
+// TestSquashSubmoduleReplacedReleaseCommitIsRefused: a local replace ref
+// makes origin's main show another gitlink for libs/b. Park proves
+// delivery against what origin's commit records, and since the release
+// checkout would show something else, it refuses and changes nothing.
+func TestSquashSubmoduleReplacedReleaseCommitIsRefused(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	// The parent's own work is published, so its checkout is its commit,
+	// which no replacement touches.
+	w.commitFiles(w.slot(1), "parent work", map[string]string{"p.txt": "p\n"})
+	w.git(w.slot(1), "push", "-q", "origin", "feat")
+	target := w.git(w.repo, "rev-parse", "origin/main")
+	sub := filepath.Join(w.repo, "libs", "b")
+	w.git(w.repo, "switch", "-q", "-c", "synthetic")
+	w.git(sub, "switch", "-q", "--detach", "HEAD~1")
+	w.git(w.repo, "add", "libs/b")
+	w.commit(w.repo, "older libs/b")
+	synthetic := w.git(w.repo, "rev-parse", "HEAD")
+	w.git(w.repo, "replace", target, synthetic)
+	before := w.snapshot(1, w.slot(1), filepath.Join(w.slot(1), "libs", "b"))
+	e := wantError(t, w.do("park", "feat"), 5, envelope.CodePreconditionFailed)
+	if d, _ := e["details"].(map[string]any); d == nil || d["path"] != "libs/b" {
+		t.Fatalf("details: %v", e)
+	}
+	if got := w.snapshot(1, w.slot(1), filepath.Join(w.slot(1), "libs", "b")); got != before {
+		t.Fatalf("a refused park changed the slot:\n%s", got)
+	}
+}

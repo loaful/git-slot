@@ -110,7 +110,51 @@ func (r *Repo) rootFrame(ctx context.Context, s Slot) (frame, error) {
 // records as gitlinks, and which are active by git's own rule on slot 0's
 // config. found is false when the commit has no .gitmodules.
 func (r *Repo) declaredAt(ctx context.Context, f frame, commit string) ([]declared, error) {
+	return r.declaredWith(ctx, r.gitAt(f.read), f, commit)
+}
+
+// releaseDeclared is declaredAt for the commit park releases at, read as a
+// proof (original objects only, nothing fetched: a missing one fails). The
+// release checkout sees git's ordinary view, so when local replace refs or
+// grafts make that view record other gitlinks, park cannot release onto
+// what it proved and refuses.
+func (r *Repo) releaseDeclared(ctx context.Context, f frame, commit string) ([]declared, error) {
 	g := r.gitAt(f.read)
+	proved, err := r.declaredWith(ctx, g.Proof(), f, commit)
+	if err != nil {
+		return nil, err
+	}
+	seen, err := r.declaredWith(ctx, g, f, commit)
+	if err != nil {
+		return nil, err
+	}
+	want, got := map[string]string{}, map[string]string{}
+	for _, d := range proved {
+		want[d.path] = d.gitlink
+	}
+	for _, d := range seen {
+		got[d.path] = d.gitlink
+	}
+	for _, m := range []map[string]string{want, got} {
+		for path := range m {
+			if want[path] != got[path] {
+				return nil, envelope.New(envelope.CodePreconditionFailed, "%s records %s for %s, but local replace refs or grafts make it show %s; park cannot release onto what it proved", short(commit), orNone(want[path]), path, orNone(got[path])).
+					WithHint("remove the replacement (git replace -d) or the graft, then park again").
+					WithDetails(map[string]any{"commit": commit, "path": path, "recorded": want[path], "shown": got[path]})
+			}
+		}
+	}
+	return proved, nil
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "nothing"
+	}
+	return short(s)
+}
+
+func (r *Repo) declaredWith(ctx context.Context, g gitx.Runner, f frame, commit string) ([]declared, error) {
 	entries, found, err := g.Gitmodules(ctx, commit)
 	if err != nil || !found {
 		return nil, err
