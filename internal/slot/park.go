@@ -388,6 +388,14 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 		if err != nil {
 			return nil, err
 		}
+		if head == "" {
+			// Reached only through a slot detached by hand: an attached
+			// slot with an unborn submodule is broken.
+			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s has no commit checked out (its HEAD is unborn), so park cannot prove or release it", sm.rel).
+				WithHint("switch the slot back to its branch and run git-slot assign on it, which finishes a clone a cancelled assign left, or check out a commit in the submodule; then park again").
+				WithNextAction(sanitize.Command("git", "-C", sm.dir, "status")).
+				WithDetails(map[string]any{"member": sm.rel})
+		}
 		m := &parkMember{rel: sm.rel, dir: sm.dir, gitDir: gitDir, git: sm.git, sub: sm, branch: on, tip: head}
 		members = append(members, m)
 		frames[m] = sm.frameOf()

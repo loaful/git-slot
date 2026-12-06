@@ -151,6 +151,7 @@ var safeNeighbours = []string{
 	"fetch --quiet origin release/2.0",
 	"fetch --quiet --no-tags origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/git-slot/origin-tags/*",
 	"for-each-ref --format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+	"for-each-ref --format=%(refname)%00%(objectname)%00%(upstream) refs/heads/",
 	"diff-index --cached --quiet HEAD --",
 	"rev-list --max-count=1 0123456789abcdef0123456789abcdef01234567 --not --remotes=origin --glob=refs/git-slot/origin-tags/*",
 	"ls-remote origin refs/heads/feat/login",
