@@ -204,11 +204,14 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 			return nil, "", err
 		}
 	}
-	// healLater: an interrupted clone its container's current commit does
-	// not declare (an orphan dir the target declares again). materialize
-	// skips it until the container has moved, then heals it at G.
+	// healLater: a clone that stopped before its fetch ended (unborn HEAD)
+	// which its container's current commit does not declare (an orphan dir
+	// the target declares again). materialize skips it until the container
+	// has moved, then heals it at G; nothing in it can be stranded. A half
+	// checkout has a HEAD commit and keeps the ordinary detached rule.
 	healLater := false
 	if how == MatHeal && on == "" {
+		unborn := head == ""
 		// The heal leaves a detached clone at the gitlink its container
 		// records now: materialize runs before the container moves.
 		head = sm.gitlink
@@ -219,7 +222,7 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 			}
 			if c := cur[relIn(f, sm)]; c != "" {
 				head = c
-			} else {
+			} else if unborn {
 				healLater = true
 			}
 		}

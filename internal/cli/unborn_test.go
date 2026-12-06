@@ -396,3 +396,32 @@ func TestSubmoduleStillbornOrphanReintroducedDryRunMatchesTheRun(t *testing.T) {
 		t.Fatalf("libs/b on %q at %s, want a2 at %s", on, head, g)
 	}
 }
+
+// TestSubmoduleReintroducedOrphanWithACommitIsRefused: only an unborn
+// clone is healed after the parent moves. An orphan dir the target declares
+// again, detached at a commit only its HEAD keeps and with every path
+// unstaged (the half-checkout signature), keeps the detached rule: the dry
+// run refuses with precondition_failed instead of planning a heal that
+// would strand that commit.
+func TestSubmoduleReintroducedOrphanWithACommitIsRefused(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	drop := filepath.Join(w.root, "p-drop")
+	w.git(w.root, "clone", "-q", w.origin, drop)
+	w.git(drop, "rm", "-q", "libs/b")
+	w.git(drop, "commit", "-q", "-m", "drop b")
+	w.git(drop, "push", "-q", "origin", "main")
+	data(t, w.do("park", "feat"))
+	dir := filepath.Join(w.slot(1), "libs/b")
+	w.commit(dir, "only here")
+	w.git(dir, "rm", "-r", "-q", "--cached", ".")
+	before := w.fingerprint(dir)
+
+	e := wantError(t, w.do("assign", "a2", "--from", "main", "--dry-run"), 5, envelope.CodePreconditionFailed)
+	if e["details"].(map[string]any)["member"] != "libs/b" {
+		t.Fatalf("refusal must name libs/b: %v", e)
+	}
+	if after := w.fingerprint(dir); after != before {
+		t.Fatalf("the orphan changed:\n%s\nwant\n%s", after, before)
+	}
+}
