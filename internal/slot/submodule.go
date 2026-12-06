@@ -42,14 +42,15 @@ const (
 	// commit the parent records for it.
 	ProblemNotAtGitlink ProblemCode = "not_at_gitlink"
 	// ProblemInterruptedClone: the submodule's clone stopped before it
-	// fetched a commit (a cancelled assign): its HEAD names no commit, its
-	// index is empty, and it has no local branch, so it holds nothing of
-	// anyone's. It alone leaves a slot free, like orphan_dir: the next
+	// fetched a commit (a cancelled assign): its HEAD names no commit and
+	// no branch, its store has no ref, and its index is empty, so it holds
+	// nothing of anyone's. It alone leaves a slot free, like orphan_dir: the next
 	// assign that takes the slot finishes the clone (heal).
 	ProblemInterruptedClone ProblemCode = "interrupted_clone"
-	// ProblemUnbornHead: the submodule's HEAD names no commit, but it keeps
-	// a local branch or staged files, so it is someone's work in progress
-	// (an orphan branch, say) and git-slot does not touch it.
+	// ProblemUnbornHead: the submodule's HEAD names no commit, but it is
+	// not an interrupted clone (HEAD names a branch, or the store keeps
+	// refs or staged files), so it may be someone's work in progress (an
+	// orphan branch, say) and git-slot does not touch it.
 	ProblemUnbornHead ProblemCode = "unborn_head"
 )
 
@@ -409,18 +410,40 @@ func (s *sub) halfCheckout(ctx context.Context) (bool, error) {
 }
 
 // unborn reads whether the submodule's HEAD names no commit. stillborn
-// says it is a clone that stopped before its fetch ended: its index is
-// empty too and no local branch exists, so nothing in it is anyone's work.
+// says it is a clone that stopped before its fetch ended, and so holds
+// nothing of anyone's: HEAD is still git clone's placeholder
+// (clonePlaceholder; an orphan branch someone started names a real
+// branch), the store has no ref at all, and the index is empty.
 func (s *sub) unborn(ctx context.Context) (unborn, stillborn bool, err error) {
 	if _, found, err := s.git.Commit(ctx, "HEAD"); err != nil || found {
 		return false, false, err
 	}
-	empty, err := s.git.IndexEmpty(ctx)
-	if err != nil || !empty {
+	gitDir, err := gitDirOf(s.dir)
+	if err != nil {
+		return true, false, nil
+	}
+	cfg, err := s.git.ConfigList(ctx)
+	if err != nil || !clonePlaceholder(gitDir, cfg) {
 		return true, false, err
 	}
-	refs, err := s.git.LocalBranches(ctx)
-	return true, len(refs) == 0, err
+	if refs, err := s.git.Refs(ctx); err != nil || len(refs) > 0 {
+		return true, false, err
+	}
+	empty, err := s.git.IndexEmpty(ctx)
+	return true, empty, err
+}
+
+// clonePlaceholder: gitDir's HEAD is the placeholder git clone writes
+// before its fetch ends, a symbolic ref to the invalid refs/heads/.invalid
+// that no git command can check out or commit to. Only the files ref
+// backend keeps HEAD in that file; under reftable the file is always that
+// stub, so it proves nothing there.
+func clonePlaceholder(gitDir string, cfg []gitx.KV) bool {
+	if v := lastValue(cfg, "extensions.refstorage"); v != "" && v != "files" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	return err == nil && strings.TrimSpace(string(b)) == "ref: refs/heads/.invalid"
 }
 
 // interrupted: a clone stopped before its checkout (halfCheckout) or
@@ -439,7 +462,7 @@ func (s *sub) unbornProblem(stillborn bool, branch string) Problem {
 	if !stillborn {
 		return Problem{
 			Code: ProblemUnbornHead, Member: s.rel,
-			Message:    "submodule " + s.rel + " has no commit checked out (its HEAD is unborn) but keeps a local branch or staged files; git-slot leaves it as it is",
+			Message:    "submodule " + s.rel + " has no commit checked out (its HEAD is unborn) and is not a clone git-slot left unfinished (HEAD names a branch, or the store keeps refs or staged files); git-slot leaves it as it is",
 			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
 		}
 	}

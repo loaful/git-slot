@@ -414,6 +414,16 @@ func (r *Repo) provenStore(ctx context.Context, s Slot, store, member string) er
 		if !same {
 			return refuse(envelope.CodeDirty, "has staged changes (its index differs from HEAD)", map[string]any{})
 		}
+	} else {
+		// An unborn HEAD: anything the index lists is staged and in no
+		// commit.
+		empty, err := g.IndexEmpty(ctx)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return refuse(envelope.CodeDirty, "has staged changes (its HEAD names no commit and its index lists files)", map[string]any{})
+		}
 	}
 	refs, err := g.Refs(ctx)
 	if err != nil {
@@ -522,7 +532,9 @@ func (r *Repo) provenOrphan(ctx context.Context, s Slot, rel, dir string) error 
 			WithDetails(map[string]any{"member": rel, "paths": changes})
 	}
 	_, head, err := g.HeadBranch(ctx)
-	if err != nil {
+	if err != nil || head == "" {
+		// An unborn HEAD strands no commit; its store's refs and index
+		// are proven with the slot's other stores.
 		return err
 	}
 	reached, err := r.reached(ctx, g, r.seedOf(s, gitDir), head)

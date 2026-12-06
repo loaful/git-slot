@@ -205,8 +205,16 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		}
 	}
 	if how == MatHeal && on == "" {
-		// The heal leaves a detached clone at its gitlink.
+		// The heal leaves a detached clone at the gitlink its container
+		// records now: materialize runs before the container moves.
 		head = sm.gitlink
+		if containerHead != "" {
+			cur, err := r.gitAt(f.read).Gitlinks(ctx, containerHead, []string{relIn(f, sm)})
+			if err != nil {
+				return nil, "", err
+			}
+			head = cur[relIn(f, sm)]
+		}
 	}
 	st := &step{rel: sm.rel, dir: sm.dir, git: sm.git, branch: branch, prevBranch: on, prevHead: head}
 	if !fresh && on == branch {

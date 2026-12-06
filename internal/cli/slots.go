@@ -90,7 +90,7 @@ func slotVerbs() []*registry.Verb {
 				"state is derived on every call from git and the slot locks: busy, free, attached, or broken",
 				"each problem of a broken slot carries the next_action that fixes it",
 				"an attached slot's submodules[] lists only the initialized submodules whose HEAD is not the commit the parent records (moved) or that have changes (dirty); an uninitialized one never makes a slot broken",
-				"a submodule clone that stopped before it fetched a commit (its HEAD names none, nothing staged, no local branch: a cancelled assign) is interrupted_clone; it leaves a free slot free, and the next assign that takes the slot finishes the clone; in an attached slot it is broken until assign of the slot's branch finishes it. A submodule whose HEAD names no commit but keeps a local branch or staged files is unborn_head (broken), and git-slot does not touch it",
+				"a submodule clone that a cancelled assign stopped before its fetch ended (HEAD still git clone's refs/heads/.invalid placeholder, no ref, nothing staged) is interrupted_clone; it leaves a free slot free, and the next assign that takes the slot finishes the clone; in an attached slot it is broken until assign of the slot's branch finishes it. Any other submodule whose HEAD names no commit (an orphan branch, or a store that keeps refs or staged files) is unborn_head (broken), and git-slot does not touch it",
 			},
 			Examples: []string{"git-slot ls", "git-slot ls --fields id,state,branch --json", "git-slot ls --changes"},
 			Run:      runLs, Text: textLs,
