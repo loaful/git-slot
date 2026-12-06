@@ -204,6 +204,10 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 			return nil, "", err
 		}
 	}
+	// healLater: an interrupted clone its container's current commit does
+	// not declare (an orphan dir the target declares again). materialize
+	// skips it until the container has moved, then heals it at G.
+	healLater := false
 	if how == MatHeal && on == "" {
 		// The heal leaves a detached clone at the gitlink its container
 		// records now: materialize runs before the container moves.
@@ -213,7 +217,11 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 			if err != nil {
 				return nil, "", err
 			}
-			head = cur[relIn(f, sm)]
+			if c := cur[relIn(f, sm)]; c != "" {
+				head = c
+			} else {
+				healLater = true
+			}
 		}
 	}
 	st := &step{rel: sm.rel, dir: sm.dir, git: sm.git, branch: branch, prevBranch: on, prevHead: head}
@@ -229,7 +237,7 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		st.stripUpstream = len(ps) > 0
 		return st, why, err
 	}
-	if !fresh && on == "" && containerHead != "" {
+	if !fresh && on == "" && containerHead != "" && !healLater {
 		// A detached HEAD moves only from the commit its container records,
 		// where nothing is stranded. On another branch it may move: that
 		// branch keeps its commits.
@@ -238,7 +246,7 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 			return nil, "", err
 		}
 		if head == "" {
-			return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s has no commit checked out (its HEAD is unborn) but keeps a local branch or staged files; assign does not move it", sm.rel).
+			return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s has no commit checked out (its HEAD is unborn) and is not a clone git-slot left unfinished (HEAD names a branch, or the store keeps refs or staged files); assign does not move it", sm.rel).
 				WithHint("commit or unstage that work, or switch the submodule to the recorded commit, then assign again").
 				WithNextAction(sanitize.Command("git", "-C", sm.dir, "status")).
 				WithDetails(map[string]any{"member": sm.rel, "gitlink": cur[relIn(f, sm)]})

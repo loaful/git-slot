@@ -366,3 +366,33 @@ func TestDetachedSlotWithAStillbornSubmoduleRefusesPark(t *testing.T) {
 		t.Fatalf("mark changed: %q, was %q", w.mark(1), mark)
 	}
 }
+
+// TestSubmoduleStillbornOrphanReintroducedDryRunMatchesTheRun: an orphan
+// dir whose store is an interrupted clone, declared again by the target
+// (slot 0's main still has libs/b, origin's default branch dropped it), is
+// healed after the parent moves, at the target's gitlink. The dry run plans
+// that instead of refusing.
+func TestSubmoduleStillbornOrphanReintroducedDryRunMatchesTheRun(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "feat"))
+	drop := filepath.Join(w.root, "p-drop")
+	w.git(w.root, "clone", "-q", w.origin, drop)
+	w.git(drop, "rm", "-q", "libs/b")
+	w.git(drop, "commit", "-q", "-m", "drop b")
+	w.git(drop, "push", "-q", "origin", "main")
+	data(t, w.do("park", "feat"))
+	w.stillborn(1, "origin", w.b)
+	g := w.gitlink(w.repo, "main", "libs/b")
+
+	dry := data(t, w.do("assign", "a2", "--from", "main", "--dry-run"))
+	if row := subRows(t, dry)["libs/b"]; row["head"] != g || row["materialize"] != "heal" {
+		t.Fatalf("dry run must plan the healed libs/b at %s: %v", g, row)
+	}
+	res := data(t, w.do("assign", "a2", "--from", "main"))
+	if row := subRows(t, res)["libs/b"]; row["head"] != g || row["state"] != "anchored" {
+		t.Fatalf("assign: %v", row)
+	}
+	if on, head := w.head(filepath.Join(w.slot(1), "libs/b")); on != "a2" || head != g {
+		t.Fatalf("libs/b on %q at %s, want a2 at %s", on, head, g)
+	}
+}
