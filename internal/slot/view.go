@@ -71,7 +71,7 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 		switch v := st.(type) {
 		case Free:
 			row.Head = v.Head
-			row.Problems = append(row.Problems, v.Orphans...)
+			row.Problems = append(append(row.Problems, v.Orphans...), v.Interrupted...)
 		case Attached:
 			row.Branch, row.Head, row.Op, row.DetachedByUser, row.Lease = v.Branch, v.Head, v.Op, v.DetachedByUser, v.Lease
 			if row.Submodules, err = r.drift(ctx, s); err != nil {

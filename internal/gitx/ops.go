@@ -577,23 +577,25 @@ func (r Runner) IndexEmpty(ctx context.Context) (bool, error) {
 // Ref is one local branch.
 type Ref struct{ Name, SHA, Upstream string }
 
-// LocalBranches lists refs/heads/*.
+// branchesFormat prints, NUL-separated, a branch's full name, commit, and
+// upstream ref ("" for none).
+const branchesFormat = "--format=%(refname)%00%(objectname)%00%(upstream)"
+
+// LocalBranches lists refs/heads/*. It reads them with for-each-ref, not
+// `git branch`, which fails outright when HEAD names an invalid ref (git
+// clone points HEAD at refs/heads/.invalid until its fetch ends).
 func (r Runner) LocalBranches(ctx context.Context) ([]Ref, error) {
-	out, err := r.Run(ctx, newCmd("branch", "--list", "--format=%(refname) %(objectname) %(upstream)"))
+	out, err := r.Run(ctx, newCmd("for-each-ref", branchesFormat, "refs/heads/"))
 	if err != nil {
 		return nil, err
 	}
 	var refs []Ref
 	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 || !strings.HasPrefix(f[0], "refs/heads/") {
+		f := strings.Split(line, "\x00")
+		if len(f) != 3 || !strings.HasPrefix(f[0], "refs/heads/") {
 			continue
 		}
-		ref := Ref{Name: strings.TrimPrefix(f[0], "refs/heads/"), SHA: f[1]}
-		if len(f) == 3 {
-			ref.Upstream = f[2]
-		}
-		refs = append(refs, ref)
+		refs = append(refs, Ref{Name: strings.TrimPrefix(f[0], "refs/heads/"), SHA: f[1], Upstream: f[2]})
 	}
 	return refs, nil
 }

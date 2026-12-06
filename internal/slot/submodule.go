@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/loaful/git-slot/internal/envelope"
@@ -40,6 +41,17 @@ const (
 	// ProblemNotAtGitlink: a free slot's submodule is not detached at the
 	// commit the parent records for it.
 	ProblemNotAtGitlink ProblemCode = "not_at_gitlink"
+	// ProblemInterruptedClone: the submodule's clone stopped before it
+	// fetched a commit (a cancelled assign): its HEAD names no commit and
+	// no branch, its store has no ref, and its index is empty, so it holds
+	// nothing of anyone's. It alone leaves a slot free, like orphan_dir: the next
+	// assign that takes the slot finishes the clone (heal).
+	ProblemInterruptedClone ProblemCode = "interrupted_clone"
+	// ProblemUnbornHead: the submodule's HEAD names no commit, but it is
+	// not an interrupted clone (HEAD names a branch, or the store keeps
+	// refs or staged files), so it may be someone's work in progress (an
+	// orphan branch, say) and git-slot does not touch it.
+	ProblemUnbornHead ProblemCode = "unborn_head"
 )
 
 // frame is a repository that contains submodules: the slot's parent, or
@@ -290,8 +302,8 @@ const (
 func (s *sub) materializeHow(ctx context.Context) (string, error) {
 	switch {
 	case s.materialized():
-		half, err := s.halfCheckout(ctx)
-		if half {
+		heal, err := s.interrupted(ctx)
+		if heal {
 			return MatHeal, err
 		}
 		return MatPresent, err
@@ -397,6 +409,74 @@ func (s *sub) halfCheckout(ctx context.Context) (bool, error) {
 	return !noTree, err
 }
 
+// unborn reads whether the submodule's HEAD names no commit. stillborn
+// says it is a clone that stopped before its fetch ended, and so holds
+// nothing of anyone's: HEAD is still git clone's placeholder
+// (clonePlaceholder; an orphan branch someone started names a real
+// branch), the store has no ref at all, and the index is empty.
+func (s *sub) unborn(ctx context.Context) (unborn, stillborn bool, err error) {
+	if _, found, err := s.git.Commit(ctx, "HEAD"); err != nil || found {
+		return false, false, err
+	}
+	gitDir, err := gitDirOf(s.dir)
+	if err != nil {
+		return true, false, nil
+	}
+	cfg, err := s.git.ConfigList(ctx)
+	if err != nil || !clonePlaceholder(gitDir, cfg) {
+		return true, false, err
+	}
+	if refs, err := s.git.Refs(ctx); err != nil || len(refs) > 0 {
+		return true, false, err
+	}
+	empty, err := s.git.IndexEmpty(ctx)
+	return true, empty, err
+}
+
+// clonePlaceholder: gitDir's HEAD is the placeholder git clone writes
+// before its fetch ends, a symbolic ref to the invalid refs/heads/.invalid
+// that no git command can check out or commit to. Only the files ref
+// backend keeps HEAD in that file; under reftable the file is always that
+// stub, so it proves nothing there.
+func clonePlaceholder(gitDir string, cfg []gitx.KV) bool {
+	if v := lastValue(cfg, "extensions.refstorage"); v != "" && v != "files" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	return err == nil && strings.TrimSpace(string(b)) == "ref: refs/heads/.invalid"
+}
+
+// interrupted: a clone stopped before its checkout (halfCheckout) or
+// before its fetch ended (stillborn), which heal finishes (finishClone).
+func (s *sub) interrupted(ctx context.Context) (bool, error) {
+	if half, err := s.halfCheckout(ctx); err != nil || half {
+		return half, err
+	}
+	_, stillborn, err := s.unborn(ctx)
+	return stillborn, err
+}
+
+// unbornProblem reports a submodule whose HEAD names no commit. branch is
+// the slot's branch, "" for a free slot.
+func (s *sub) unbornProblem(stillborn bool, branch string) Problem {
+	if !stillborn {
+		return Problem{
+			Code: ProblemUnbornHead, Member: s.rel,
+			Message:    "submodule " + s.rel + " has no commit checked out (its HEAD is unborn) and is not a clone git-slot left unfinished (HEAD names a branch, or the store keeps refs or staged files); git-slot leaves it as it is",
+			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
+		}
+	}
+	fix := sanitize.Command("git-slot", "assign", "<branch>", "--slot", strconv.Itoa(slotOf(s.repo.slotRootOf(s.dir))))
+	if branch != "" {
+		fix = sanitize.Command("git-slot", "assign", branch)
+	}
+	return Problem{
+		Code: ProblemInterruptedClone, Member: s.rel,
+		Message:    "submodule " + s.rel + "'s clone stopped before it fetched a commit (its HEAD names none); the next assign of this slot finishes it",
+		NextAction: fix,
+	}
+}
+
 // defaultBranch is the submodule's origin default branch: its own
 // origin/HEAD, else slot 0's store's (a seeded clone has no remote refs).
 func (s *sub) defaultBranch(ctx context.Context) (string, error) {
@@ -440,6 +520,9 @@ func (s *sub) halfProblem() Problem {
 func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, error) {
 	if half, err := s.halfCheckout(ctx); err != nil || half {
 		return []Problem{s.halfProblem()}, err
+	}
+	if unborn, stillborn, err := s.unborn(ctx); err != nil || unborn {
+		return []Problem{s.unbornProblem(stillborn, branch)}, err
 	}
 	on, _, err := s.git.HeadBranch(ctx)
 	if err != nil {
@@ -532,6 +615,18 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
 		})
 	}
+	unborn, stillborn, err := s.unborn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if unborn {
+		// No commit is checked out, so none can be stranded.
+		out = append(out, s.unbornProblem(stillborn, ""))
+		if len(changes) > 0 {
+			out = append(out, s.dirtyProblem())
+		}
+		return out, nil
+	}
 	on, head, err := s.git.HeadBranch(ctx)
 	if err != nil {
 		return nil, err
@@ -550,11 +645,7 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 		})
 	}
 	if len(changes) > 0 {
-		out = append(out, Problem{
-			Code: ProblemDirty, Member: s.rel,
-			Message:    "submodule " + s.rel + " has uncommitted or untracked changes",
-			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
-		})
+		out = append(out, s.dirtyProblem())
 	}
 	reached, err := s.repo.reached(ctx, s.git, s.seed, head)
 	if err != nil {
@@ -569,6 +660,14 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 		})
 	}
 	return out, nil
+}
+
+func (s *sub) dirtyProblem() Problem {
+	return Problem{
+		Code: ProblemDirty, Member: s.rel,
+		Message:    "submodule " + s.rel + " has uncommitted or untracked changes",
+		NextAction: sanitize.Command("git", "-C", s.dir, "status"),
+	}
 }
 
 // slotRootOf is the slot directory that contains dir.
