@@ -39,10 +39,12 @@ type Busy struct{}
 // Free: detached, marked git-slot:free, every member clean, no stranded
 // commits. assign may hand it out. Orphans are orphan_dir problems: kept
 // directories of submodules HEAD no longer has, which do not make the slot
-// unclean.
+// unclean. Interrupted are interrupted_clone problems: submodule clones a
+// cancelled assign left holding nothing, which the next assign finishes.
 type Free struct {
-	Head    string
-	Orphans []Problem
+	Head        string
+	Orphans     []Problem
+	Interrupted []Problem
 }
 
 // Attached: the slot belongs to Branch (HEAD on it, or an operation that
@@ -350,16 +352,19 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 		}
 		problems = append(problems, ps...)
 	}
-	var orphans []Problem
+	var orphans, interrupted []Problem
 	for _, p := range problems {
-		if p.Code == ProblemOrphanDir {
+		switch p.Code {
+		case ProblemOrphanDir:
 			orphans = append(orphans, p)
+		case ProblemInterruptedClone:
+			interrupted = append(interrupted, p)
 		}
 	}
-	if len(problems) > len(orphans) {
+	if len(problems) > len(orphans)+len(interrupted) {
 		return Broken{Head: head, Problems: problems, Lease: lease}, nil
 	}
-	return Free{Head: head, Orphans: orphans}, nil
+	return Free{Head: head, Orphans: orphans, Interrupted: interrupted}, nil
 }
 
 // memberChanges is a member's changes as cleanliness checks see them, and

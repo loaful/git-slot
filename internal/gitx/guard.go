@@ -219,8 +219,8 @@ var rules = map[string]rule{
 		},
 	},
 	"for-each-ref": {
-		long: flags("format="), maxPos: 0,
-		check: exactly(refsFormat),
+		long: flags("format="), maxPos: 1,
+		check: oneOf(exactly(refsFormat), exactly(branchesFormat, "refs/heads/")),
 	},
 	"diff-index": {
 		long: flags("cached", "quiet"), maxPos: 1, endOfRevs: true,

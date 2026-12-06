@@ -137,8 +137,8 @@ func acquire(ctx context.Context, sem chan struct{}) (func(), error) {
 // stops assign.
 func (r *Repo) materializeOne(ctx context.Context, sm *sub, local, network chan struct{}) (how string, ok, changed bool, reason string, skipped bool, err error) {
 	if sm.materialized() {
-		half, err := sm.halfCheckout(ctx)
-		if err != nil || !half {
+		heal, err := sm.interrupted(ctx)
+		if err != nil || !heal {
 			return MatPresent, err == nil, false, "", false, err
 		}
 		release, err := acquire(ctx, local)
@@ -449,11 +449,11 @@ func (sm *sub) reattach(ctx context.Context) error {
 	if err := os.WriteFile(filepath.Join(sm.dir, ".git"), []byte("gitdir: "+sm.store+"\n"), 0o644); err != nil {
 		return envelope.New(envelope.CodeInternal, "write %s: %v", filepath.Join(sm.dir, ".git"), err)
 	}
-	half, err := sm.halfCheckout(ctx)
+	heal, err := sm.interrupted(ctx)
 	if err != nil {
 		return err
 	}
-	if half {
+	if heal {
 		return sm.finishClone(ctx)
 	}
 	return sm.git.RestoreMissing(ctx)

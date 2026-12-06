@@ -229,6 +229,12 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		if err != nil {
 			return nil, "", err
 		}
+		if head == "" {
+			return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s has no commit checked out (its HEAD is unborn) but keeps a local branch or staged files; assign does not move it", sm.rel).
+				WithHint("commit or unstage that work, or switch the submodule to the recorded commit, then assign again").
+				WithNextAction(sanitize.Command("git", "-C", sm.dir, "status")).
+				WithDetails(map[string]any{"member": sm.rel, "gitlink": cur[relIn(f, sm)]})
+		}
 		if head != cur[relIn(f, sm)] {
 			return nil, "", envelope.New(envelope.CodePreconditionFailed, "submodule %s is detached at %s, not at the commit its parent records; switching it to %s could strand that commit", sm.rel, short(head), branch).
 				WithHint("name that commit (git branch) or switch the submodule back to the recorded commit, then assign again").
