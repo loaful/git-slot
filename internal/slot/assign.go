@@ -360,7 +360,7 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	res := newResult(c.slot, b, t)
 	res.Changed, res.CreatedSlot, res.CreatedBranch, res.DryRun, res.Head = true, c.fresh, !t.local, req.DryRun, t.sha
 	if req.DryRun || req.Gate != nil {
-		w, err := r.preview(ctx, &res, c.slot, t.sha)
+		w, err := r.preview(ctx, &res, c.slot, t.sha, req.NewBranch)
 		if req.DryRun || err != nil {
 			return res, append(warnings, w...), err
 		}
@@ -408,7 +408,7 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 			return fail(err)
 		}
 	}
-	p, err := r.planAnchor(ctx, s, t.sha, b, false)
+	p, err := r.planAnchor(ctx, s, t.sha, b, false, req.NewBranch)
 	if err != nil {
 		return fail(err)
 	}
@@ -454,7 +454,7 @@ func (r *Repo) attach(ctx context.Context, req AssignRequest, c choice) (AssignR
 	}
 	// Committed: from here on every result says attached, errors included.
 	res.Attached, res.Lease = true, lease
-	rows, rep, err := r.settle(ctx, s, b)
+	rows, rep, err := r.settle(ctx, s, b, req.NewBranch)
 	if err != nil {
 		return res, warnings, changed(err)
 	}
@@ -474,7 +474,7 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 	res := newResult(s, req.Branch, t)
 	res.Head, res.DryRun = s.wt.Head, req.DryRun
 	if req.DryRun || req.Gate != nil {
-		w, err := r.preview(ctx, &res, s, s.wt.Head)
+		w, err := r.preview(ctx, &res, s, s.wt.Head, false)
 		if req.DryRun || err != nil {
 			return res, w, err
 		}
@@ -512,7 +512,7 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 	if stripped {
 		warnings = append(warnings, "repaired: removed the upstream of "+req.Branch+" (it tracked origin's default branch; invariant I1)")
 	}
-	rows, rep, err := r.settle(ctx, s, req.Branch)
+	rows, rep, err := r.settle(ctx, s, req.Branch, false)
 	if err != nil {
 		return res, nil, err
 	}
@@ -523,7 +523,8 @@ func (r *Repo) keep(ctx context.Context, req AssignRequest, s Slot) (AssignResul
 // settle brings a slot that holds branch to invariant I1 where it can:
 // it materializes the active submodules of the parent's HEAD and anchors
 // every one not yet on branch, undoing its own steps if one fails.
-func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleResult, *matReport, error) {
+// newBranch: branch was just created by assign --new-branch (planAnchor).
+func (r *Repo) settle(ctx context.Context, s Slot, branch string, newBranch bool) ([]SubmoduleResult, *matReport, error) {
 	rep, err := r.materialize(ctx, s)
 	if err != nil {
 		return nil, nil, err
@@ -532,7 +533,7 @@ func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleRe
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := r.planAnchor(ctx, s, head, branch, false)
+	p, err := r.planAnchor(ctx, s, head, branch, false, newBranch)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -551,8 +552,8 @@ func (r *Repo) settle(ctx context.Context, s Slot, branch string) ([]SubmoduleRe
 
 // preview fills a dry run's submodule plan: the rows a real run would
 // report, planned from the slot as it is (nothing is cloned or fetched).
-func (r *Repo) preview(ctx context.Context, res *AssignResult, s Slot, target string) ([]string, error) {
-	p, err := r.planAnchor(ctx, s, target, res.Branch, true)
+func (r *Repo) preview(ctx context.Context, res *AssignResult, s Slot, target string, newBranch bool) ([]string, error) {
+	p, err := r.planAnchor(ctx, s, target, res.Branch, true, newBranch)
 	if err != nil {
 		return nil, err
 	}
