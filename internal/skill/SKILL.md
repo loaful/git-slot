@@ -44,7 +44,7 @@ description: Drive the git-slot CLI, which keeps a pool of warm git worktrees (s
   - `<branch>` (branch): the local branch; created --no-track from the start point when it does not exist
   - `--from`: start a new branch here instead of origin's default branch
   - `--slot`: use this free slot instead of the lowest one
-  - `--new-branch`: only create a new branch: refuse branch_exists when a local branch, origin's namesake, or a worktree holding it exists; submodule origins are not asked for it, so each submodule's branch starts at the commit its parent records
+  - `--new-branch`: only create a new branch: refuse branch_exists when a local branch, origin's namesake, or a worktree holding it exists; submodule origins are not asked for it, so each submodule's branch starts at the commit its parent records unless the submodule already has a local branch of that name
   - `--dry-run`: report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing
   - `--wait`: how long to wait for another git-slot to release a lock before resource_locked
   - `--timeout`: give up when the whole command (network included) takes longer
