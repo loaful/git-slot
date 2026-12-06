@@ -27,7 +27,7 @@ func slotVerbs() []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "from", Kind: registry.FlagString, Input: sanitize.Rev, Help: "start a new branch here instead of origin's default branch"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.Slot, Help: "use this free slot instead of the lowest one"},
-				{Name: "new-branch", Kind: registry.FlagBool, Help: "only create a new branch: refuse branch_exists when a local branch, origin's namesake, or a worktree holding it exists"},
+				{Name: "new-branch", Kind: registry.FlagBool, Help: "only create a new branch: refuse branch_exists when a local branch, origin's namesake, or a worktree holding it exists; submodule origins are not asked for it, so each submodule's branch starts at the commit its parent records unless the submodule already has a local branch of that name"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "report the slot, start point, and per-submodule plan (materialize and anchor actions) the run would apply; change nothing"},
 				wait,
 				{Name: "timeout", Kind: registry.FlagDuration, Default: "2m", Help: "give up when the whole command (network included) takes longer"},

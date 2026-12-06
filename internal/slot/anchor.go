@@ -107,7 +107,13 @@ type plan struct {
 // slot is planned as materialize would leave it (Materialize says how),
 // read from its store or slot 0's, so a dry run shows the plan a real run
 // applies.
-func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dry bool) (*plan, error) {
+//
+// newBranch (assign --new-branch) never asks a submodule's origin: b is
+// new, so T is only this slot's local b, and every other submodule's b is
+// created at G. That spares one network round trip (ls-remote, then a
+// fetch when origin has b) per submodule, one after another; I1 holds
+// either way, since b starts at G or already contains it.
+func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dry, newBranch bool) (*plan, error) {
 	root, err := r.rootFrame(ctx, s)
 	if err != nil {
 		return nil, err
@@ -150,7 +156,7 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dr
 				p.rows = append(p.rows, row)
 				continue
 			}
-			st, why, err := r.planSub(ctx, sm, how, f, curHead, branch, dry)
+			st, why, err := r.planSub(ctx, sm, how, f, curHead, branch, dry, newBranch)
 			if err != nil {
 				return err
 			}
@@ -187,7 +193,8 @@ func (r *Repo) planAnchor(ctx context.Context, s Slot, target, branch string, dr
 // planSub decides sm's step. A nil step with a reason leaves sm as it is.
 // how is sm's materialize action; for a dry run of one not yet present,
 // refs are read from its store (heal, reattach), and a new clone has none.
-func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, containerHead, branch string, dry bool) (*step, string, error) {
+// newBranch: origin is not asked for branch (see planAnchor).
+func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, containerHead, branch string, dry, newBranch bool) (*step, string, error) {
 	q := sm.git
 	fresh := how == MatCloneSeed || how == MatCloneOrigin
 	if how == MatHeal || how == MatReattach {
@@ -245,6 +252,9 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		// A new clone has no local branch: it is created at G unless
 		// origin has b, which only the clone can weigh against G.
 		st.action, st.at = ActionCreated, sm.gitlink
+		if newBranch {
+			return st, "", nil
+		}
 		if how == MatCloneOrigin {
 			return st, "planned before cloning: origin/" + branch + " is checked once origin is cloned", nil
 		}
@@ -269,7 +279,7 @@ func (r *Repo) planSub(ctx context.Context, sm *sub, how string, f frame, contai
 		return nil, "", err
 	}
 	t, hasT := local, hasLocal
-	if !hasT {
+	if !hasT && !newBranch {
 		if t, hasT, _, err = originBranch(ctx, q, branch, !dry); err != nil {
 			return nil, "", err
 		}
