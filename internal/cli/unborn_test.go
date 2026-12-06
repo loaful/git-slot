@@ -425,3 +425,33 @@ func TestSubmoduleReintroducedOrphanWithACommitIsRefused(t *testing.T) {
 		t.Fatalf("the orphan changed:\n%s\nwant\n%s", after, before)
 	}
 }
+
+// TestSubmoduleNewBranchHealsAStillbornSlot is the OWL-42 incident: a
+// cancelled cold assign left slot 1 free with a stillborn submodule clone,
+// and the retry (rex-amq-adapter's epic open) runs assign --new-branch. The
+// dry run and the run take slot 1, heal the clone, and anchor it on the new
+// branch at its gitlink, and ls shows both slots attached and clean.
+func TestSubmoduleNewBranchHealsAStillbornSlot(t *testing.T) {
+	w := newSubWorld(t)
+	data(t, w.do("assign", "a1"))
+	data(t, w.do("assign", "a2"))
+	w.park(1, "a1")
+	w.stillborn(1, "origin", w.b)
+	g := w.gitlink(w.slot(1), "HEAD", "libs/b")
+
+	dry := data(t, w.do("assign", "nb", "--new-branch", "--dry-run"))
+	if row := subRows(t, dry)["libs/b"]; dry["slot"] != float64(1) || row["materialize"] != "heal" || row["head"] != g {
+		t.Fatalf("dry run: %v", dry)
+	}
+	res := data(t, w.do("assign", "nb", "--new-branch"))
+	if row := subRows(t, res)["libs/b"]; res["slot"] != float64(1) || res["attached"] != true || row["state"] != "anchored" {
+		t.Fatalf("assign --new-branch: %v", res)
+	}
+	if on, head := w.head(filepath.Join(w.slot(1), "libs/b")); on != "nb" || head != g {
+		t.Fatalf("libs/b on %q at %s, want nb at %s", on, head, g)
+	}
+	ls := rows(t, w.do("ls"))
+	if ls[0]["state"] != "attached" || len(ls[0]["problems"].([]any)) != 0 || ls[1]["state"] != "attached" {
+		t.Fatalf("ls after the retry: %v", ls)
+	}
+}
