@@ -2,11 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/gitx"
 	"github.com/loaful/git-slot/internal/registry"
 	"github.com/loaful/git-slot/internal/tui"
 )
@@ -45,7 +48,9 @@ func runTui(env *registry.Env, _ registry.Input) (registry.Result, error) {
 		return registry.Result{}, envelope.New(envelope.CodeTTYRequired, "cannot open the controlling terminal: %v", err)
 	}
 	defer term.Close()
-	c, chosen, err := tui.Run(newVerbBackend(env), term, term)
+	backend := newVerbBackend(env)
+	defer backend.Close()
+	c, chosen, err := tui.Run(backend, term, term)
 	if err != nil {
 		return registry.Result{}, envelope.New(envelope.CodeInternal, "the terminal interface failed: %v", err)
 	}
@@ -63,14 +68,23 @@ type verbBackend struct {
 	reg  *registry.Registry
 	proc Process
 	dir  string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
 }
 
 var _ tui.Backend = (*verbBackend)(nil)
 
 func newVerbBackend(env *registry.Env) *verbBackend {
 	getenv := env.Getenv
+	// Bubble Tea owns SIGINT and SIGTERM so terminal restoration finishes before
+	// exit; Close cancels ctx and waits for any active git subprocess cleanup.
+	ctx, cancel := context.WithCancel(gitx.WithoutInterruptSignals(env.Context()))
 	return &verbBackend{
-		reg: env.Registry, dir: env.Dir,
+		reg: env.Registry, dir: env.Dir, ctx: ctx, cancel: cancel,
 		proc: Process{
 			// The interface's own assign must not hand a cd to the shell; only
 			// the slot the user chooses does.
@@ -85,10 +99,30 @@ func newVerbBackend(env *registry.Env) *verbBackend {
 	}
 }
 
+// Close cancels every in-flight verb and waits for its subprocess cleanup to
+// complete before the TUI exits.
+func (b *verbBackend) Close() {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	b.cancel()
+	b.wg.Wait()
+}
+
 // call runs one verb and decodes its data into out (nil: ignore the data).
 func (b *verbBackend) call(out any, args ...string) error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return context.Canceled
+	}
+	b.wg.Add(1)
+	b.mu.Unlock()
+	defer b.wg.Done()
+
 	var stdout, stderr bytes.Buffer
 	p := b.proc
+	p.Ctx = b.ctx
 	p.Args = append([]string{"--json"}, args...)
 	if b.dir != "" {
 		p.Args = append([]string{"--json", "-C", b.dir}, args...)

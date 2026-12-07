@@ -135,11 +135,12 @@ func openRepo(ctx context.Context, env *registry.Env) (*slot.Repo, error) {
 	return slot.Open(ctx, dir, nil)
 }
 
-func withTimeout(in registry.Input) (context.Context, context.CancelFunc) {
+func withTimeout(env *registry.Env, in registry.Input) (context.Context, context.CancelFunc) {
+	base := env.Context()
 	if d := in.Duration("timeout"); d > 0 {
-		return context.WithTimeout(context.Background(), d)
+		return context.WithTimeout(base, d)
 	}
-	return context.WithCancel(context.Background())
+	return context.WithCancel(base)
 }
 
 func slotFlag(in registry.Input) *int {
@@ -152,7 +153,7 @@ func slotFlag(in registry.Input) *int {
 }
 
 func runAssign(env *registry.Env, in registry.Input) (registry.Result, error) {
-	ctx, cancel := withTimeout(in)
+	ctx, cancel := withTimeout(env, in)
 	defer cancel()
 	repo, err := openRepo(ctx, env)
 	if err != nil {
@@ -321,7 +322,7 @@ func runLs(env *registry.Env, in registry.Input) (registry.Result, error) {
 			}
 		}
 	}
-	ctx := context.Background()
+	ctx := env.Context()
 	repo, err := openRepo(ctx, env)
 	if err != nil {
 		return registry.Result{}, err
@@ -416,7 +417,7 @@ func driftText(d slot.SubmoduleDrift) string {
 }
 
 func runPath(env *registry.Env, in registry.Input) (registry.Result, error) {
-	ctx := context.Background()
+	ctx := env.Context()
 	repo, err := openRepo(ctx, env)
 	if err != nil {
 		return registry.Result{}, err
@@ -431,7 +432,7 @@ func runPath(env *registry.Env, in registry.Input) (registry.Result, error) {
 func textPath(d any) string { return d.(slot.Location).Path }
 
 func runPark(env *registry.Env, in registry.Input) (registry.Result, error) {
-	ctx, cancel := withTimeout(in)
+	ctx, cancel := withTimeout(env, in)
 	defer cancel()
 	repo, err := openRepo(ctx, env)
 	if err != nil {
@@ -597,7 +598,7 @@ func short(sha string) string {
 const defaultTimeout = 2 * time.Minute
 
 func runRemove(env *registry.Env, in registry.Input) (registry.Result, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	ctx, cancel := context.WithTimeout(env.Context(), defaultTimeout)
 	defer cancel()
 	repo, err := openRepo(ctx, env)
 	if err != nil {

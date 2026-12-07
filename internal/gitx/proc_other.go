@@ -2,8 +2,13 @@
 
 package gitx
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
 func configureProcessGroup(*exec.Cmd) {}
 
-func watchGroup(int) func() { return func() {} }
+func watchGroup(context.Context, int) func(error) bool {
+	return func(error) bool { return false }
+}
