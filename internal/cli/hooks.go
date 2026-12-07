@@ -251,7 +251,7 @@ func textHookLs(d any) string {
 }
 
 func openHookContext(env *registry.Env) (*slot.Repo, hookContext, error) {
-	repo, err := openRepo(context.Background(), env)
+	repo, err := openRepo(env.Context(), env)
 	if err != nil {
 		return nil, hookContext{}, err
 	}
@@ -299,7 +299,7 @@ func runHookRun(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, registry.Usage([]string{"hook", "run"}, "unknown phase %q; phases: %s", phase, phaseList())
 	}
 	n, _ := sanitize.SlotNumber(in.Arg("slot"))
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	ctx, cancel := context.WithTimeout(env.Context(), defaultTimeout)
 	defer cancel()
 	repo, hc, err := openHookContext(env)
 	if err != nil {

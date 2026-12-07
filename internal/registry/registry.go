@@ -6,6 +6,7 @@
 package registry
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strconv"
@@ -185,6 +186,16 @@ type Env struct {
 	// OpenTerminal opens the controlling terminal for an interactive verb;
 	// nil means there is none.
 	OpenTerminal func() (io.ReadWriteCloser, error)
+	// Ctx is the invocation context; nil means context.Background().
+	Ctx context.Context
+}
+
+// Context returns e.Ctx when set, else context.Background().
+func (e *Env) Context() context.Context {
+	if e != nil && e.Ctx != nil {
+		return e.Ctx
+	}
+	return context.Background()
 }
 
 // WorkDir resolves -C against Cwd and requires an existing directory.

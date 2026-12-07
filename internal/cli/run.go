@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +27,8 @@ type Process struct {
 	// OpenTerminal opens the controlling terminal for the tui; nil means
 	// there is none, so tests never draw on a real one.
 	OpenTerminal func() (io.ReadWriteCloser, error)
+	// Ctx bounds the invocation; nil means context.Background().
+	Ctx context.Context
 }
 
 // Main runs the real process and returns its exit status.
@@ -116,7 +119,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	}
 	env := &registry.Env{
 		Getenv: p.Getenv, Home: p.Home, Cwd: p.Cwd, Dir: g.Dir, Now: p.Now,
-		TTY: p.Streams.OutTTY, NoInput: g.NoInput, Registry: reg, OpenTerminal: p.OpenTerminal,
+		TTY: p.Streams.OutTTY, NoInput: g.NoInput, Registry: reg, OpenTerminal: p.OpenTerminal, Ctx: p.Ctx,
 	}
 	res, err := verb.Run(env, inv.Input)
 	// A verb that reached its target hands off its directory, also when an

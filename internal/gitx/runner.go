@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/loaful/git-slot/internal/envelope"
 	"github.com/loaful/git-slot/internal/sanitize"
@@ -88,7 +89,34 @@ func (r Runner) NoFetch() Runner { r.noFetch = true; return r }
 // grafts, and no lazy fetch of a partial clone's missing objects.
 func (r Runner) Proof() Runner { r.proof = true; return r }
 
-const maxStderr = 4 << 10
+type withoutInterruptSignalsKey struct{}
+
+// WithoutInterruptSignals marks ctx as belonging to a caller (such as the TUI)
+// that owns SIGINT and SIGTERM handling and cancels ctx on shutdown. Runner
+// still isolates git in its own process group, kills the group when ctx ends,
+// and forwards SIGHUP/SIGQUIT, without re-raising SIGINT/SIGTERM to the
+// process.
+func WithoutInterruptSignals(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, withoutInterruptSignalsKey{}, true)
+}
+
+func withoutInterruptSignals(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(withoutInterruptSignalsKey{}).(bool)
+	return v
+}
+
+const (
+	maxStderr = 4 << 10
+	// waitDelay bounds how long exec waits for inherited stdio pipes to close
+	// after git exits or is killed (matching internal/hook/runner.go).
+	waitDelay = 2 * time.Second
+)
 
 // Run checks c and runs it with stdin closed, returning stdout. A refused
 // argv is a programming error (internal); a failing git is git_failed with
@@ -125,9 +153,20 @@ func (r Runner) exec(ctx context.Context, c Cmd) ([]byte, int, error) {
 	cmd.Env = r.environ()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	cmd.WaitDelay = waitDelay
+	configureProcessGroup(cmd)
+	err := cmd.Start()
+	var killedByCtx bool
 	if err == nil {
+		stop := watchGroup(ctx, cmd.Process.Pid)
+		err = cmd.Wait()
+		killedByCtx = stop(err)
+	}
+	if err == nil && !killedByCtx {
 		return stdout.Bytes(), 0, nil
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	status, failure := r.failed(ctx, c, err, stderr.String())
 	return nil, status, failure
