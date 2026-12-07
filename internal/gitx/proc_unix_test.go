@@ -417,6 +417,59 @@ func TestRunnerCancellationKillsSameGroupOrphanAfterGitExits(t *testing.T) {
 	})
 }
 
+// TestRunnerNonCancelledFailureKeepsDetachedStdioHelper verifies S1-6: an
+// ordinary non-cancelled git failure whose stdio pipes drained cleanly does
+// not SIGKILL background helpers that already closed stdio.
+func TestRunnerNonCancelledFailureKeepsDetachedStdioHelper(t *testing.T) {
+	env := testEnv(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	git(t, env, root, "init", "-q", "-b", "main", repo)
+	git(t, env, repo, "config", "ssh.variant", "ssh")
+	git(t, env, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "root")
+	git(t, env, repo, "remote", "add", "origin", "ssh://git@example.invalid/repo.git")
+
+	marker := filepath.Join(t.TempDir(), "helper.done")
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	cleanupPIDFile(t, pidFile)
+	sshScript := filepath.Join(t.TempDir(), "audit-ssh.sh")
+	body := fmt.Sprintf("(sleep 0.25; echo ok > '%s.tmp'; mv '%s.tmp' '%s') </dev/null >/dev/null 2>&1 &\npid=$!\necho \"$pid\" > '%s.tmp'\nmv '%s.tmp' '%s'\nexit 1\n",
+		marker, marker, marker, pidFile, pidFile, pidFile)
+	if err := os.WriteFile(sshScript, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Runner{
+		Dir:     repo,
+		Environ: append(append([]string(nil), env...), "GIT_SSH_COMMAND="+fmt.Sprintf("/bin/sh '%s'", sshScript)),
+	}
+	c, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, _, err := r.RemoteHead(c)
+	elapsed := time.Since(start)
+	var e *envelope.Error
+	if !errors.As(err, &e) || e.Code != envelope.CodeGitFailed {
+		t.Fatalf("want git_failed on non-cancelled SSH exit 1, got %v (elapsed=%v)", err, elapsed)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("ordinary git failure waited unexpectedly long: %v", elapsed)
+	}
+	pid := waitForPIDFile(t, pidFile, time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if b, rerr := os.ReadFile(marker); rerr == nil && strings.TrimSpace(string(b)) == "ok" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stdio-detached helper (pid=%d) was killed on an ordinary non-cancelled git failure", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	assertProcessDead(t, pid, 2*time.Second)
+}
+
 // TestRunnerWaitDelayUnblocksEscapedGrandchild verifies that even if a
 // grandchild escapes the process group via setsid while holding inherited
 // stdout/stderr open, WaitDelay closes the pipes and returns cancelled instead

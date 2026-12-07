@@ -21,11 +21,11 @@ const (
 	tuiSignalHelperOutEnv  = "GIT_SLOT_TUI_SIGNAL_HELPER_OUT"
 )
 
-// TestTuiCtrlCKillsInFlightTransportAndExitsCleanly verifies S1-2: pressing
-// Ctrl-C (raw 0x03) in the TUI while Assign is fetching restores the alternate
-// screen, exits 0, and cancels + reaps the isolated git/transport subprocess
-// group before returning.
-func TestTuiCtrlCKillsInFlightTransportAndExitsCleanly(t *testing.T) {
+// TestPlainTuiCtrlCKillsInFlightTransportAndExitsCleanly verifies S1-2:
+// pressing Ctrl-C (raw 0x03) in the TUI while Assign is fetching restores the
+// alternate screen, exits 0, and cancels + reaps the isolated git/transport
+// subprocess group before returning.
+func TestPlainTuiCtrlCKillsInFlightTransportAndExitsCleanly(t *testing.T) {
 	w := newRepoWorld(t)
 	pidFile := setupSlowSSH(t, w)
 
@@ -67,8 +67,8 @@ func TestTuiCtrlCKillsInFlightTransportAndExitsCleanly(t *testing.T) {
 }
 
 // TestTuiSignalHelperSubprocess is invoked as an isolated subprocess by
-// TestTuiSignalsRestoreTerminalAndKillTransport so OS signals target only the
-// TUI process under test.
+// TestPlainTuiSignalsRestoreTerminalAndKillTransport so OS signals target only
+// the TUI process under test.
 func TestTuiSignalHelperSubprocess(t *testing.T) {
 	repo := os.Getenv(tuiSignalHelperRepoEnv)
 	outPath := os.Getenv(tuiSignalHelperOutEnv)
@@ -109,12 +109,12 @@ func TestTuiSignalHelperSubprocess(t *testing.T) {
 	os.Exit(code)
 }
 
-// TestTuiSignalsRestoreTerminalAndKillTransport verifies S1-3: Bubble Tea
+// TestPlainTuiSignalsRestoreTerminalAndKillTransport verifies S1-3: Bubble Tea
 // remains the sole SIGINT/SIGTERM owner in the TUI so terminal restoration
 // (alternate screen exit) finishes before exit and matches baseline exit codes
 // (0 on SIGTERM, 1 on SIGINT), while backend shutdown still kills the isolated
 // transport subprocess group.
-func TestTuiSignalsRestoreTerminalAndKillTransport(t *testing.T) {
+func TestPlainTuiSignalsRestoreTerminalAndKillTransport(t *testing.T) {
 	cases := []struct {
 		name     string
 		sig      syscall.Signal

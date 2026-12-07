@@ -182,9 +182,10 @@ func watchGroup(ctx context.Context, pid int) func(cmdErr error) (killedByCtx bo
 			close(ctxDone)
 			<-ctxFinished
 		}
-		if cmdErr != nil {
-			// Reap any same-group descendant still alive after a failed or
-			// WaitDelay-aborted command before releasing the group.
+		if errors.Is(cmdErr, exec.ErrWaitDelay) {
+			// Reap any same-group descendant that held inherited stdio pipes
+			// open past WaitDelay. Ordinary completed git failures with drained
+			// pipes are left alone.
 			_ = killProcessGroup(pid)
 		}
 		stopInterrupt()
