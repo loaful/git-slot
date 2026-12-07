@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/loaful/git-slot/internal/envelope"
 	"github.com/loaful/git-slot/internal/sanitize"
@@ -88,7 +89,12 @@ func (r Runner) NoFetch() Runner { r.noFetch = true; return r }
 // grafts, and no lazy fetch of a partial clone's missing objects.
 func (r Runner) Proof() Runner { r.proof = true; return r }
 
-const maxStderr = 4 << 10
+const (
+	maxStderr = 4 << 10
+	// waitDelay bounds how long exec waits for inherited stdio pipes to close
+	// after git exits or is killed (matching internal/hook/runner.go).
+	waitDelay = 2 * time.Second
+)
 
 // Run checks c and runs it with stdin closed, returning stdout. A refused
 // argv is a programming error (internal); a failing git is git_failed with
@@ -125,7 +131,14 @@ func (r Runner) exec(ctx context.Context, c Cmd) ([]byte, int, error) {
 	cmd.Env = r.environ()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	cmd.WaitDelay = waitDelay
+	configureProcessGroup(cmd)
+	err := cmd.Start()
+	if err == nil {
+		stop := watchGroup(cmd.Process.Pid)
+		err = cmd.Wait()
+		stop()
+	}
 	if err == nil {
 		return stdout.Bytes(), 0, nil
 	}
