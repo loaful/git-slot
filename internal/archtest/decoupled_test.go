@@ -13,7 +13,7 @@ import (
 
 // envKeys are the only environment variables git-slot reads (spec I7):
 // its own, plus the agent trace id R7 names. Another tool's variable
-// (ME_UNATTENDED, XDG_*, a CI flag) reaches git-slot only through a hook's
+// (ME_LANE, XDG_*, a CI flag) reaches git-slot only through a hook's
 // stdin plan, never through git-slot itself. git and hook children inherit
 // the environment; that is passing it on, not reading it.
 var envKeys = map[string]bool{
@@ -26,7 +26,7 @@ const envOwner = "internal/cli"
 
 // foreignConcepts are other tools' files and ecosystem names that non-test
 // source must not even mention (spec I7 and the goal contract's boundary).
-var foreignConcepts = regexp.MustCompile(`ME_UNATTENDED|git-command\.toml|wt\.toml|\.superset|git-slot\.json|node_modules|\.gradle`)
+var foreignConcepts = regexp.MustCompile(`ME_LANE|git-command\.toml|wt\.toml|\.superset|git-slot\.json|node_modules|\.gradle`)
 
 func decoupledViolations(t *testing.T, root string) []string {
 	t.Helper()
@@ -185,10 +185,11 @@ func TestDecoupledCatchesPlantedViolations(t *testing.T) {
 		"internal/e/e.go":      "package e\nimport \"os\"\nfunc E() (string, bool) { return os.LookupEnv(\"GIT_SLOT_STATE_DIR\") }\n",
 		"internal/f/f.go":      "package f\nfunc F(getenv func(string) string, k string) string { return getenv(k + \"X\") }\n",
 		"internal/cli/x.go":    "package cli\nimport \"os\"\nconst own = \"GIT_SLOT_CD_FILE\"\nvar G = os.Getenv\nfunc X() string { return G(own) }\nfunc W(getenv func(string) string) func(string) string { return func(k string) string { return getenv(k) } }\nfunc T(getenv func(string) string) string { return getenv(\"AGENT_TRACE_ID\") }\n",
-		"internal/g/g_test.go": "package g\nimport \"os\"\nvar U = os.Getenv(\"ME_UNATTENDED\")\n",
+		"internal/g/g_test.go": "package g\nimport \"os\"\nvar U = os.Getenv(\"ME_LANE\")\n",
+		"internal/h/h.go":      "package h\n// hooks see ME_LANE=delegated\nvar H = 1\n",
 	})
 	bad := decoupledViolations(t, root)
-	for _, want := range []string{"internal/a/a.go", "internal/b/b.go", "internal/c/c.go", "internal/d/d.go", "internal/e/e.go", "internal/f/f.go"} {
+	for _, want := range []string{"internal/a/a.go", "internal/b/b.go", "internal/c/c.go", "internal/d/d.go", "internal/e/e.go", "internal/f/f.go", "internal/h/h.go"} {
 		if !containsFile(bad, want) {
 			t.Errorf("planted violation in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
 		}
