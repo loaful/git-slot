@@ -13,7 +13,7 @@ import (
 )
 
 // TestMain isolates the whole package: the process env points at
-// throwaway state and git config, and no test depends on ME_UNATTENDED.
+// throwaway state and git config, and no test depends on ME_LANE.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "git-slot-cli-test-")
 	if err != nil {
@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("GIT_SLOT_STATE_DIR", dir)
 	os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	os.Unsetenv("ME_UNATTENDED")
+	os.Unsetenv("ME_LANE")
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
