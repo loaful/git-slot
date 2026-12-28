@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -183,7 +184,9 @@ func TestParkSubmoduleDryRunReadsSlot0(t *testing.T) {
 func TestParkDryRunEndsItsQuestionToOrigin(t *testing.T) {
 	w := newRepoWorld(t)
 	data(t, w.do("assign", "feat"))
-	pidFile := setupSlowSSHBody(t, w, "sleep 60 &\npid=$!\necho \"$pid\" > '%s.tmp'\nmv '%s.tmp' '%s'\nwait \"$pid\"\n")
+	// The transport has its own process group; it ends by itself soon after a
+	// test process that was killed.
+	pidFile := setupSlowSSHBody(t, w, "i=0; while [ $i -lt 300 ] && kill -0 "+strconv.Itoa(os.Getpid())+" 2>/dev/null; do sleep 0.2; i=$((i+1)); done &\npid=$!\necho \"$pid\" > '%s.tmp'\nmv '%s.tmp' '%s'\nwait \"$pid\"\n")
 	start := time.Now()
 	wantError(t, w.do("park", "1", "--dry-run", "--lease", strings.Repeat("ab", 16)), 5, codeLeaseMismatch)
 	if took := time.Since(start); took > 30*time.Second {
