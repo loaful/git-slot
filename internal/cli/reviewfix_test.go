@@ -947,6 +947,8 @@ func TestReviewfixFetchTagsKeepsOtherRemote(t *testing.T) {
 	if after := refs(); after != before {
 		t.Fatalf("a dry run fetched:\n%s\n->\n%s", before, after)
 	}
+	// Park fetches a submodule's origin only when the submodule moves.
+	w.bumpAtOrigin("libs/b", w.b)
 	wantOK(t, w.do("park", "1"))
 	if got := w.git(b, "rev-parse", "refs/remotes/origin-tags/release"); got != unique {
 		t.Fatalf("park's fetch overwrote remote origin-tags' ref: %s -> %s", unique, got)

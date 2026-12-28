@@ -96,24 +96,6 @@ func TestParkSubmoduleFetchesOnlyWhatMoves(t *testing.T) {
 	}
 }
 
-// bumpAtOrigin commits to a submodule's origin and records that commit on
-// the parent's origin/main, as a merged update does; no local repository
-// sees either. It returns the commit.
-func (w *subWorld) bumpAtOrigin(path, origin string) string {
-	w.t.Helper()
-	sm, p := filepath.Join(w.root, "bump-sub"), filepath.Join(w.root, "bump-parent")
-	w.git(w.root, "clone", "-q", origin, sm)
-	w.write(filepath.Join(sm, "bumped.txt"), "x\n")
-	w.git(sm, "add", ".")
-	next := w.commit(sm, "newer")
-	w.git(sm, "push", "-q", "origin", "main")
-	w.git(w.root, "clone", "-q", w.origin, p)
-	w.git(p, "update-index", "--cacheinfo", "160000,"+next+","+path)
-	w.git(p, "commit", "-q", "-m", "bump "+path)
-	w.git(p, "push", "-q", "origin", "main")
-	return next
-}
-
 // TestParkSubmoduleDryRunReadsSlot0: origin's main records a newer commit
 // of a submodule. A park fetches it; a dry run must not refuse what the
 // park would release: it reads the commit in slot 0's store, and when that
