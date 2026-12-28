@@ -375,12 +375,11 @@ func (r *Repo) targetAhead(ctx context.Context) (wait func() (StartEcho, []strin
 // parkMembers lists the slot's members, parent first and every submodule
 // before its own, each with its release target: R' for the parent, and
 // for a submodule the commit its container's target records (fetched into
-// its store when missing and fetch is set). With fetch, a submodule's
+// its store when missing and fetch is set). With fetch, each submodule's
 // origin branches are fetched first, so its remote-tracking refs say what
-// origin has; one that is released at the commit it is on, which its origin
-// is already known to have, needs no fetch: nothing in it moves. A
-// submodule the container's target no longer declares is an orphan,
-// released at its own tip.
+// origin has now: also those of a submodule that does not move, whose origin
+// may have dropped the commit since. A submodule the container's target no
+// longer declares is an orphan, released at its own tip.
 func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch bool) ([]*parkMember, error) {
 	pg := r.git.In(s.Path)
 	on, head, err := pg.HeadBranch(ctx)
@@ -415,7 +414,7 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 	}
 	// A submodule's target hangs on its container's, so the containers go
 	// level by level, and the submodules of one level at the same time.
-	rel := release{start: start, fetch: fetch, network: make(chan struct{}, networkJobs)}
+	rel := release{start: start, fetch: fetch}
 	for level := []*parkMember{parentM}; len(level) > 0; {
 		if err := each(len(level), func(i int) error {
 			c := level[i]
@@ -448,9 +447,8 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 // release is what the members of one park are released by.
 type release struct {
 	start StartEcho
-	// fetch: the park runs, so origins may be fetched, networkJobs at once.
-	fetch   bool
-	network chan struct{}
+	// fetch: the park runs, so origins are asked.
+	fetch bool
 }
 
 // local: no origin, the slot is released onto slot 0's branch.
@@ -466,26 +464,9 @@ func (l release) aim(ctx context.Context, cont, m *parkMember) error {
 		return nil
 	}
 	offline := ""
-	switch {
-	case !l.fetch:
-	case declared && g == m.tip && !l.local():
-		proven, err := sm.onOrigin(ctx, g)
-		if err != nil {
-			return err
-		}
-		if proven {
-			m.target, m.base = g, g
-			return nil
-		}
-		fallthrough
-	default:
-		done, err := acquire(ctx, l.network)
-		if err != nil {
-			return err
-		}
-		offline, err = sm.fetchOrigin(ctx)
-		done()
-		if err != nil {
+	if l.fetch {
+		var err error
+		if offline, err = sm.fetchOrigin(ctx); err != nil {
 			return err
 		}
 	}
@@ -518,7 +499,7 @@ func (l release) aim(ctx context.Context, cont, m *parkMember) error {
 		if !here {
 			return l.aimInSeed(ctx, m)
 		}
-	} else if err := sm.ensureCommit(ctx, g, l.network); err != nil {
+	} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
 		return envelope.New(envelope.CodePreconditionFailed, "submodule %s: %s records %s, which neither this slot, slot 0, nor its origin has", sm.rel, records, short(g)).
 			WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
 	}

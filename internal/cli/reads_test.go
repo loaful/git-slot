@@ -73,26 +73,33 @@ func TestSubmoduleReadsPerMember(t *testing.T) {
 	}
 }
 
-// TestParkSubmoduleFetchesOnlyWhatMoves: a submodule released at the commit
-// it is on, which its origin is known to have, is not fetched; one that
-// moves is, and the network is not asked for the others.
-func TestParkSubmoduleFetchesOnlyWhatMoves(t *testing.T) {
+// TestParkSubmoduleAsksOriginAgain: a commit that was pushed once, and that
+// origin's main records, is not delivered when its submodule's origin has
+// dropped it since. The slot's own refs still say origin has it, so park asks
+// every submodule's origin, also of one that is released where it is.
+func TestParkSubmoduleAsksOriginAgain(t *testing.T) {
 	w := newSubWorld(t)
 	data(t, w.do("assign", "feat"))
+	s := w.slot(1)
+	b := filepath.Join(s, "libs/b")
+	had := w.git(w.b, "rev-parse", "main")
+	tip := w.commit(b, "pushed, then dropped")
+	w.git(b, "push", "-q", "origin", "feat:main")
+	w.git(s, "add", "libs/b")
+	w.git(s, "commit", "-q", "-m", "record it")
+	w.git(s, "push", "-q", "origin", "feat:main")
+	w.git(w.b, "update-ref", "refs/heads/main", had)
+
 	calls := w.countOrigins(1)
-	data(t, w.do("park", "1"))
-	if n := calls(); n != 0 {
-		t.Errorf("park asked submodule origins %d times, though no submodule moves", n)
+	e := wantError(t, w.do("park", "1"), 5, envelope.CodeUnpushedCommits)
+	if ms := e["details"].(map[string]any)["members"].([]any); len(ms) != 1 || ms[0].(map[string]any)["member"] != "libs/b" {
+		t.Errorf("only libs/b is in the way: %v", ms)
 	}
-	data(t, w.do("assign", "feat", "--new-branch"))
-	next := w.bumpAtOrigin("libs/b", w.b)
-	before := calls()
-	data(t, w.do("park", "1"))
-	if n := calls() - before; n < 1 || n > 2 {
-		t.Errorf("park asked submodule origins %d times for the one that moves", n)
+	if on, head := w.head(b); on != "feat" || head != tip {
+		t.Errorf("libs/b on %q at %s, want feat at %s", on, head, tip)
 	}
-	if _, head := w.head(filepath.Join(w.slot(1), "libs/b")); head != next {
-		t.Errorf("libs/b at %s, want %s", head, next)
+	if n := calls(); n < 3 {
+		t.Errorf("park asked %d submodule origins, want all 3", n)
 	}
 }
 
