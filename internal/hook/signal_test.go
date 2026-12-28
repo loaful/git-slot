@@ -35,39 +35,55 @@ func TestMain(m *testing.M) {
 // TestHookInterruptKillsTheGroupAndStillExitsBySignal: the hook has its
 // own session, so a Ctrl-C at the terminal reaches git-slot, not the hook.
 // git-slot then kills the hook's whole group and dies of the same signal,
-// as it would without a hook running.
+// as it would without a hook running. One run does not show a git-slot
+// that exits before the signal it sent itself arrives, so several run at
+// once, each signal many times.
 func TestHookInterruptKillsTheGroupAndStillExitsBySignal(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
-		dir := t.TempDir()
-		cmd := exec.Command(os.Args[0], "-test.run=^$")
-		cmd.Env = append(os.Environ(), helperEnv+"="+dir)
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		var child int
-		for deadline := time.Now().Add(10 * time.Second); child == 0; time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				_ = cmd.Process.Kill()
-				t.Fatal("helper never started its hook")
+	const workers, rounds = 8, 25
+	for w := range workers {
+		t.Run(strconv.Itoa(w), func(t *testing.T) {
+			t.Parallel()
+			for range rounds {
+				interruptHook(t, syscall.SIGINT)
+				interruptHook(t, syscall.SIGTERM)
 			}
-			if b, err := os.ReadFile(filepath.Join(dir, "child")); err == nil {
-				child, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-			}
+		})
+	}
+}
+
+// interruptHook starts the helper, sends it sig once its hook runs, and
+// checks how the helper ended and that the hook's child is gone.
+func interruptHook(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"="+dir)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var child int
+	for deadline := time.Now().Add(30 * time.Second); child == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("helper never started its hook")
 		}
-		_ = cmd.Process.Signal(sig)
-		err := cmd.Wait()
-		ws, _ := cmd.ProcessState.Sys().(syscall.WaitStatus)
-		if err == nil || !ws.Signaled() || ws.Signal() != sig {
+		if b, err := os.ReadFile(filepath.Join(dir, "child")); err == nil {
+			child, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+	}
+	_ = cmd.Process.Signal(sig)
+	err := cmd.Wait()
+	ws, _ := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if err == nil || !ws.Signaled() || ws.Signal() != sig {
+		_ = syscall.Kill(child, syscall.SIGKILL)
+		t.Fatalf("%v: git-slot must die of the signal, got %v (status %v)", sig, err, ws)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for syscall.Kill(child, 0) == nil {
+		if time.Now().After(deadline) {
 			_ = syscall.Kill(child, syscall.SIGKILL)
-			t.Fatalf("%v: git-slot must die of the signal, got %v (status %v)", sig, err, ws)
+			t.Fatalf("%v: the hook's background child %d survived", sig, child)
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		for syscall.Kill(child, 0) == nil {
-			if time.Now().After(deadline) {
-				_ = syscall.Kill(child, syscall.SIGKILL)
-				t.Fatalf("%v: the hook's background child %d survived", sig, child)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

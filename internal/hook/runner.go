@@ -119,6 +119,10 @@ func isPre(p config.Phase) bool { return strings.HasPrefix(string(p), "pre-") }
 // or was killed.
 const waitDelay = 2 * time.Second
 
+// signalGrace bounds how long a re-raised signal may take to end git-slot.
+// It passes in full only when something else in git-slot handles the signal.
+const signalGrace = time.Second
+
 // Run runs ev.Phase's hooks in order (user, then project), each to
 // completion, and stops at the first that fails. A failure is
 // hook_rejected for a pre-* phase and hook_failed (exit 7) for a post-*
@@ -254,6 +258,9 @@ func killOnSignal(pid int) (stop func()) {
 			// action again, unless something else in git-slot handles it.
 			signal.Stop(sigs)
 			_ = syscall.Kill(os.Getpid(), sig.(syscall.Signal))
+			// Kill may return before a thread has taken the signal (macOS).
+			// Hold stop, or git-slot could exit with a code of its own first.
+			time.Sleep(signalGrace)
 		case <-done:
 		}
 	}()
