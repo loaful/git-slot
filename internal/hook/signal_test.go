@@ -14,14 +14,20 @@ import (
 	"github.com/loaful/git-slot/internal/config"
 )
 
-const helperEnv = "GIT_SLOT_HOOK_HELPER_DIR"
+const (
+	helperEnv     = "GIT_SLOT_HOOK_HELPER_DIR"
+	helperTestPID = "GIT_SLOT_HOOK_HELPER_TEST_PID"
+)
 
 // TestMain doubles as a git-slot stand-in: with helperEnv set, the test
 // binary runs one hook that starts a background child and waits, as a
-// long hook would, until a signal ends the process.
+// long hook would, until a signal ends the process. The hook has its own
+// session, so it outlives a test run that is killed: its child ends by
+// itself soon after the test process (helperTestPID) is gone.
 func TestMain(m *testing.M) {
 	if dir := os.Getenv(helperEnv); dir != "" {
-		cmd := `sleep 60 & echo $! > "` + dir + `/child.tmp"; mv "` + dir + `/child.tmp" "` + dir + `/child"; wait`
+		alive := "kill -0 " + os.Getenv(helperTestPID) + " 2>/dev/null"
+		cmd := `i=0; while [ $i -lt 300 ] && ` + alive + `; do sleep 0.2; i=$((i+1)); done & echo $! > "` + dir + `/child.tmp"; mv "` + dir + `/child.tmp" "` + dir + `/child"; wait`
 		r, err := Verify(dir, "/r", config.Config{Hooks: []config.Hook{user(config.PrePark, "long", cmd)}}, "helper", now, config.PrePark)
 		if err != nil {
 			os.Exit(3)
@@ -57,7 +63,7 @@ func interruptHook(t *testing.T, sig syscall.Signal) {
 	t.Helper()
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), helperEnv+"="+dir)
+	cmd.Env = append(os.Environ(), helperEnv+"="+dir, helperTestPID+"="+strconv.Itoa(os.Getpid()))
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
