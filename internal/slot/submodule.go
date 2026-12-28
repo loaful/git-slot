@@ -506,6 +506,7 @@ func (s *sub) upstreamProblem(ctx context.Context, branch string) ([]Problem, er
 		Code: ProblemUpstreamDefault, Member: s.rel,
 		Message:    "submodule branch " + branch + " tracks origin/" + def + ", the default branch",
 		NextAction: sanitize.Command("git", "-C", s.dir, "branch", "--unset-upstream", branch),
+		release:    OutcomeDeliver,
 	}}, nil
 }
 
@@ -524,7 +525,7 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 	if unborn, stillborn, err := s.unborn(ctx); err != nil || unborn {
 		return []Problem{s.unbornProblem(stillborn, branch)}, err
 	}
-	on, _, err := s.git.HeadBranch(ctx)
+	on, head, err := s.git.HeadBranch(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -547,26 +548,49 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 		}
 		return ps, nil
 	case "":
-		return []Problem{{
-			Code: ProblemSubmoduleDetached, Member: s.rel,
-			Message:    "submodule " + s.rel + " is detached; the slot holds " + branch,
-			NextAction: sanitize.Command("git-slot", "assign", branch),
-		}}, nil
+		p := s.strayProblem(ProblemSubmoduleDetached, "is detached", branch, head)
+		if head != s.gitlink {
+			// assign refuses to move it off a commit nothing may name.
+			p.NextAction = s.rescueCommand()
+		}
+		return []Problem{p}, nil
 	}
-	return []Problem{{
-		Code: ProblemSubmoduleOtherBranch, Member: s.rel,
-		Message: "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
-		// assign puts a clean submodule on the slot's branch (creating it
-		// when it does not exist yet); on keeps its commits.
+	return []Problem{s.strayProblem(ProblemSubmoduleOtherBranch, "is on "+on, branch, head)}, nil
+}
+
+// strayProblem reports a submodule that is not on the slot's branch: a
+// plain git switch in the slot moves the parent alone. assign puts a clean
+// one on that branch (creating it when it does not exist yet; the branch it
+// was on keeps its commits). One still at the commit its container records
+// does not keep the slot from being parked; at any other commit it may hold
+// work the parent does not know of.
+func (s *sub) strayProblem(code ProblemCode, where, branch, head string) Problem {
+	p := Problem{
+		Code: code, Member: s.rel,
+		Message:    "submodule " + s.rel + " " + where + "; the slot holds " + branch,
 		NextAction: sanitize.Command("git-slot", "assign", branch),
-	}}, nil
+		release:    OutcomeDeliver,
+	}
+	if head != s.gitlink {
+		p.Message += "; it is at " + short(head) + ", not " + short(s.gitlink) + " as the parent records"
+		p.release = ""
+	}
+	return p
+}
+
+// rescueCommand detaches the submodule at the commit its container records
+// after a branch names its current HEAD, so switching away strands nothing.
+func (s *sub) rescueCommand() string {
+	return sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD") + " && " +
+		sanitize.Command("git", "-C", s.dir, "switch", "--detach", s.gitlink)
 }
 
 // gitlinkProblem reports a submodule on branch whose branch does not
 // contain G_HEAD(s), the commit its container's HEAD records; nil when it
 // does.
 func (s *sub) gitlinkProblem(ctx context.Context, branch string) (*Problem, error) {
-	p := &Problem{Code: ProblemGitlinkNotInBranch, Member: s.rel}
+	// Say, a submodule commit amended after the parent recorded it.
+	p := &Problem{Code: ProblemGitlinkNotInBranch, Member: s.rel, release: OutcomeAbandon}
 	_, found, err := s.git.Commit(ctx, s.gitlink)
 	if err != nil {
 		return nil, err
@@ -638,10 +662,8 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 		}
 		out = append(out, Problem{
 			Code: ProblemNotAtGitlink, Member: s.rel,
-			Message: "submodule " + s.rel + " is " + where + ", not detached at " + short(s.gitlink) + " as the parent records",
-			// Name the current HEAD first, so switching away strands nothing.
-			NextAction: sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD") + " && " +
-				sanitize.Command("git", "-C", s.dir, "switch", "--detach", s.gitlink),
+			Message:    "submodule " + s.rel + " is " + where + ", not detached at " + short(s.gitlink) + " as the parent records",
+			NextAction: s.rescueCommand(),
 		})
 	}
 	if len(changes) > 0 {

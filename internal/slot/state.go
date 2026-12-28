@@ -126,6 +126,32 @@ type Problem struct {
 	Member     string `json:"member"`
 	Message    string `json:"message"`
 	NextAction string `json:"next_action"`
+	// release is the gentlest park that releases an attached slot in spite
+	// of the problem: OutcomeDeliver when it only breaks the anchor rules
+	// (which branch a member is on, what that branch tracks) and delivery is
+	// proven member by member anyway, OutcomeAbandon when only a discard
+	// may, "" when park cannot. Whoever reports the problem decides it.
+	release Outcome
+}
+
+// stops: a park with this outcome does not release a slot that has p.
+func (p Problem) stops(o Outcome) bool {
+	return p.release != OutcomeDeliver && p.release != o
+}
+
+// stopping are the problems that keep a park with outcome o from releasing
+// the slot; every problem does when the slot holds no branch.
+func (b Broken) stopping(o Outcome) []Problem {
+	if b.Branch == "" {
+		return b.Problems
+	}
+	var out []Problem
+	for _, p := range b.Problems {
+		if p.stops(o) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // The intent marks: the only reasons git-slot writes into a worktree lock.
@@ -211,6 +237,7 @@ func (p parent) attachedProblems(ctx context.Context, branch string) ([]Problem,
 		Code: ProblemUpstreamDefault, Member: ".",
 		Message:    "branch " + branch + " tracks origin/" + def + ", the default branch",
 		NextAction: sanitize.Command("git", "-C", p.git.Dir, "branch", "--unset-upstream", branch),
+		release:    OutcomeDeliver,
 	}}, nil
 }
 
