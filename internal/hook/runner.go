@@ -119,6 +119,10 @@ func isPre(p config.Phase) bool { return strings.HasPrefix(string(p), "pre-") }
 // or was killed.
 const waitDelay = 2 * time.Second
 
+// signalGrace bounds how long a re-raised signal may take to end git-slot.
+// It passes in full only when something else in git-slot handles the signal.
+const signalGrace = time.Second
+
 // Run runs ev.Phase's hooks in order (user, then project), each to
 // completion, and stops at the first that fails. A failure is
 // hook_rejected for a pre-* phase and hook_failed (exit 7) for a post-*
@@ -179,8 +183,14 @@ func (r *Runner) runOne(ctx context.Context, h config.Hook, ev Event, stdin []by
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = waitDelay
+	// Caught from before the start: a signal that ended git-slot between the
+	// start and the catch would leave the hook running.
+	sigs := catchSignals()
 	err = cmd.Start()
 	_ = pr.Close()
+	if err != nil {
+		releaseSignals(sigs)
+	}
 	if err != nil && ctx.Err() == nil {
 		_ = pw.Close()
 		return envelope.New(envelope.CodeInternal, "start %s hook %s: %v", h.Phase, h.Name, err)
@@ -193,7 +203,7 @@ func (r *Runner) runOne(ctx context.Context, h config.Hook, ev Event, stdin []by
 			_, _ = pw.Write(stdin)
 			_ = pw.Close()
 		}()
-		stop := killOnSignal(cmd.Process.Pid)
+		stop := killOnSignal(sigs, cmd.Process.Pid)
 		err = cmd.Wait()
 		stop()
 	}
@@ -224,13 +234,9 @@ func (r *Runner) runOne(ctx context.Context, h config.Hook, ev Event, stdin []by
 		WithDetails(details)
 }
 
-// killOnSignal covers the time a hook runs. The hook has its own session,
-// so a Ctrl-C (or a SIGTERM or SIGHUP) reaches git-slot and not the hook:
-// on one, it kills the hook's whole group and then re-raises the signal
-// with its default action, so git-slot ends as it would have without a
-// hook running (a signal git-slot ignores, as under nohup, is left alone).
-// stop ends the cover.
-func killOnSignal(pid int) (stop func()) {
+// catchSignals starts to catch the signals that end git-slot. A signal it
+// ignores, as under nohup, is left alone; with none to catch it returns nil.
+func catchSignals() chan os.Signal {
 	var watch []os.Signal
 	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		if !signal.Ignored(s) {
@@ -239,10 +245,19 @@ func killOnSignal(pid int) (stop func()) {
 	}
 	if len(watch) == 0 {
 		// Notify with no signals would relay every signal.
-		return func() {}
+		return nil
 	}
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, watch...)
+	return sigs
+}
+
+// killOnSignal covers the time a hook runs. The hook has its own session,
+// so a Ctrl-C (or a SIGTERM or SIGHUP) reaches git-slot and not the hook:
+// on one, it kills the hook's whole group and then re-raises the signal,
+// so git-slot ends as it would have without a hook running. stop ends the
+// cover and releases sigs.
+func killOnSignal(sigs chan os.Signal, pid int) (stop func()) {
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
@@ -250,18 +265,36 @@ func killOnSignal(pid int) (stop func()) {
 		select {
 		case sig := <-sigs:
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			// With this channel stopped the signal takes its default
-			// action again, unless something else in git-slot handles it.
 			signal.Stop(sigs)
-			_ = syscall.Kill(os.Getpid(), sig.(syscall.Signal))
+			reraise(sig)
 		case <-done:
+			releaseSignals(sigs)
 		}
 	}()
 	return func() {
-		signal.Stop(sigs)
 		close(done)
 		<-finished
 	}
+}
+
+// releaseSignals ends the catch; a signal caught and not yet acted on is
+// re-raised, never dropped.
+func releaseSignals(sigs chan os.Signal) {
+	signal.Stop(sigs)
+	select {
+	case sig := <-sigs:
+		reraise(sig)
+	default:
+	}
+}
+
+// reraise sends git-slot a signal it no longer catches, so the signal takes
+// its default action, unless something else in git-slot handles it. Kill may
+// return before a thread has taken the signal (macOS), so reraise waits for
+// it: git-slot could otherwise exit first, with a code of its own.
+func reraise(sig os.Signal) {
+	_ = syscall.Kill(os.Getpid(), sig.(syscall.Signal))
+	time.Sleep(signalGrace)
 }
 
 // workDir is the slot when it exists, else slot 0 (pre-create, and

@@ -93,8 +93,11 @@ type sub struct {
 	// gitlink is the commit its container records for it at the commit
 	// the walk read.
 	gitlink string
-	git     gitx.Runner
-	repo    *Repo
+	// branch and head are its HEAD as the walk read it: the branch it is on
+	// ("" when detached) and its commit ("" when unborn).
+	branch, head string
+	git          gitx.Runner
+	repo         *Repo
 }
 
 // declared is one submodule a commit's .gitmodules declares, with a
@@ -351,42 +354,70 @@ func (r *Repo) walkSubs(ctx context.Context, s Slot, inactive bool) (subs, missi
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	var visit func(f frame) error
-	visit = func(f frame) error {
-		_, head, err := r.git.In(f.dir).HeadBranch(ctx)
-		if err != nil || head == "" {
-			return err
-		}
-		decl, err := r.declaredAt(ctx, f, head)
-		if err != nil {
-			return err
-		}
-		for _, d := range decl {
-			if !d.active && !inactive {
-				continue
-			}
-			sm, err := r.subOf(f, d)
-			if err != nil {
-				return err
-			}
-			_, statErr := os.Stat(sm.dir)
-			absent := errors.Is(statErr, os.ErrNotExist)
-			if (absent && d.active) || sm.dangling() {
-				missing = append(missing, sm)
-				continue
-			}
-			if absent || !sm.materialized() {
-				uncloned = append(uncloned, sm)
-				continue
-			}
-			subs = append(subs, sm)
-			if err := visit(sm.frameOf()); err != nil {
-				return err
-			}
-		}
-		return nil
+	// Read level by level, the containers of one level at the same time,
+	// then list depth first.
+	type node struct {
+		sm     *sub
+		active bool
+		// f is sm as a container; zero when sm is not materialized.
+		f     frame
+		found []declared
+		kids  []*node
 	}
-	return subs, missing, uncloned, visit(root)
+	top := &node{f: root}
+	for level := []*node{top}; len(level) > 0; {
+		if err := each(len(level), func(i int) error {
+			n := level[i]
+			branch, head, err := r.git.In(n.f.dir).HeadBranch(ctx)
+			if n.sm != nil {
+				n.sm.branch, n.sm.head = branch, head
+			}
+			if err != nil || head == "" {
+				return err
+			}
+			n.found, err = r.declaredAt(ctx, n.f, head)
+			return err
+		}); err != nil {
+			return nil, nil, nil, err
+		}
+		var next []*node
+		for _, n := range level {
+			for _, d := range n.found {
+				if !d.active && !inactive {
+					continue
+				}
+				sm, err := r.subOf(n.f, d)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				kid := &node{sm: sm, active: d.active}
+				n.kids = append(n.kids, kid)
+				if _, err := os.Stat(sm.dir); !errors.Is(err, os.ErrNotExist) && sm.materialized() {
+					kid.f = sm.frameOf()
+					next = append(next, kid)
+				}
+			}
+		}
+		level = next
+	}
+	var list func(n *node)
+	list = func(n *node) {
+		for _, k := range n.kids {
+			_, statErr := os.Stat(k.sm.dir)
+			absent := errors.Is(statErr, os.ErrNotExist)
+			switch {
+			case k.f.dir != "":
+				subs = append(subs, k.sm)
+				list(k)
+			case (absent && k.active) || k.sm.dangling():
+				missing = append(missing, k.sm)
+			default:
+				uncloned = append(uncloned, k.sm)
+			}
+		}
+	}
+	list(top)
+	return subs, missing, uncloned, nil
 }
 
 // halfCheckout detects the interrupted-clone signature: a git dir whose
@@ -494,18 +525,19 @@ func (s *sub) defaultBranch(ctx context.Context) (string, error) {
 
 // upstreamProblem reports branch tracking origin's default branch.
 func (s *sub) upstreamProblem(ctx context.Context, branch string) ([]Problem, error) {
-	def, err := s.defaultBranch(ctx)
-	if err != nil || def == "" {
+	up, err := s.git.Upstream(ctx, branch)
+	if err != nil || !strings.HasPrefix(up, "refs/remotes/origin/") {
 		return nil, err
 	}
-	up, err := s.git.Upstream(ctx, branch)
-	if err != nil || up != "refs/remotes/origin/"+def {
+	def, err := s.defaultBranch(ctx)
+	if err != nil || def == "" || up != "refs/remotes/origin/"+def {
 		return nil, err
 	}
 	return []Problem{{
 		Code: ProblemUpstreamDefault, Member: s.rel,
 		Message:    "submodule branch " + branch + " tracks origin/" + def + ", the default branch",
 		NextAction: sanitize.Command("git", "-C", s.dir, "branch", "--unset-upstream", branch),
+		release:    OutcomeDeliver,
 	}}, nil
 }
 
@@ -521,13 +553,11 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 	if half, err := s.halfCheckout(ctx); err != nil || half {
 		return []Problem{s.halfProblem()}, err
 	}
-	if unborn, stillborn, err := s.unborn(ctx); err != nil || unborn {
+	if s.head == "" {
+		_, stillborn, err := s.unborn(ctx)
 		return []Problem{s.unbornProblem(stillborn, branch)}, err
 	}
-	on, _, err := s.git.HeadBranch(ctx)
-	if err != nil {
-		return nil, err
-	}
+	on, head := s.branch, s.head
 	if on == "" {
 		gitDir, _ := gitDirOf(s.dir)
 		_, on = operation(gitDir)
@@ -547,26 +577,53 @@ func (s *sub) attachedProblems(ctx context.Context, branch string) ([]Problem, e
 		}
 		return ps, nil
 	case "":
-		return []Problem{{
-			Code: ProblemSubmoduleDetached, Member: s.rel,
-			Message:    "submodule " + s.rel + " is detached; the slot holds " + branch,
-			NextAction: sanitize.Command("git-slot", "assign", branch),
-		}}, nil
+		p := s.strayProblem(ProblemSubmoduleDetached, "is detached", branch, head)
+		if head != s.gitlink {
+			// assign refuses to move it off a commit nothing may name.
+			p.NextAction = s.rescueCommand()
+		}
+		return []Problem{p}, nil
 	}
-	return []Problem{{
-		Code: ProblemSubmoduleOtherBranch, Member: s.rel,
-		Message: "submodule " + s.rel + " is on " + on + "; the slot holds " + branch,
-		// assign puts a clean submodule on the slot's branch (creating it
-		// when it does not exist yet); on keeps its commits.
+	return []Problem{s.strayProblem(ProblemSubmoduleOtherBranch, "is on "+on, branch, head)}, nil
+}
+
+// strayProblem reports a submodule that is not on the slot's branch: a
+// plain git switch in the slot moves the parent alone. assign puts a clean
+// one on that branch (creating it when it does not exist yet; the branch it
+// was on keeps its commits). One still at the commit its container records
+// does not keep the slot from being parked; at any other commit it may hold
+// work the parent does not know of.
+func (s *sub) strayProblem(code ProblemCode, where, branch, head string) Problem {
+	p := Problem{
+		Code: code, Member: s.rel,
+		Message:    "submodule " + s.rel + " " + where + "; the slot holds " + branch,
 		NextAction: sanitize.Command("git-slot", "assign", branch),
-	}}, nil
+		release:    OutcomeDeliver,
+	}
+	if head != s.gitlink {
+		p.Message += "; it is at " + short(head) + ", not " + short(s.gitlink) + " as the parent records"
+		p.release = ""
+	}
+	return p
+}
+
+// rescueCommand detaches the submodule at the commit its container records
+// after a branch names its current HEAD, so switching away strands nothing.
+func (s *sub) rescueCommand() string {
+	return sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD") + " && " +
+		sanitize.Command("git", "-C", s.dir, "switch", "--detach", s.gitlink)
 }
 
 // gitlinkProblem reports a submodule on branch whose branch does not
 // contain G_HEAD(s), the commit its container's HEAD records; nil when it
 // does.
 func (s *sub) gitlinkProblem(ctx context.Context, branch string) (*Problem, error) {
-	p := &Problem{Code: ProblemGitlinkNotInBranch, Member: s.rel}
+	// Say, a submodule commit amended after the parent recorded it.
+	p := &Problem{Code: ProblemGitlinkNotInBranch, Member: s.rel, release: OutcomeAbandon}
+	head := s.head
+	if head == s.gitlink {
+		return nil, nil
+	}
 	_, found, err := s.git.Commit(ctx, s.gitlink)
 	if err != nil {
 		return nil, err
@@ -575,10 +632,6 @@ func (s *sub) gitlinkProblem(ctx context.Context, branch string) (*Problem, erro
 		p.Message = "submodule " + s.rel + " does not have " + short(s.gitlink) + ", the commit its parent records, so its branch " + branch + " cannot contain it"
 		p.NextAction = sanitize.Command("git-slot", "assign", branch)
 		return p, nil
-	}
-	_, head, err := s.git.HeadBranch(ctx)
-	if err != nil {
-		return nil, err
 	}
 	in, err := s.git.IsAncestor(ctx, s.gitlink, head)
 	if err != nil || in {
@@ -615,11 +668,11 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 			NextAction: sanitize.Command("git", "-C", s.dir, "status"),
 		})
 	}
-	unborn, stillborn, err := s.unborn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if unborn {
+	if s.head == "" {
+		_, stillborn, err := s.unborn(ctx)
+		if err != nil {
+			return nil, err
+		}
 		// No commit is checked out, so none can be stranded.
 		out = append(out, s.unbornProblem(stillborn, ""))
 		if len(changes) > 0 {
@@ -627,10 +680,7 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 		}
 		return out, nil
 	}
-	on, head, err := s.git.HeadBranch(ctx)
-	if err != nil {
-		return nil, err
-	}
+	on, head := s.branch, s.head
 	if on != "" || head != s.gitlink {
 		where := "detached at " + short(head)
 		if on != "" {
@@ -638,10 +688,8 @@ func (s *sub) freeProblems(ctx context.Context, _ string) ([]Problem, error) {
 		}
 		out = append(out, Problem{
 			Code: ProblemNotAtGitlink, Member: s.rel,
-			Message: "submodule " + s.rel + " is " + where + ", not detached at " + short(s.gitlink) + " as the parent records",
-			// Name the current HEAD first, so switching away strands nothing.
-			NextAction: sanitize.Command("git", "-C", s.dir, "branch", "rescue/"+filepath.Base(s.repo.slotRootOf(s.dir)), "HEAD") + " && " +
-				sanitize.Command("git", "-C", s.dir, "switch", "--detach", s.gitlink),
+			Message:    "submodule " + s.rel + " is " + where + ", not detached at " + short(s.gitlink) + " as the parent records",
+			NextAction: s.rescueCommand(),
 		})
 	}
 	if len(changes) > 0 {

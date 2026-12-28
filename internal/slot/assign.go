@@ -927,9 +927,17 @@ func checkedOut(branch, path string) error {
 }
 
 func notFree(s Slot, st State) error {
-	d := map[string]any{"slot": s.N, "path": s.Path, "state": st.Kind()}
 	if b, ok := st.(Broken); ok {
-		d["problems"] = b.Problems
+		return brokenSlot(s, b.Problems)
 	}
-	return envelope.New(envelope.CodeSlotNotFree, "%s is %s, not free", ID(s.N), st.Kind()).WithDetails(d)
+	return envelope.New(envelope.CodeSlotNotFree, "%s is %s, not free", ID(s.N), st.Kind()).
+		WithDetails(map[string]any{"slot": s.N, "path": s.Path, "state": st.Kind()})
+}
+
+// brokenSlot is slot_not_free for a broken slot, over the problems that
+// stand in the way of what was asked.
+func brokenSlot(s Slot, ps []Problem) error {
+	return envelope.New(envelope.CodeSlotNotFree, "%s is broken, not free: %s", ID(s.N), inTheWay(ps)).
+		WithNextAction(sharedFix(ps)).
+		WithDetails(map[string]any{"slot": s.N, "path": s.Path, "state": KindBroken, "problems": ps})
 }

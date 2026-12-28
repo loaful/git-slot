@@ -130,6 +130,7 @@ var safeNeighbours = []string{
 	"rev-parse --path-format=absolute --git-common-dir",
 	"rev-parse --show-toplevel",
 	"rev-parse --verify -q HEAD",
+	"rev-parse HEAD^{commit} --symbolic-full-name HEAD",
 	"switch --detach main",
 	"switch -c b --no-track origin/main",
 	"switch --create=b --no-track HEAD",

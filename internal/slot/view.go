@@ -74,7 +74,7 @@ func (r *Repo) List(ctx context.Context, withChanges bool) ([]Row, error) {
 			row.Problems = append(append(row.Problems, v.Orphans...), v.Interrupted...)
 		case Attached:
 			row.Branch, row.Head, row.Op, row.DetachedByUser, row.Lease = v.Branch, v.Head, v.Op, v.DetachedByUser, v.Lease
-			if row.Submodules, err = r.drift(ctx, s); err != nil {
+			if row.Submodules, err = drift(ctx, v.subs); err != nil {
 				return nil, err
 			}
 		case Broken:
@@ -154,25 +154,21 @@ func sameRegistration(a, b Slot) bool {
 	return a.adminDir == b.adminDir && a.wt.Head == b.wt.Head && a.wt.Branch == b.wt.Branch && a.wt.Prunable == b.wt.Prunable
 }
 
-// drift lists s's initialized active submodules that differ from their
-// gitlink, parents before their own submodules.
-func (r *Repo) drift(ctx context.Context, s Slot) ([]SubmoduleDrift, error) {
-	subs, _, err := r.walk(ctx, s)
-	if err != nil {
+// drift lists the submodules that differ from their gitlink, in the order
+// of subs (parents before their own submodules).
+func drift(ctx context.Context, subs []*sub) ([]SubmoduleDrift, error) {
+	all := make([]SubmoduleDrift, len(subs))
+	if err := each(len(subs), func(i int) error {
+		sm := subs[i]
+		gitDir, _ := gitDirOf(sm.dir)
+		changes, _, err := memberChanges(ctx, sm.git, gitDir)
+		all[i] = SubmoduleDrift{Path: sm.rel, Head: sm.head, Gitlink: sm.gitlink, Moved: sm.head != sm.gitlink, Dirty: len(changes) > 0}
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	out := []SubmoduleDrift{}
-	for _, sm := range subs {
-		_, head, err := sm.git.HeadBranch(ctx)
-		if err != nil {
-			return nil, err
-		}
-		gitDir, _ := gitDirOf(sm.dir)
-		changes, _, err := memberChanges(ctx, sm.git, gitDir)
-		if err != nil {
-			return nil, err
-		}
-		d := SubmoduleDrift{Path: sm.rel, Head: head, Gitlink: sm.gitlink, Moved: head != sm.gitlink, Dirty: len(changes) > 0}
+	for _, d := range all {
 		if d.Moved || d.Dirty {
 			out = append(out, d)
 		}

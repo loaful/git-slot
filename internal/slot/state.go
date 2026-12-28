@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/loaful/git-slot/internal/envelope"
@@ -59,6 +60,8 @@ type Attached struct {
 	// Lease names the occupancy, read from the mark; "" when the mark
 	// carries none (a legacy mark, or a crash before assign wrote it).
 	Lease string
+	// subs are its initialized submodules as they were when it was read.
+	subs []*sub
 }
 
 // Broken: none of the above; each Problem says what and how to fix it.
@@ -126,6 +129,32 @@ type Problem struct {
 	Member     string `json:"member"`
 	Message    string `json:"message"`
 	NextAction string `json:"next_action"`
+	// release is the gentlest park that releases an attached slot in spite
+	// of the problem: OutcomeDeliver when it only breaks the anchor rules
+	// (which branch a member is on, what that branch tracks) and delivery is
+	// proven member by member anyway, OutcomeAbandon when only a discard
+	// may, "" when park cannot. Whoever reports the problem decides it.
+	release Outcome
+}
+
+// stops: a park with this outcome does not release a slot that has p.
+func (p Problem) stops(o Outcome) bool {
+	return p.release != OutcomeDeliver && p.release != o
+}
+
+// stopping are the problems that keep a park with outcome o from releasing
+// the slot; every problem does when the slot holds no branch.
+func (b Broken) stopping(o Outcome) []Problem {
+	if b.Branch == "" {
+		return b.Problems
+	}
+	var out []Problem
+	for _, p := range b.Problems {
+		if p.stops(o) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // The intent marks: the only reasons git-slot writes into a worktree lock.
@@ -186,31 +215,45 @@ type parent struct {
 
 // members are the slot's parent and its initialized active submodules;
 // missing are active submodules whose directory, or git dir, is gone.
-func (r *Repo) members(ctx context.Context, s Slot) ([]member, []*sub, error) {
-	subs, missing, err := r.walk(ctx, s)
+func (r *Repo) members(ctx context.Context, s Slot) (all []member, subs, missing []*sub, err error) {
+	subs, missing, err = r.walk(ctx, s)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	out := []member{parent{repo: r, git: r.git.In(s.Path), gitDir: s.adminDir}}
 	for _, sm := range subs {
 		out = append(out, sm)
 	}
-	return out, missing, nil
+	return out, subs, missing, nil
+}
+
+// problemsOf asks every member at the same time and lists what they report
+// in member order.
+func problemsOf(members []member, ask func(m member) ([]Problem, error)) ([]Problem, error) {
+	found := make([][]Problem, len(members))
+	if err := each(len(members), func(i int) (err error) {
+		found[i], err = ask(members[i])
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return slices.Concat(found...), nil
 }
 
 func (p parent) attachedProblems(ctx context.Context, branch string) ([]Problem, error) {
-	def, _, found, err := p.git.LocalRemoteHead(ctx)
-	if err != nil || !found {
+	up, err := p.git.Upstream(ctx, branch)
+	if err != nil || !strings.HasPrefix(up, "refs/remotes/origin/") {
 		return nil, err
 	}
-	up, err := p.git.Upstream(ctx, branch)
-	if err != nil || up != "refs/remotes/origin/"+def {
+	def, _, found, err := p.git.LocalRemoteHead(ctx)
+	if err != nil || !found || up != "refs/remotes/origin/"+def {
 		return nil, err
 	}
 	return []Problem{{
 		Code: ProblemUpstreamDefault, Member: ".",
 		Message:    "branch " + branch + " tracks origin/" + def + ", the default branch",
 		NextAction: sanitize.Command("git", "-C", p.git.Dir, "branch", "--unset-upstream", branch),
+		release:    OutcomeDeliver,
 	}}, nil
 }
 
@@ -292,7 +335,7 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 	if branch == "" {
 		branch = opBranch
 	}
-	members, missing, err := r.members(ctx, s)
+	members, subs, missing, err := r.members(ctx, s)
 	if err != nil {
 		return nil, err
 	}
@@ -303,22 +346,20 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 		for _, m := range missing {
 			problems = append(problems, m.missingProblem(branch))
 		}
-		for _, m := range members {
-			ps, err := m.attachedProblems(ctx, branch)
-			if err != nil {
-				return nil, err
-			}
-			problems = append(problems, ps...)
+		ps, err := problemsOf(members, func(m member) ([]Problem, error) { return m.attachedProblems(ctx, branch) })
+		if err != nil {
+			return nil, err
 		}
+		problems = append(problems, ps...)
 		if len(problems) > 0 {
 			return Broken{Branch: branch, Head: head, Problems: problems, Lease: lease}, nil
 		}
-		return Attached{Branch: branch, Head: head, Op: op, Lease: lease}, nil
+		return Attached{Branch: branch, Head: head, Op: op, Lease: lease, subs: subs}, nil
 	}
 
 	// Tier 3: detached; the intent mark decides.
 	if locked && mark == MarkAttached {
-		return Attached{Head: head, Op: op, DetachedByUser: true, Lease: lease}, nil
+		return Attached{Head: head, Op: op, DetachedByUser: true, Lease: lease, subs: subs}, nil
 	}
 	var problems []Problem
 	switch {
@@ -345,13 +386,11 @@ func (r *Repo) inspect(ctx context.Context, s Slot) (State, error) {
 	for _, m := range missing {
 		problems = append(problems, m.missingProblem(""))
 	}
-	for _, m := range members {
-		ps, err := m.freeProblems(ctx, head)
-		if err != nil {
-			return nil, err
-		}
-		problems = append(problems, ps...)
+	ps, err := problemsOf(members, func(m member) ([]Problem, error) { return m.freeProblems(ctx, head) })
+	if err != nil {
+		return nil, err
 	}
+	problems = append(problems, ps...)
 	var orphans, interrupted []Problem
 	for _, p := range problems {
 		switch p.Code {

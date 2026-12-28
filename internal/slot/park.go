@@ -65,7 +65,7 @@ type ParkPlan struct {
 	SlotID string `json:"slot_id"`
 	Path   string `json:"path"`
 	// State is the state park found: free (nothing to do), attached, or
-	// broken (an abandon of a slot whose only problems are anchor rules).
+	// broken (a slot whose only problems break the anchor rules).
 	State Kind `json:"state"`
 	// Branch is the parent's branch; "" when the user detached HEAD.
 	Branch         string  `json:"branch"`
@@ -129,12 +129,18 @@ type parkMember struct {
 	// sub is the submodule, nil for the parent.
 	sub         *sub
 	branch, tip string
-	target      string
+	// frame is the member as the container of its submodules, and links the
+	// gitlinks its target declares for them.
+	frame  frame
+	links  map[string]string
+	target string
 	// base is the history counted as delivered (B): the parent's R', or a
 	// submodule's target once an origin ref of that submodule is proven to
 	// reach it. An orphan has none: origin refs alone judge it.
 	base   string
 	orphan bool
+	// baseInSeed: only slot 0's store has base (a dry run fetches nothing).
+	baseInSeed bool
 	// unresolved says why target's history is not in the member's store
 	// (a dry run fetches nothing); delivery is then judged without it.
 	unresolved string
@@ -163,25 +169,33 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 		return ParkResult{}, nil, err
 	}
 	defer held.Release()
+	target := func() (StartEcho, []string, error) { return r.releaseTarget(ctx, req.DryRun) }
+	if req.DryRun {
+		// A dry run only asks origin where its default branch is, which
+		// changes nothing, so the slot is read meanwhile.
+		var stop func()
+		target, stop = r.targetAhead(ctx)
+		defer stop()
+	}
 	// Read again under the lock: the slot may have changed while we waited.
 	s, st, err := r.claimed(ctx, loc.Slot)
 	if err != nil {
 		return ParkResult{}, nil, err
 	}
+	outcome := OutcomeDeliver
+	if req.Discard {
+		outcome = OutcomeAbandon
+	}
 	if req.Lease != "" {
 		// The fence: before any fetch, hook, or write. The run after the
 		// pre-park hooks compares again here.
-		if err := fence(s, st, req.Lease, req.Discard); err != nil {
+		if err := fence(s, st, req.Lease, outcome); err != nil {
 			return ParkResult{}, nil, err
 		}
 	}
 	if loc.Branch != "" && branchOf(st) != loc.Branch {
 		return ParkResult{}, nil, envelope.New(envelope.CodeNotFound, "no slot holds branch %s any more; %s let it go while park waited", loc.Branch, ID(s.N)).
 			WithDetails(map[string]any{"branch": loc.Branch, "slot": s.N})
-	}
-	outcome := OutcomeDeliver
-	if req.Discard {
-		outcome = OutcomeAbandon
 	}
 	plan := ParkPlan{Slot: s.N, SlotID: ID(s.N), Path: s.Path, State: st.Kind(), Outcome: outcome,
 		Members: []ParkMember{}, Discard: []string{}, OrphanDirs: []string{}}
@@ -198,12 +212,11 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	case Attached:
 		attached = v
 	case Broken:
-		// An abandon stays the way out of a slot that holds its branch but
-		// breaks only the anchor rules (a submodule commit amended after the
-		// parent recorded it, a default-branch upstream): it drops that work
-		// anyway. A deliver still refuses.
-		if !req.Discard || v.Branch == "" || !onlyAnchorProblems(v.Problems) {
-			return ParkResult{}, nil, notFree(s, st)
+		// A slot that holds its branch but breaks only the anchor rules is
+		// still released: planPark proves every member by itself, whatever
+		// branch it is on.
+		if stop := v.stopping(outcome); len(stop) > 0 {
+			return ParkResult{}, nil, brokenSlot(s, stop)
 		}
 		op, _ := operation(s.adminDir)
 		attached = Attached{Branch: v.Branch, Head: v.Head, Op: op}
@@ -212,7 +225,7 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 	}
 	plan.Branch, plan.DetachedByUser = attached.Branch, attached.DetachedByUser
 
-	start, warnings, err := r.releaseTarget(ctx, req.DryRun)
+	start, warnings, err := target()
 	if err != nil {
 		return ParkResult{}, nil, err
 	}
@@ -257,9 +270,9 @@ func (r *Repo) Park(ctx context.Context, req ParkRequest) (ParkResult, []string,
 // fence compares lease with the occupancy slot s is in (state st), read
 // from its mark under the slot lock. A slot that is free, holds another
 // occupancy, or has a mark without a lease is lease_mismatch; a broken
-// slot under the lease is slot_broken, unless an abandon may still release
-// it (only anchor problems). Nothing about the slot's work is read here.
-func fence(s Slot, st State, lease string, discard bool) error {
+// slot under the lease is slot_broken, unless a park with this outcome may
+// still release it. Nothing about the slot's work is read here.
+func fence(s Slot, st State, lease string, outcome Outcome) error {
 	var held string
 	switch v := st.(type) {
 	case Attached:
@@ -276,22 +289,14 @@ func fence(s Slot, st State, lease string, discard bool) error {
 			WithHint("the occupancy ended: it was parked, or the slot was reassigned, or removed and recreated").
 			WithDetails(d)
 	}
-	if b, ok := st.(Broken); ok && (!discard || b.Branch == "" || !onlyAnchorProblems(b.Problems)) {
-		return envelope.New(envelope.CodeSlotBroken, "%s holds the occupancy of that lease but is broken; fix each problem, then park again", ID(s.N)).
-			WithDetails(map[string]any{"slot": s.N, "slot_id": ID(s.N), "path": s.Path, "branch": b.Branch, "problems": b.Problems})
-	}
-	return nil
-}
-
-// onlyAnchorProblems: every problem breaks only the anchor rules of an
-// attached slot, none says a member is missing, elsewhere, or mid-clone.
-func onlyAnchorProblems(ps []Problem) bool {
-	for _, p := range ps {
-		if p.Code != ProblemGitlinkNotInBranch && p.Code != ProblemUpstreamDefault {
-			return false
+	if b, ok := st.(Broken); ok {
+		if stop := b.stopping(outcome); len(stop) > 0 {
+			return envelope.New(envelope.CodeSlotBroken, "%s holds the occupancy of that lease but is broken: %s; fix that, then park again", ID(s.N), inTheWay(stop)).
+				WithNextAction(sharedFix(stop)).
+				WithDetails(map[string]any{"slot": s.N, "slot_id": ID(s.N), "path": s.Path, "branch": b.Branch, "problems": stop})
 		}
 	}
-	return len(ps) > 0
+	return nil
 }
 
 func gate(req ParkRequest, plan ParkPlan, refusal error) error {
@@ -350,19 +355,32 @@ func (r *Repo) releaseTarget(ctx context.Context, dry bool) (StartEcho, []string
 	return local, append(warnings, "dry run: origin's "+branch+" is at "+short(echo.SHA)+", which is not fetched; the plan uses the local origin/"+branch+" at "+short(sha)), nil
 }
 
+// targetAhead starts a dry run's releaseTarget. wait returns its result;
+// stop ends it when the answer is not needed, and returns once its git is
+// gone.
+func (r *Repo) targetAhead(ctx context.Context) (wait func() (StartEcho, []string, error), stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var start StartEcho
+	var warnings []string
+	var err error
+	go func() {
+		defer close(done)
+		start, warnings, err = r.releaseTarget(ctx, true)
+	}()
+	wait = func() (StartEcho, []string, error) { <-done; return start, warnings, err }
+	return wait, func() { cancel(); <-done }
+}
+
 // parkMembers lists the slot's members, parent first and every submodule
 // before its own, each with its release target: R' for the parent, and
 // for a submodule the commit its container's target records (fetched into
 // its store when missing and fetch is set). With fetch, each submodule's
 // origin branches are fetched first, so its remote-tracking refs say what
-// origin has. A submodule the container's target no longer declares is an
-// orphan, released at its own tip.
+// origin has now: also those of a submodule that does not move, whose origin
+// may have dropped the commit since. A submodule the container's target no
+// longer declares is an orphan, released at its own tip.
 func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch bool) ([]*parkMember, error) {
-	rPrime, local := start.SHA, start.Source == SourceSlot0
-	records := "origin's default branch"
-	if local {
-		records = "slot 0's " + strings.TrimPrefix(start.Ref, "refs/heads/")
-	}
 	pg := r.git.In(s.Path)
 	on, head, err := pg.HeadBranch(ctx)
 	if err != nil {
@@ -372,23 +390,15 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 	if err != nil {
 		return nil, err
 	}
-	parentM := &parkMember{rel: ".", dir: s.Path, gitDir: s.adminDir, git: pg, branch: on, tip: head, target: rPrime, base: rPrime}
+	parentM := &parkMember{rel: ".", dir: s.Path, gitDir: s.adminDir, git: pg, branch: on, tip: head, target: start.SHA, base: start.SHA, frame: root}
 	members := []*parkMember{parentM}
 	subs, _, err := r.walk(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	// links caches, per container, the gitlinks its target declares.
-	links := map[*parkMember]map[string]string{}
-	frames := map[*parkMember]frame{parentM: root}
+	kids := map[*parkMember][]*parkMember{}
 	for _, sm := range subs {
-		cont := containerOf(members, sm.rel)
-		gitDir, _ := gitDirOf(sm.dir)
-		on, head, err := sm.git.HeadBranch(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if head == "" {
+		if sm.head == "" {
 			// Reached only through a slot detached by hand: an attached
 			// slot with an unborn submodule is broken.
 			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s has no commit checked out (its HEAD is unborn), so park cannot prove or release it", sm.rel).
@@ -396,99 +406,171 @@ func (r *Repo) parkMembers(ctx context.Context, s Slot, start StartEcho, fetch b
 				WithNextAction(sanitize.Command("git", "-C", sm.dir, "status")).
 				WithDetails(map[string]any{"member": sm.rel})
 		}
-		m := &parkMember{rel: sm.rel, dir: sm.dir, gitDir: gitDir, git: sm.git, sub: sm, branch: on, tip: head}
+		gitDir, _ := gitDirOf(sm.dir)
+		m := &parkMember{rel: sm.rel, dir: sm.dir, gitDir: gitDir, git: sm.git, sub: sm, branch: sm.branch, tip: sm.head, frame: sm.frameOf()}
+		cont := containerOf(members, sm.rel)
+		kids[cont] = append(kids[cont], m)
 		members = append(members, m)
-		frames[m] = sm.frameOf()
-		offline := ""
-		if fetch {
-			if offline, err = sm.fetchOrigin(ctx); err != nil {
-				return nil, err
-			}
-		}
-		// retained: with no origin, an orphan's own tip proves nothing; only
-		// a ref of slot 0's store of it keeps it.
-		retained := func() error {
-			if !local {
+	}
+	// A submodule's target hangs on its container's, so the containers go
+	// level by level, and the submodules of one level at the same time.
+	rel := release{start: start, fetch: fetch}
+	for level := []*parkMember{parentM}; len(level) > 0; {
+		if err := each(len(level), func(i int) error {
+			c := level[i]
+			if len(kids[c]) == 0 || c.orphan || c.unresolved != "" {
 				return nil
 			}
-			kept, err := sm.inSeedRefs(ctx, head)
-			if kept {
-				m.base = head
+			ds, err := r.releaseDeclared(ctx, c.frame, c.target)
+			c.links = map[string]string{}
+			for _, d := range ds {
+				c.links[d.path] = d.gitlink
 			}
 			return err
-		}
-		switch {
-		case cont.orphan:
-			m.orphan, m.target = true, head
-			if err := retained(); err != nil {
-				return nil, err
-			}
-			continue
-		case cont.unresolved != "":
-			m.unresolved = cont.unresolved
-			continue
-		}
-		decl, ok := links[cont]
-		if !ok {
-			ds, err := r.releaseDeclared(ctx, frames[cont], cont.target)
-			if err != nil {
-				return nil, err
-			}
-			decl = map[string]string{}
-			for _, d := range ds {
-				decl[d.path] = d.gitlink
-			}
-			links[cont] = decl
-		}
-		g, declared := decl[relIn(frames[cont], sm)]
-		if !declared {
-			m.orphan, m.target = true, head
-			if err := retained(); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		m.target = g
-		if !fetch {
-			if _, found, err := sm.git.Commit(ctx, g); err != nil || !found {
-				m.unresolved = "a dry run does not fetch " + short(g) + ", the commit R' records for " + sm.rel
-				if err != nil {
-					return nil, err
-				}
-				continue
-			}
-		} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
-			return nil, envelope.New(envelope.CodePreconditionFailed, "submodule %s: %s records %s, which neither this slot, slot 0, nor its origin has", sm.rel, records, short(g)).
-				WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
-		}
-		if local {
-			// Without an origin, only slot 0's own store keeps the commit
-			// the slot is released at: a gitlink alone retains nothing.
-			kept, err := sm.inSeedRefs(ctx, g)
-			if err != nil {
-				return nil, err
-			}
-			if !kept {
-				m.unproven = records + " records " + short(g) + " for " + sm.rel + ", which no ref of slot 0's " + sm.rel + " store reaches"
-				continue
-			}
-			m.base = g
-			continue
-		}
-		delivered, err := sm.onOrigin(ctx, g)
-		if err != nil {
+		}); err != nil {
 			return nil, err
 		}
-		if !delivered {
-			m.unproven = "origin's default branch records " + short(g) + " for " + sm.rel + ", which no origin ref of " + sm.rel + " reaches (was the parent pushed without the submodule?)"
-			if offline != "" {
-				m.unproven += "; fetching its origin failed: " + offline
+		var next, conts []*parkMember
+		for _, c := range level {
+			for _, m := range kids[c] {
+				next, conts = append(next, m), append(conts, c)
 			}
-			continue
 		}
-		m.base = g
+		if err := each(len(next), func(i int) error { return rel.aim(ctx, conts[i], next[i]) }); err != nil {
+			return nil, err
+		}
+		level = next
 	}
 	return members, nil
+}
+
+// release is what the members of one park are released by.
+type release struct {
+	start StartEcho
+	// fetch: the park runs, so origins are asked.
+	fetch bool
+}
+
+// local: no origin, the slot is released onto slot 0's branch.
+func (l release) local() bool { return l.start.Source == SourceSlot0 }
+
+// aim sets where submodule m of container cont is released, and what counts
+// as delivered there.
+func (l release) aim(ctx context.Context, cont, m *parkMember) error {
+	sm := m.sub
+	g, declared := cont.links[relIn(cont.frame, sm)]
+	if cont.unresolved != "" {
+		m.unresolved = cont.unresolved
+		return nil
+	}
+	offline := ""
+	if l.fetch {
+		var err error
+		if offline, err = sm.fetchOrigin(ctx); err != nil {
+			return err
+		}
+	}
+	if !declared {
+		m.orphan, m.target = true, m.tip
+		if !l.local() {
+			return nil
+		}
+		// With no origin, an orphan's own tip proves nothing; only a ref of
+		// slot 0's store of it keeps it.
+		kept, err := sm.inSeedRefs(ctx, m.tip)
+		if kept {
+			m.base = m.tip
+		}
+		return err
+	}
+	m.target = g
+	records := "origin's default branch"
+	if l.local() {
+		records = "slot 0's " + strings.TrimPrefix(l.start.Ref, "refs/heads/")
+	}
+	if !l.fetch {
+		here := g == m.tip
+		if !here {
+			var err error
+			if _, here, err = sm.git.Commit(ctx, g); err != nil {
+				return err
+			}
+		}
+		if !here {
+			return l.aimInSeed(ctx, m)
+		}
+	} else if err := sm.ensureCommit(ctx, g, nil); err != nil {
+		return envelope.New(envelope.CodePreconditionFailed, "submodule %s: %s records %s, which neither this slot, slot 0, nor its origin has", sm.rel, records, short(g)).
+			WithDetails(map[string]any{"member": sm.rel, "target": g, "fetch_error": envelope.As(err)})
+	}
+	if l.local() {
+		// Without an origin, only slot 0's own store keeps the commit
+		// the slot is released at: a gitlink alone retains nothing.
+		kept, err := sm.inSeedRefs(ctx, g)
+		if err != nil {
+			return err
+		}
+		if !kept {
+			m.unproven = records + " records " + short(g) + " for " + sm.rel + ", which no ref of slot 0's " + sm.rel + " store reaches"
+			return nil
+		}
+		m.base = g
+		return nil
+	}
+	delivered, err := sm.onOrigin(ctx, g)
+	if err != nil {
+		return err
+	}
+	if !delivered {
+		m.unproven = "origin's default branch records " + short(g) + " for " + sm.rel + ", which no origin ref of " + sm.rel + " reaches (was the parent pushed without the submodule?)"
+		if offline != "" {
+			m.unproven += "; fetching its origin failed: " + offline
+		}
+		return nil
+	}
+	m.base = g
+	return nil
+}
+
+// aimInSeed aims a dry run at a target this slot's store lacks. A park
+// takes it from slot 0's store when that has it, so the dry run judges the
+// submodule's commits there. A target slot 0 lacks too, or does not know to
+// be on origin, waits for a fetch (unresolved).
+func (l release) aimInSeed(ctx context.Context, m *parkMember) error {
+	sm := m.sub
+	keeps := sm.onOrigin
+	if l.local() {
+		keeps = sm.inSeedRefs
+	}
+	proven, err := keeps(ctx, m.target)
+	if err != nil {
+		return err
+	}
+	if !proven {
+		m.unresolved = "a dry run does not fetch " + short(m.target) + ", the commit R' records for " + sm.rel
+		return nil
+	}
+	m.base, m.baseInSeed = m.target, true
+	m.frame.read = sm.seed // where its own submodules are declared at target
+	return nil
+}
+
+// history is where delivery judges commit: the member's own store and base,
+// or slot 0's store when only that one has base. A commit slot 0 lacks was
+// made in this slot; base cannot be weighed against it before a fetch, so
+// origin's refs alone judge it.
+func (m *parkMember) history(ctx context.Context, commit string) (g gitx.Runner, base string, err error) {
+	switch {
+	case m.unresolved != "":
+		return m.git, "", nil
+	case !m.baseInSeed:
+		return m.git, m.base, nil
+	}
+	seed := m.git.InGitDir(m.sub.seed)
+	if _, found, err := seed.Commit(ctx, commit); err != nil || !found {
+		return m.git, "", err
+	}
+	return seed, m.base, nil
 }
 
 // containerOf is the member whose directory most closely contains rel.
@@ -511,7 +593,17 @@ func containerOf(members []*parkMember, rel string) *parkMember {
 func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members []*parkMember) (ParkPlan, error, error) {
 	var busy, dirty, undelivered []map[string]any
 	var nested []string
-	for _, m := range members {
+	local := plan.StartPoint.Source == SourceSlot0
+	reads := make([]memberRead, len(members))
+	if err := each(len(members), func(i int) (err error) {
+		m := members[i]
+		reads[i], err = m.read(ctx, local, plan.Outcome == OutcomeDeliver && m.stray(st))
+		return err
+	}); err != nil {
+		return plan, nil, err
+	}
+	for i, m := range members {
+		read := reads[i]
 		pm := ParkMember{Path: m.rel, Branch: m.branch, Tip: m.tip, Target: m.target, Orphan: m.orphan, Unpushed: []string{}}
 		if m.orphan {
 			plan.OrphanDirs = append(plan.OrphanDirs, m.rel)
@@ -519,16 +611,12 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 		if op := m.operation(st); op != OpNone {
 			busy = append(busy, map[string]any{"member": m.rel, "op": op})
 		}
-		changes, orphans, err := memberChanges(ctx, m.git, m.gitDir)
-		if err != nil {
-			return plan, nil, err
-		}
-		m.keep = orphans
-		for _, o := range orphans {
+		m.keep = read.orphans
+		for _, o := range read.orphans {
 			plan.OrphanDirs = append(plan.OrphanDirs, slotRel(m.rel, o))
 		}
 		var paths []string
-		for _, c := range changes {
+		for _, c := range read.changes {
 			paths = append(paths, slotRel(m.rel, c))
 			if strings.HasSuffix(c, "/") {
 				nested = append(nested, slotRel(m.rel, c))
@@ -538,44 +626,20 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 			dirty = append(dirty, map[string]any{"member": m.rel, "paths": paths})
 		}
 		plan.Discard = append(plan.Discard, paths...)
-		also := m.base
-		if m.unresolved != "" {
-			also = ""
-		}
-		proof := m.git.Proof()
-		var commits []string
-		var truncated bool
-		if plan.StartPoint.Source == SourceSlot0 {
-			// No origin: only the commit the member is released at keeps
-			// its work (a leftover tracking ref, or a submodule's own
-			// origin, proves nothing about that target).
-			commits, truncated, err = proof.Beyond(ctx, m.tip, also)
-		} else {
-			commits, truncated, err = proof.Unpushed(ctx, m.tip, also)
-		}
-		if err != nil {
-			return plan, nil, err
-		}
-		pm.Unpushed, pm.Truncated = append(pm.Unpushed, commits...), truncated
-		switch {
-		case len(commits) == 0:
-			pm.Delivered = DeliveredReachable
-		case also != "":
-			exact, err := exactDelivered(ctx, proof, also, m.tip)
-			if err != nil {
-				return plan, nil, err
-			}
-			if exact {
-				pm.Delivered = DeliveredSquash
-			}
-		}
+		pm.Delivered, pm.Unpushed, pm.Truncated = read.delivered, append(pm.Unpushed, read.commits...), read.truncated
 		if m.unresolved != "" || m.unproven != "" {
 			// Released at a target origin is not proven to have: delivering
 			// would strand the slot on it, however published the tip is.
 			pm.Delivered = ""
 		}
-		if pm.Delivered == "" {
-			u := map[string]any{"member": m.rel, "branch": m.branch, "tip": m.tip, "unpushed": pm.Unpushed, "truncated": truncated}
+		if pm.Delivered == "" || len(read.left) > 0 {
+			u := map[string]any{"member": m.rel, "branch": m.branch, "tip": m.tip, "unpushed": []string{}, "truncated": false}
+			if pm.Delivered == "" {
+				u["unpushed"], u["truncated"] = pm.Unpushed, pm.Truncated
+			}
+			if len(read.left) > 0 {
+				u["left_behind"] = read.left
+			}
 			switch {
 			case m.unresolved != "":
 				u["reason"] = m.unresolved
@@ -589,7 +653,7 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 	sort.Strings(plan.Discard)
 	sort.Strings(plan.OrphanDirs)
 	if len(busy) > 0 {
-		return plan, envelope.New(envelope.CodeDirty, "%s has an operation in progress; finish or abort it first", plan.SlotID).
+		return plan, envelope.New(envelope.CodeDirty, "%s has an operation in progress in %s; finish or abort it first", plan.SlotID, memberNames(busy)).
 			WithNextAction(sanitize.Command("git", "-C", plan.Path, "status")).
 			WithDetails(map[string]any{"members": busy}), nil
 	}
@@ -602,16 +666,127 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 		return plan, nil, nil
 	}
 	if len(dirty) > 0 {
-		return plan, envelope.New(envelope.CodeDirty, "%s has uncommitted or untracked changes; commit and push them, or abandon them with --discard", plan.SlotID).
+		return plan, envelope.New(envelope.CodeDirty, "%s has uncommitted or untracked changes in %s; commit and push them, or abandon them with --discard", plan.SlotID, memberNames(ownChanges(dirty))).
 			WithNextAction(sanitize.Command("git-slot", "park", plan.SlotID, "--discard", "--dry-run")).
 			WithDetails(map[string]any{"members": dirty}), nil
 	}
+	if waiting := unfetched(members); len(undelivered) > 0 && len(waiting) == len(undelivered) {
+		var fixes, list []string
+		for _, m := range waiting {
+			list = append(list, m.rel)
+			fixes = append(fixes, sanitize.Command("git", "-C", m.dir, "fetch", "origin"))
+		}
+		return plan, envelope.New(envelope.CodeUnpushedCommits, "%s: a dry run cannot tell whether the work in %s is delivered, because the commit it would be released at is not fetched; fetch it, or park without --dry-run", plan.SlotID, names(list)).
+			WithNextAction(strings.Join(fixes, " && ")).
+			WithDetails(map[string]any{"members": undelivered}), nil
+	}
 	if len(undelivered) > 0 {
-		return plan, envelope.New(envelope.CodeUnpushedCommits, "%s has commits no origin has: push them (and merge), or abandon them with --discard", plan.SlotID).
+		return plan, envelope.New(envelope.CodeUnpushedCommits, "%s has commits no origin has in %s: push them (and merge), or abandon them with --discard", plan.SlotID, memberNames(undelivered)).
 			WithNextAction(sanitize.Command("git-slot", "park", plan.SlotID, "--discard", "--dry-run")).
 			WithDetails(map[string]any{"members": undelivered}), nil
 	}
 	return plan, nil, nil
+}
+
+// unfetched are the submodules a dry run could not judge, because what
+// they would be released at is in no local store.
+func unfetched(members []*parkMember) []*parkMember {
+	var out []*parkMember
+	for _, m := range members {
+		if m.unresolved != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// memberRead is what planPark reads of one member.
+type memberRead struct {
+	// changes and orphans are memberChanges'.
+	changes, orphans []string
+	// delivered, commits, and truncated are delivery's of the tip.
+	delivered string
+	commits   []string
+	truncated bool
+	// left is leftBehind's, for a stray submodule.
+	left []map[string]any
+}
+
+func (m *parkMember) read(ctx context.Context, local, stray bool) (d memberRead, err error) {
+	if d.changes, d.orphans, err = memberChanges(ctx, m.git, m.gitDir); err != nil {
+		return d, err
+	}
+	if d.delivered, d.commits, d.truncated, err = m.delivery(ctx, m.tip, local); err != nil || !stray {
+		return d, err
+	}
+	d.left, err = m.leftBehind(ctx, local)
+	return d, err
+}
+
+// delivery judges commit, the member's tip or another commit of its store:
+// how its work reached origin ("" when it did not), and its commits that no
+// origin ref reaches and that are not in the history counted as delivered.
+// local: the repository has no origin, so only the commit the member is
+// released at keeps its work (a leftover tracking ref, or a submodule's own
+// origin, proves nothing about that target).
+func (m *parkMember) delivery(ctx context.Context, commit string, local bool) (how string, commits []string, truncated bool, err error) {
+	g, also, err := m.history(ctx, commit)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if commit == also {
+		return DeliveredReachable, nil, false, nil
+	}
+	proof := g.Proof()
+	if local {
+		commits, truncated, err = proof.Beyond(ctx, commit, also)
+	} else {
+		commits, truncated, err = proof.Unpushed(ctx, commit, also)
+	}
+	switch {
+	case err != nil:
+		return "", nil, false, err
+	case len(commits) == 0:
+		return DeliveredReachable, nil, false, nil
+	case also == "":
+		return "", commits, truncated, nil
+	}
+	exact, err := exactDelivered(ctx, proof, also, commit)
+	if exact {
+		how = DeliveredSquash
+	}
+	return how, commits, truncated, err
+}
+
+// stray: the slot holds a branch and the submodule is not on it, because
+// the slot's branch was changed with git instead of assign.
+func (m *parkMember) stray(st Attached) bool {
+	return m.sub != nil && st.Branch != "" && m.branch != st.Branch
+}
+
+// leftBehind lists a stray submodule's other branches that hold work no
+// origin has: nothing says the commits made in the slot are on the branch
+// the submodule is on now. Park keeps those branches, but a free slot does
+// not show them, so a deliver refuses.
+func (m *parkMember) leftBehind(ctx context.Context, local bool) ([]map[string]any, error) {
+	refs, err := m.git.LocalBranches(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	for _, ref := range refs {
+		if ref.Name == m.branch || ref.SHA == m.tip {
+			continue
+		}
+		how, commits, truncated, err := m.delivery(ctx, ref.SHA, local)
+		if err != nil {
+			return nil, err
+		}
+		if how == "" {
+			out = append(out, map[string]any{"branch": ref.Name, "tip": ref.SHA, "unpushed": commits, "truncated": truncated})
+		}
+	}
+	return out, nil
 }
 
 // operation is the git operation in progress in the member.
