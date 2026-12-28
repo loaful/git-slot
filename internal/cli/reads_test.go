@@ -5,10 +5,13 @@ package cli
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/loaful/git-slot/internal/envelope"
 )
 
 // What ls and park cost in a repository with submodules: a git process is
@@ -109,6 +112,80 @@ func (w *subWorld) bumpAtOrigin(path, origin string) string {
 	w.git(p, "commit", "-q", "-m", "bump "+path)
 	w.git(p, "push", "-q", "origin", "main")
 	return next
+}
+
+// TestParkSubmoduleDryRunReadsSlot0: origin's main records a newer commit
+// of a submodule. A park fetches it; a dry run must not refuse what the
+// park would release: it reads the commit in slot 0's store, and when that
+// lacks it too, says so and names the fetch that settles it.
+func TestParkSubmoduleDryRunReadsSlot0(t *testing.T) {
+	setup := func(t *testing.T, path string) (*subWorld, string) {
+		w := newSubWorld(t)
+		data(t, w.do("assign", "epic/x"))
+		w.git(w.slot(1), "switch", "-q", "-c", "slice")
+		next := w.bumpAtOrigin(path, map[string]string{"libs/a": w.a, "libs/b": w.b}[path])
+		w.git(w.repo, "fetch", "-q", "--no-recurse-submodules", "origin")
+		return w, next
+	}
+	member := func(d map[string]any, path string) map[string]any {
+		for _, it := range d["members"].([]any) {
+			if m := it.(map[string]any); m["path"] == path || m["member"] == path {
+				return m
+			}
+		}
+		return nil
+	}
+	t.Run("slot 0 has it", func(t *testing.T) {
+		w, next := setup(t, "libs/b")
+		w.git(filepath.Join(w.repo, "libs/b"), "fetch", "-q", "origin")
+		before := w.snapshot(1, w.memberPaths()...)
+		dry := member(data(t, w.do("park", "1", "--dry-run")), "libs/b")
+		if dry["target"] != next || dry["delivered"] != "reachable" {
+			t.Fatalf("dry run of libs/b: %v", dry)
+		}
+		if after := w.snapshot(1, w.memberPaths()...); after != before {
+			t.Fatalf("the dry run changed the slot:\n%s\n---\n%s", before, after)
+		}
+		// A commit made in the slot is not in slot 0's store: still refused.
+		b := filepath.Join(w.slot(1), "libs/b")
+		tip := w.commit(b, "only here")
+		w.git(w.slot(1), "add", "libs/b")
+		w.git(w.slot(1), "commit", "-q", "-m", "record it")
+		w.git(w.slot(1), "push", "-q", "origin", "slice")
+		e := wantError(t, w.do("park", "1", "--dry-run"), 5, envelope.CodeUnpushedCommits)
+		if m := member(e["details"].(map[string]any), "libs/b"); m == nil || m["tip"] != tip {
+			t.Fatalf("an unpushed commit must be refused: %v", e)
+		}
+	})
+	t.Run("slot 0 has it and it has submodules", func(t *testing.T) {
+		w, next := setup(t, "libs/a")
+		w.git(filepath.Join(w.repo, "libs/a"), "fetch", "-q", "--no-recurse-submodules", "origin")
+		dry := data(t, w.do("park", "1", "--dry-run"))
+		done := data(t, w.do("park", "1"))
+		if got := member(dry, "libs/a")["target"]; got != next {
+			t.Fatalf("libs/a: target %v, want %s", got, next)
+		}
+		for _, path := range []string{"libs/a", "libs/a/deep/n"} {
+			d, p := member(dry, path), member(done, path)
+			if d["orphan"] != p["orphan"] || d["target"] != p["target"] {
+				t.Errorf("%s: the dry run says %v, the park %v", path, d, p)
+			}
+		}
+	})
+	t.Run("nobody has it", func(t *testing.T) {
+		w, next := setup(t, "libs/b")
+		e := wantError(t, w.do("park", "1", "--dry-run"), 5, envelope.CodeUnpushedCommits)
+		msg, fix := e["message"].(string), e["next_action"].(string)
+		if !strings.Contains(msg, "cannot tell") || !strings.Contains(msg, "libs/b") || !strings.Contains(fix, "fetch origin") {
+			t.Fatalf("the refusal must say what is missing: %v", e)
+		}
+		if out, err := exec.Command("/bin/sh", "-c", fix).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", fix, err, out)
+		}
+		if dry := member(data(t, w.do("park", "1", "--dry-run")), "libs/b"); dry["target"] != next {
+			t.Fatalf("after the fetch: %v", dry)
+		}
+	})
 }
 
 // TestParkDryRunEndsItsQuestionToOrigin: a dry run asks origin while it

@@ -139,6 +139,8 @@ type parkMember struct {
 	// reach it. An orphan has none: origin refs alone judge it.
 	base   string
 	orphan bool
+	// baseInSeed: only slot 0's store has base (a dry run fetches nothing).
+	baseInSeed bool
 	// unresolved says why target's history is not in the member's store
 	// (a dry run fetches nothing); delivery is then judged without it.
 	unresolved string
@@ -506,11 +508,15 @@ func (l release) aim(ctx context.Context, cont, m *parkMember) error {
 		records = "slot 0's " + strings.TrimPrefix(l.start.Ref, "refs/heads/")
 	}
 	if !l.fetch {
-		if g == m.tip {
-			// It is checked out here.
-		} else if _, found, err := sm.git.Commit(ctx, g); err != nil || !found {
-			m.unresolved = "a dry run does not fetch " + short(g) + ", the commit R' records for " + sm.rel
-			return err
+		here := g == m.tip
+		if !here {
+			var err error
+			if _, here, err = sm.git.Commit(ctx, g); err != nil {
+				return err
+			}
+		}
+		if !here {
+			return l.aimInSeed(ctx, m)
 		}
 	} else if err := sm.ensureCommit(ctx, g, l.network); err != nil {
 		return envelope.New(envelope.CodePreconditionFailed, "submodule %s: %s records %s, which neither this slot, slot 0, nor its origin has", sm.rel, records, short(g)).
@@ -543,6 +549,47 @@ func (l release) aim(ctx context.Context, cont, m *parkMember) error {
 	}
 	m.base = g
 	return nil
+}
+
+// aimInSeed aims a dry run at a target this slot's store lacks. A park
+// takes it from slot 0's store when that has it, so the dry run judges the
+// submodule's commits there. A target slot 0 lacks too, or does not know to
+// be on origin, waits for a fetch (unresolved).
+func (l release) aimInSeed(ctx context.Context, m *parkMember) error {
+	sm := m.sub
+	keeps := sm.onOrigin
+	if l.local() {
+		keeps = sm.inSeedRefs
+	}
+	proven, err := keeps(ctx, m.target)
+	if err != nil {
+		return err
+	}
+	if !proven {
+		m.unresolved = "a dry run does not fetch " + short(m.target) + ", the commit R' records for " + sm.rel
+		return nil
+	}
+	m.base, m.baseInSeed = m.target, true
+	m.frame.read = sm.seed // where its own submodules are declared at target
+	return nil
+}
+
+// history is where delivery judges commit: the member's own store and base,
+// or slot 0's store when only that one has base. A commit slot 0 lacks was
+// made in this slot; base cannot be weighed against it before a fetch, so
+// origin's refs alone judge it.
+func (m *parkMember) history(ctx context.Context, commit string) (g gitx.Runner, base string, err error) {
+	switch {
+	case m.unresolved != "":
+		return m.git, "", nil
+	case !m.baseInSeed:
+		return m.git, m.base, nil
+	}
+	seed := m.git.InGitDir(m.sub.seed)
+	if _, found, err := seed.Commit(ctx, commit); err != nil || !found {
+		return m.git, "", err
+	}
+	return seed, m.base, nil
 }
 
 // containerOf is the member whose directory most closely contains rel.
@@ -642,12 +689,34 @@ func (r *Repo) planPark(ctx context.Context, plan ParkPlan, st Attached, members
 			WithNextAction(sanitize.Command("git-slot", "park", plan.SlotID, "--discard", "--dry-run")).
 			WithDetails(map[string]any{"members": dirty}), nil
 	}
+	if waiting := unfetched(members); len(undelivered) > 0 && len(waiting) == len(undelivered) {
+		var fixes, list []string
+		for _, m := range waiting {
+			list = append(list, m.rel)
+			fixes = append(fixes, sanitize.Command("git", "-C", m.dir, "fetch", "origin"))
+		}
+		return plan, envelope.New(envelope.CodeUnpushedCommits, "%s: a dry run cannot tell whether the work in %s is delivered, because the commit it would be released at is not fetched; fetch it, or park without --dry-run", plan.SlotID, names(list)).
+			WithNextAction(strings.Join(fixes, " && ")).
+			WithDetails(map[string]any{"members": undelivered}), nil
+	}
 	if len(undelivered) > 0 {
 		return plan, envelope.New(envelope.CodeUnpushedCommits, "%s has commits no origin has in %s: push them (and merge), or abandon them with --discard", plan.SlotID, memberNames(undelivered)).
 			WithNextAction(sanitize.Command("git-slot", "park", plan.SlotID, "--discard", "--dry-run")).
 			WithDetails(map[string]any{"members": undelivered}), nil
 	}
 	return plan, nil, nil
+}
+
+// unfetched are the submodules a dry run could not judge, because what
+// they would be released at is in no local store.
+func unfetched(members []*parkMember) []*parkMember {
+	var out []*parkMember
+	for _, m := range members {
+		if m.unresolved != "" {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // memberRead is what planPark reads of one member.
@@ -680,14 +749,14 @@ func (m *parkMember) read(ctx context.Context, local, stray bool) (d memberRead,
 // released at keeps its work (a leftover tracking ref, or a submodule's own
 // origin, proves nothing about that target).
 func (m *parkMember) delivery(ctx context.Context, commit string, local bool) (how string, commits []string, truncated bool, err error) {
-	also := m.base
-	if m.unresolved != "" {
-		also = ""
+	g, also, err := m.history(ctx, commit)
+	if err != nil {
+		return "", nil, false, err
 	}
 	if commit == also {
 		return DeliveredReachable, nil, false, nil
 	}
-	proof := m.git.Proof()
+	proof := g.Proof()
 	if local {
 		commits, truncated, err = proof.Beyond(ctx, commit, also)
 	} else {
