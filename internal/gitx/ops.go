@@ -471,17 +471,15 @@ func (r Runner) ConfigList(ctx context.Context) ([]KV, error) {
 // did not fetch); a commit that is here but whose tree cannot be read (a
 // partial clone's missing object under Proof) is an error, not "none".
 func (r Runner) Gitmodules(ctx context.Context, commit string) (entries []KV, found bool, err error) {
-	_, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", commit+":.gitmodules"))
-	if status == 1 {
-		if _, here, err := r.Commit(ctx, commit); err != nil || !here {
-			return nil, false, err
+	ls, err := r.Run(ctx, newCmd("ls-tree", "-z", "--full-tree", commit, ".gitmodules"))
+	if err != nil {
+		if _, here, cerr := r.Commit(ctx, commit); cerr != nil || !here {
+			return nil, false, cerr
 		}
-		ls, err := r.Run(ctx, newCmd("ls-tree", "-z", "--full-tree", commit, ".gitmodules"))
-		if err != nil || len(ls) == 0 {
-			return nil, false, err
-		}
-	} else if err != nil {
 		return nil, false, err
+	}
+	if len(ls) == 0 {
+		return nil, false, nil
 	}
 	out, err := r.Run(ctx, newCmd("config", "--null", "--list", "--blob="+commit+":.gitmodules"))
 	if err != nil {
@@ -539,6 +537,17 @@ func (r Runner) IsAncestor(ctx context.Context, a, b string) (bool, error) {
 // HeadBranch is the branch HEAD is on ("" when detached) and HEAD's commit
 // ("" when unborn).
 func (r Runner) HeadBranch(ctx context.Context) (branch, sha string, err error) {
+	// One git process for both; it fails when HEAD is unborn (or git cannot
+	// run here), and the two single reads below then tell which.
+	if out, err := r.Run(ctx, newCmd("rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD")); err == nil {
+		sha, ref, ok := strings.Cut(strings.TrimSpace(string(out)), "\n")
+		if ok && IsFullOID(sha) {
+			if ref == "HEAD" {
+				ref = ""
+			}
+			return strings.TrimPrefix(ref, "refs/heads/"), sha, nil
+		}
+	}
 	out, status, err := r.exec(ctx, newCmd("rev-parse", "--verify", "--quiet", "--symbolic-full-name", "HEAD"))
 	if err != nil && status != 1 {
 		return "", "", err
