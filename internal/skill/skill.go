@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // Doc is the embedded SKILL.md.
@@ -55,19 +56,20 @@ type Target struct {
 	Changed bool   `json:"changed"`
 }
 
-// CatalogDir is skills-switch's catalog of local shared skills under home.
+// CatalogDir is rig's catalog of local shared skills under home.
 func CatalogDir(home string) string {
 	return filepath.Join(home, ".agents", "resources", "skills", "local", "shared")
 }
 
-// EnableCommand is the skills-switch command that projects the catalog copy
+// EnableCommand is the rig command that projects the catalog copy
 // into Claude Code and Codex; installing never runs it.
 func EnableCommand(home string) string {
-	return "skills-switch --resources " + filepath.Join(home, ".agents", "resources") + " skills enable local-shared/" + Name + "/" + Name + " --scope global --client claude --client codex"
+	return sanitize.Command("rig", "--resources", filepath.Join(home, ".agents", "resources"),
+		"skills", "enable", "local-shared/"+Name+"/"+Name, "--scope", "global", "--client", "claude", "--client", "codex")
 }
 
 // Targets lists where `skill install` writes, and whether that is the
-// skills-switch catalog:
+// rig catalog:
 //   - dir set: only <dir>/git-slot;
 //   - else, when the catalog directory exists: only <catalog>/git-slot;
 //   - else ~/.agents/skills/git-slot, plus ~/.claude/skills/git-slot when

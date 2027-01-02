@@ -425,8 +425,27 @@ func (v *Verb) arg(name string) *Arg {
 	return nil
 }
 
-// Find returns the verb with this path, or nil.
+// listWords are the two words for a command that lists; each stands in for
+// the other where it names nothing itself.
+var listWords = map[string]string{"list": "ls", "ls": "list"}
+
+// Find returns the verb with this path, or nil. It is the one lookup of a
+// command, so `list` and `ls` name the same verb everywhere: a verb declared
+// with one answers to the other, unless that word names a verb or group of
+// its own. Help, schema, and the envelope show the declared word.
 func (r *Registry) Find(path ...string) *Verb {
+	if v := r.exact(path); v != nil || len(path) == 0 {
+		return v
+	}
+	last := len(path) - 1
+	other, ok := listWords[path[last]]
+	if !ok || (last == 0 && r.group(path[0]) != nil) {
+		return nil
+	}
+	return r.exact(append(append([]string(nil), path[:last]...), other))
+}
+
+func (r *Registry) exact(path []string) *Verb {
 	id := strings.Join(path, ".")
 	for _, v := range r.Verbs {
 		if v.ID() == id {
@@ -465,10 +484,13 @@ func (r *Registry) GroupVerbs(name string) []*Verb {
 	return out
 }
 
-// IsCommandPrefix reports whether words begin some verb's path.
+// IsCommandPrefix reports whether words name a verb or begin one's path.
 func (r *Registry) IsCommandPrefix(words ...string) bool {
 	if len(words) == 0 {
 		return false
+	}
+	if r.Find(words...) != nil {
+		return true
 	}
 	for _, v := range r.Verbs {
 		if len(words) <= len(v.Path) && strings.Join(v.Path[:len(words)], ".") == strings.Join(words, ".") {

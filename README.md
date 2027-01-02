@@ -130,7 +130,7 @@ Run `git-slot schema` for the full offline command specification, or `git-slot <
 | `shell-init <bash\|zsh\|fish>` | Print the `slot` shell wrapper function | `eval "$(git-slot shell-init zsh)"` |
 | `schema [target]` | Print offline JSON schema for commands, flags, input kinds, and exit codes (`schema errors`, `schema skill.install`) | `git-slot schema errors` |
 | `skill show` (default for `skill`) | Print the embedded `SKILL.md` | `git-slot skill show --pretty` |
-| `skill install [--dir <path>] [--dry-run]` | Install `SKILL.md` to `<dir>/git-slot`, skills-switch catalog (`~/.agents/resources/skills/local/shared/git-slot`) if present, else `~/.agents/skills/git-slot` (plus `~/.claude/skills/git-slot` when present) | `git-slot skill install --dry-run` |
+| `skill install [--dir <path>] [--dry-run]` | Install `SKILL.md` to `<dir>/git-slot`, rig's catalog (`~/.agents/resources/skills/local/shared/git-slot`) if present, else `~/.agents/skills/git-slot` (plus `~/.claude/skills/git-slot` when present) | `git-slot skill install --dry-run` |
 | `version` | Print the build version and, in JSON, the `capabilities` this build keeps | `git-slot version --json` |
 
 ### Global flags
