@@ -165,7 +165,7 @@ func TestSkillInstallWritesOnlyAgentsWithoutClaudeDirAndIsIdempotent(t *testing.
 	}
 }
 
-// TestSkillInstallCatalogModeWritesOnlyTheCatalog: when skills-switch's
+// TestSkillInstallCatalogModeWritesOnlyTheCatalog: when rig's
 // catalog exists, install writes there alone (never ~/.agents/skills or
 // ~/.claude/skills) and names the enable command as next_action.
 func TestSkillInstallCatalogModeWritesOnlyTheCatalog(t *testing.T) {
@@ -177,7 +177,7 @@ func TestSkillInstallCatalogModeWritesOnlyTheCatalog(t *testing.T) {
 		}
 	}
 	want := filepath.Join(catalog, "git-slot", "SKILL.md")
-	next := "skills-switch --resources " + filepath.Join(w.home, ".agents", "resources") + " skills enable local-shared/git-slot/git-slot --scope global --client claude --client codex"
+	next := "rig --resources " + filepath.Join(w.home, ".agents", "resources") + " skills enable local-shared/git-slot/git-slot --scope global --client claude --client codex"
 	d := wantOK(t, w.run(Build(), "skill", "install", "--dry-run"))["data"].(map[string]any)
 	if tg := d["targets"].([]any); len(tg) != 1 || tg[0].(map[string]any)["path"] != want || d["changed"] != true || d["next_action"] != next {
 		t.Fatalf("catalog dry run: %v", d)
