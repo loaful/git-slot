@@ -202,6 +202,21 @@ func TestSkillInstallCatalogModeWritesOnlyTheCatalog(t *testing.T) {
 	}
 }
 
+// TestSkillInstallNextActionQuotesTheHome: next_action is pasted into a
+// shell, so a home with a space stays one word.
+func TestSkillInstallNextActionQuotesTheHome(t *testing.T) {
+	w := newWorld(t)
+	w.home = filepath.Join(t.TempDir(), "home with space")
+	if err := os.MkdirAll(filepath.Join(w.home, ".agents", "resources", "skills", "local", "shared"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	next := "rig --resources '" + filepath.Join(w.home, ".agents", "resources") + "' skills enable local-shared/git-slot/git-slot --scope global --client claude --client codex"
+	d := wantOK(t, w.run(Build(), "skill", "install", "--dry-run"))["data"].(map[string]any)
+	if d["next_action"] != next {
+		t.Fatalf("next_action = %v, want %s", d["next_action"], next)
+	}
+}
+
 // TestSkillInstallDirWritesOnlyThatDir: --dir wins over the catalog and the
 // fallback, needs no HOME, and a relative dir resolves against -C.
 func TestSkillInstallDirWritesOnlyThatDir(t *testing.T) {

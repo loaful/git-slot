@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/loaful/git-slot/internal/envelope"
+	"github.com/loaful/git-slot/internal/sanitize"
 )
 
 // Doc is the embedded SKILL.md.
@@ -63,7 +64,8 @@ func CatalogDir(home string) string {
 // EnableCommand is the rig command that projects the catalog copy
 // into Claude Code and Codex; installing never runs it.
 func EnableCommand(home string) string {
-	return "rig --resources " + filepath.Join(home, ".agents", "resources") + " skills enable local-shared/" + Name + "/" + Name + " --scope global --client claude --client codex"
+	return sanitize.Command("rig", "--resources", filepath.Join(home, ".agents", "resources"),
+		"skills", "enable", "local-shared/"+Name+"/"+Name, "--scope", "global", "--client", "claude", "--client", "codex")
 }
 
 // Targets lists where `skill install` writes, and whether that is the
